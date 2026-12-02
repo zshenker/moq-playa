@@ -36,12 +36,94 @@ export interface Location {
   readonly objectId: bigint;
 }
 
+/** Experimental receive counts; snapshots contain no owner references. */
+export interface ReceiveStats {
+  /** Objects delivered to this subscription; duplicates count once. Session totals count every
+   * decoded Object (including duplicates, FETCH and fill), excluding end markers. Initially zero. */
+  readonly objectsReceived: number;
+  /** Object payload bytes only, excluding headers and properties; initially zero. */
+  readonly payloadBytesReceived: number;
+  /** Last complete receipt in performance.now() milliseconds; absent before receipt. */
+  readonly lastObjectReceivedMs?: number;
+  /** Peer-reset subgroup streams by numeric reset code; absent codes count as zero. */
+  readonly subgroupStreamResetsByCode: Readonly<Record<number, number>>;
+  /** Resets with codes beyond the first 16 distinct codes; initially zero. */
+  readonly subgroupStreamResetsOverflow: number;
+}
+
+/** @experimental Stable local causes, independent of the draft's control-stream topology. */
+export type SubscriptionEndedBy = 'unsubscribed' | 'publish-done' | 'request-error' | 'request-closed' | 'rollback' | 'session-closed';
+
+/** @experimental On-demand receive snapshot; totals include subgroup, datagram, FETCH and fill objects. */
+export interface SessionReceiveStats {
+  /** @experimental Absent when request accounting is unavailable. */
+  readonly requests?: import('./request-stats.js').SessionRequestStats;
+  readonly close: { readonly code: number; readonly reason: string } | null;
+  readonly totals: ReceiveStats;
+  readonly subscriptions: readonly SubscriptionReceiveStats[];
+  readonly endedSubscriptions: readonly SubscriptionReceiveStats[];
+}
+
+/** Experimental detached subscription identity, receive counts, and known end cause. */
+export interface SubscriptionReceiveStats extends ReceiveStats {
+  readonly requestId: bigint;
+  readonly trackAlias: bigint | undefined;
+  readonly trackNamespace: readonly (readonly number[])[] | undefined;
+  readonly trackName: readonly number[] | undefined;
+  /** Null while live; otherwise the protocol cause or the local removal cause. */
+  readonly endedBy: SubscriptionEndedBy | null;
+  readonly errorCode: bigint | undefined;
+  readonly terminationCode: bigint | undefined;
+  readonly errorReason: string | undefined;
+}
+
+/** @internal Mutable storage shared by subscription and session owners. */
+export class ReceiveCounters {
+  objectsReceived = 0;
+  payloadBytesReceived = 0;
+  lastObjectReceivedMs: number | undefined;
+  subgroupStreamResetsByCode: Record<number, number> = {};
+  subgroupStreamResetsOverflow = 0;
+
+  object(bytes: number, atMs: number): void {
+    this.objectsReceived++;
+    this.payloadBytesReceived += bytes;
+    this.lastObjectReceivedMs = Math.max(this.lastObjectReceivedMs ?? atMs, atMs);
+  }
+
+  reset(code: number): void {
+    const prior = this.subgroupStreamResetsByCode[code];
+    // Cover ordinary protocol codes while bounding peer-controlled storage.
+    if (prior === undefined && Object.keys(this.subgroupStreamResetsByCode).length >= 16) {
+      this.subgroupStreamResetsOverflow++;
+    } else this.subgroupStreamResetsByCode[code] = (prior ?? 0) + 1;
+  }
+
+  snapshot(): ReceiveStats {
+    const { lastObjectReceivedMs, ...counts } = this;
+    return { ...counts, ...(lastObjectReceivedMs !== undefined ? { lastObjectReceivedMs } : {}),
+      subgroupStreamResetsByCode: { ...this.subgroupStreamResetsByCode } };
+  }
+}
+
 /**
  * Manages the state machine for a single subscription.
  * Priority and filter retain initial values or the last accepted update; draft 14
  * updates apply inline. These values do not prove remote scheduling or a data cutoff.
  */
 export class SubscriptionStateMachine {
+  private readonly received = new ReceiveCounters();
+  private receiveEnded = false;
+  /** @experimental Counts delivered subgroup objects and datagrams only; FETCH and fill objects belong to session totals. */
+  get receiveStats(): ReceiveStats { return this.received.snapshot(); }
+  /** @internal Receipt accounting by the session's binding; no protocol transition. */
+  recordObjectReceived(bytes: number, atMs: number): void { if (!this.receiveEnded && !this.isTerminated) this.received.object(bytes, atMs); }
+  /** @internal Peer reset accounting by the session's binding. */
+  recordSubgroupReset(code: number): void { this.received.reset(code); }
+
+  /** @internal Freeze counters when the receiver leaves the session, even without a protocol transition. */
+  endReceiveStats(): void { this.receiveEnded = true; }
+
   requestedGroupOrder: GroupOrder | undefined;
   publisherGroupOrder: GroupOrder = 'ascending';
   locationWindow: SubscriptionWindow | undefined;

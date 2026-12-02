@@ -1011,6 +1011,19 @@ describe('MoqtPlayer', () => {
         expect.objectContaining({ type: 'session_established' }),
       );
     });
+
+    it('carries the negotiated draft in session_established', async () => {
+      const adapter = createMockAdapter();
+      adapter.draftVersion = 18;
+      const player = new MoqtPlayer(createConfig(adapter));
+      const fn = vi.fn();
+      player.on('session_established', fn);
+      const loadPromise = player.load();
+      await resolveConnect(adapter);
+      await loadPromise;
+
+      expect(fn).toHaveBeenCalledExactlyOnceWith({ type: 'session_established', selectedVersion: 18n });
+    });
   });
 
   // ─── Catalog subscribe retry (viewer arrives before publisher) ─────
@@ -1755,6 +1768,7 @@ describe('MoqtPlayer', () => {
           },
         });
         expect((adapter.subscribe as any).mock.calls.length).toBe(before + 1);
+        expect(player.stats.recoveryActionCount).toBe(1);
       });
 
       it('emits nothing for draft-18 EXPIRED, which reuses 0x06', async () => {
@@ -3464,6 +3478,138 @@ describe('MoqtPlayer', () => {
         expect(player.stats.stallCount).toBe(1);
         // The 43s outage, not the 250ms detection latency.
         expect(player.stats.totalStallDurationMs).toBe(43_360);
+      });
+
+      it.each(['ignored', 'uncancellable'] as const)('counts only admitted stall time after a late-audio slip: %s', async (episode) => {
+        const { player, renderer } = await playerWithRenderer(createMockAdapter());
+        // Model ending video and sustained late audio through the real dispatcher.
+        const internal = player as unknown as {
+          videoDeliveryEnding(): boolean;
+          stateMachine: { transition(state: 'playing'): void };
+          absorbLateAudio(offset: number, object: object, pipeline: unknown, sync: unknown): boolean;
+          audioPipeline: unknown;
+          liveAudioObjects: WeakSet<object>;
+          playbackIntent: boolean;
+          syncController: { hasReference: boolean; slipReference(byUs: number): void };
+        };
+        internal.stateMachine.transition('playing');
+        if (episode === 'ignored') vi.spyOn(internal, 'videoDeliveryEnding').mockReturnValue(true);
+        else delete renderer.cancelStallEpisode;
+        internal.playbackIntent = true;
+        vi.spyOn(internal.syncController, 'hasReference', 'get').mockReturnValue(true);
+        const slip = vi.spyOn(internal.syncController, 'slipReference');
+        const recovered: number[] = [];
+        player.on('stall_recovered', event => recovered.push(event.durationMs));
+        clockTime = 1_000_000;
+        renderer.onStall(250);
+        expect(player.stats.stallCount).toBe(episode === 'ignored' ? 0 : 1);
+        renderer.flush.mockClear();
+        const late = {};
+        internal.liveAudioObjects.add(late);
+        clockTime = 7_600_000;
+        expect(internal.absorbLateAudio(-200_000, late, internal.audioPipeline, internal.syncController)).toBe(false);
+        clockTime = 8_000_000;
+        expect(internal.absorbLateAudio(-200_000, late, internal.audioPipeline, internal.syncController)).toBe(true);
+        expect(slip).toHaveBeenCalledWith(700_000);
+        expect(renderer.flush).toHaveBeenCalledOnce();
+        expect(player.stats.totalStallDurationMs).toBe(episode === 'ignored' ? 0 : 7250);
+        renderer.onStallRecovered(8000);
+        expect(recovered).toEqual(episode === 'ignored' ? [] : [8000]);
+        expect(player.stats.totalStallDurationMs).toBe(episode === 'ignored' ? 0 : 7250);
+        await player.destroy();
+      });
+
+      it.each(['jump', 'slip', 'pause', 'recovery'] as const)('totals a stall ended by %s without changing output or events', async (ending) => {
+        const adapter = createMockAdapter();
+        const { player, renderer } = await playerWithRenderer(adapter);
+        // Model the live edge while exercising the real jump and dispatcher.
+        const internal = player as unknown as {
+          checkLiveJump(): void;
+          absorbLateAudio(offset: number, object: object, pipeline: unknown, sync: unknown): boolean;
+          audioPipeline: unknown;
+          liveAudioObjects: WeakSet<object>;
+          playbackIntent: boolean;
+          stateMachine: { transition(state: 'playing'): void };
+          _selection: { video: unknown };
+          livePlaybackRecord(): { newest: Map<string, number>; since: number | null };
+          syncController: { hasReference: boolean; computeAudioRenderTime(): { offsetUs: number }; advanceReference(byUs: number): void; slipReference(byUs: number): void };
+          commandDispatcher: { dispatch(command: unknown): void };
+        };
+        internal.stateMachine.transition('playing');
+        internal._selection = { ...internal._selection, video: { name: 'video' } };
+        const record = { newest: new Map([['video', 10_000_000], ['audio', 10_000_000]]), since: 0 };
+        vi.spyOn(internal, 'livePlaybackRecord').mockReturnValue(record);
+        vi.spyOn(internal.syncController, 'hasReference', 'get').mockReturnValue(true);
+        vi.spyOn(internal.syncController, 'computeAudioRenderTime').mockReturnValue({ offsetUs: 5_000_000 });
+        const advance = vi.spyOn(internal.syncController, 'advanceReference');
+        const slip = vi.spyOn(internal.syncController, 'slipReference');
+        const dispatch = vi.spyOn(internal.commandDispatcher, 'dispatch');
+        const events: unknown[] = [];
+        player.on('stall', event => events.push(event));
+        player.on('stall_recovered', event => events.push(event));
+        player.on('recovery_action', event => events.push(event));
+        clockTime = 1_000_000;
+        renderer.onStall(250);
+        const detectionEvents = events.slice();
+        expect(detectionEvents).toEqual([
+          { type: 'stall', durationMs: 250 },
+          { type: 'recovery_action', action: { type: 'skip_forward' } },
+        ]);
+        dispatch.mockClear();
+        renderer.flush.mockClear();
+        const lateObject = {};
+        if (ending === 'slip') {
+          internal.playbackIntent = true;
+          internal.liveAudioObjects.add(lateObject);
+          clockTime = 7_600_000;
+          expect(internal.absorbLateAudio(-200_000, lateObject, internal.audioPipeline, internal.syncController)).toBe(false);
+        }
+        clockTime = 8_000_000;
+        if (ending === 'jump') internal.checkLiveJump();
+        else if (ending === 'slip') expect(internal.absorbLateAudio(-200_000, lateObject, internal.audioPipeline, internal.syncController)).toBe(true);
+        else if (ending === 'pause') player.pause();
+        else renderer.onStallRecovered(7250);
+        expect(events).toEqual([...detectionEvents, ...(ending === 'jump'
+          ? [{ type: 'recovery_action', action: { type: 'jump_to_live', trigger: 'latency', byMs: 4500 } }]
+          : ending === 'recovery' ? [{ type: 'stall_recovered', durationMs: 7250 }] : [])]);
+        expect(dispatch.mock.calls).toEqual(ending === 'jump'
+          ? [[{ type: 'reset', mediaType: 'audio', reason: 'live latency jump' }]]
+          : ending === 'slip' ? [[{ type: 'reset', mediaType: 'audio', reason: 'sustained late audio' }]] : []);
+        expect(advance.mock.calls).toEqual(ending === 'jump' ? [[4_500_000]] : []);
+        expect(slip.mock.calls).toEqual(ending === 'slip' ? [[700_000]] : []);
+        expect(renderer.flush).toHaveBeenCalledTimes(ending === 'recovery' ? 0 : 1);
+        expect(renderer.cancelStallEpisode).toHaveBeenCalledTimes(ending === 'recovery' ? 0 : 1);
+        expect(player.stats.recoveryActionCount).toBe(ending === 'jump' ? 2 : 1);
+        expect(player.stats.stallCount).toBe(1);
+        expect(player.stats.totalStallDurationMs).toBe(ending === 'pause' ? 0 : 7250);
+        // Another catch-up cannot count a recovered or cancelled episode again.
+        clockTime = 14_000_000;
+        internal.checkLiveJump();
+        expect(player.stats.totalStallDurationMs).toBe(ending === 'pause' ? 0 : 7250);
+        await player.destroy();
+      });
+
+      it.each([false, true])('counts stall actions and only an admitted pipeline recovery: suppressed=%s', async (suppressed) => {
+        const { player, renderer } = await playerWithRenderer(createMockAdapter());
+        // Drive pipeline event delivery without requiring missing media groups.
+        const internal = player as unknown as {
+          handlePipelineEvent(mediaType: 'video', event: { type: 'recovery'; action: { type: 'skip_forward' } }): void;
+        };
+        const actions: unknown[] = [];
+        player.on('recovery_action', event => actions.push(event.action));
+        renderer.onStall(250);
+        renderer.onStallRecovered(500);
+        renderer.onStall(250);
+        renderer.onStallRecovered(500);
+        renderer.onStall(250);
+        if (suppressed) player.hooks.onRecovery.add(() => null);
+        internal.handlePipelineEvent('video', { type: 'recovery', action: { type: 'skip_forward' } });
+        expect(actions).toEqual([
+          { type: 'skip_forward' }, { type: 'skip_forward' },
+          { type: 'jump_to_live', trigger: 'stalls' }, ...(suppressed ? [] : [{ type: 'skip_forward' }]),
+        ]);
+        expect(player.stats.recoveryActionCount).toBe(suppressed ? 3 : 4);
+        await player.destroy();
       });
 
       it('counts a detected stall that never recovers, without duration', async () => {
@@ -5811,6 +5957,39 @@ describe('MoqtPlayer', () => {
       expect(snap.ttffBreakdown!.setupCompleteMs).toBe(50);
 
       dateSpy.mockRestore();
+    });
+
+    it('stamps transport connection and session setup at their own moments', async () => {
+      const adapter = createMockAdapter();
+      const now = Date.now();
+      const dateSpy = vi.spyOn(Date, 'now').mockReturnValue(now);
+      let resolveTransport!: (transport: never) => void;
+      const config = { ...createConfig(adapter),
+        createTransport: vi.fn(() => new Promise<never>(resolve => { resolveTransport = resolve; })) };
+      const player = new MoqtPlayer(config);
+      const loadPromise = player.load();
+      await vi.waitFor(() => expect(config.createTransport).toHaveBeenCalled());
+      dateSpy.mockReturnValue(now + 20);
+      resolveTransport({} as never);
+      await vi.waitFor(() => expect(adapter.connect).toHaveBeenCalled());
+      dateSpy.mockReturnValue(now + 50);
+      adapter._connectResolve?.();
+      await loadPromise;
+
+      expect(player.stats.ttffBreakdown).toMatchObject({ transportConnectedMs: 20, setupCompleteMs: 50 });
+      dateSpy.mockRestore();
+    });
+
+    it('leaves transport and setup times unknown for an already-connected adapter', async () => {
+      const adapter = createMockAdapter();
+      const player = new MoqtPlayer({ url: 'https://relay.example.com/moq', namespace: 'live/broadcast',
+        catalogBootstrap: 'subscribe', connection: adapter as unknown as MoqtConnection });
+      try {
+        await player.load();
+        expect(player.stats.ttffBreakdown!.transportConnectedMs).toBeNull();
+        expect(player.stats.ttffBreakdown!.setupCompleteMs).toBeNull();
+        expect(adapter.connect).not.toHaveBeenCalled();
+      } finally { await player.destroy(); }
     });
 
     it('records catalogReceived after catalog object', async () => {

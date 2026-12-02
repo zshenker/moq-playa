@@ -86,6 +86,7 @@ import type {
   TrackProperties,
   TrackPropertyValue,
   SubscriptionStateMachine,
+  SessionReceiveStats,
 } from '@openmoq/transport';
 import type { SetupOptions, AuthorizationOptions, SubscribeOptions, RequestUpdateOptions, FetchOptions, JoiningFetchOptions, FetchAcceptOptions, TrackStatusAcceptOptions } from '@openmoq/transport';
 import { AuthorizationSession, AuthorizationError, type ConnectionAuthorization, type AuthorizationContext } from './authorization.js';
@@ -228,6 +229,7 @@ function windowCoversGroup(window: SubscriptionWindow, group: bigint): boolean {
 
 type PendingAliasEvent = {
   readonly kind: 'object';
+  readonly receivedAtMs?: number | undefined;
   readonly streamId: bigint;
   readonly object: MoqtObject;
   readonly ownerGeneration: bigint;
@@ -475,6 +477,24 @@ export class MoqtConnection {
   get transportInfo(): { readonly kind: 'webtransport' | 'quic'; readonly protocol: string | null } | null {
     return this.transport ? { kind: this.transportKind, protocol: this.transport.protocol || null } : null;
   }
+
+  /** @experimental Optional on-demand browser statistics; see WebTransportLike.getConnectionStats.
+   * Absent when the binding cannot read them; never exposes the transport handle. */
+  readonly getConnectionStats?: WebTransportLike['getConnectionStats'];
+
+  /**
+   * @experimental Detached receive snapshot, built only on call; omission means unavailable.
+   * Totals count every decoded object (subgroup, datagram, standalone/joining FETCH and fill),
+   * including receipts without a live owner, and peer-reset subgroup streams once.
+   * Subscriptions count only their delivered subgroup objects and datagrams; FETCH/fill stay in totals.
+   * Ended summaries retain the latest 32 removals; totals never lose their contributions.
+   * Requests count constructed sends and received requests, with at most one outcome each;
+   * refusal and PUBLISH_DONE code maps retain 16 names per direction plus overflow.
+   * Close is null until the final report, or local close; reads never change state.
+   */
+  readonly getStats?: () => SessionReceiveStats = () => ({ ...this.session.getReceiveStats(),
+    close: this._closeEmitted && this._terminalReport
+      ? { code: this._terminalReport.code, reason: this._terminalReport.reason } : null });
 
   /** Wire format codec for the active negotiated draft version. Set by {@link configureForVersion}. */
   private codec!: ControlCodec;
@@ -1161,6 +1181,9 @@ export class MoqtConnection {
    * Called when a SUBSCRIBE arrives from a remote subscriber.
    * The publisher should respond via acceptSubscribe() or rejectSubscribe().
    * @see draft-ietf-moq-transport-16 §9.5
+   * If unset, an unanswered request is refused with NOT_SUPPORTED when delivered.
+   * To answer later, set this hook (even just to record the request), then use
+   * the accept or reject calls above.
    */
   onSubscribe?: (
     requestId: bigint,
@@ -1186,12 +1209,18 @@ export class MoqtConnection {
    * Called when a PUBLISH arrives on a new inbound bidi stream (draft-18 §10.10).
    * Set `publish.onObject` to receive the track's objects, then respond via
    * acceptSubscribe(publish.requestId, publish.trackAlias) / rejectSubscribe().
+   * If unset, an unanswered request is refused with NOT_SUPPORTED when delivered.
+   * To answer later, set this hook (even just to record the request), then use
+   * the accept or reject calls above.
    */
   onPublish?: (publish: IncomingPublish) => void;
 
   /**
    * Called when a FETCH arrives on a new inbound bidi stream (draft-18 §10.12).
    * Inspect the Fetch and respond via acceptFetch(requestId, …) / rejectFetch().
+   * If unset, an unanswered request is refused with NOT_SUPPORTED when delivered.
+   * To answer later, set this hook (even just to record the request), then use
+   * the accept or reject calls above.
    */
   onFetch?: (requestId: bigint, fetch: Fetch) => void;
 
@@ -1199,6 +1228,9 @@ export class MoqtConnection {
    * Called when a TRACK_STATUS arrives on a new inbound bidi stream (draft-18
    * §10.14). One-shot: respond via acceptTrackStatus(requestId, params?) /
    * rejectTrackStatus(requestId, errorCode, reason); the stream then FINs.
+   * If unset, an unanswered request is refused with NOT_SUPPORTED when delivered.
+   * To answer later, set this hook (even just to record the request), then use
+   * the accept or reject calls above.
    */
   onTrackStatus?: (requestId: bigint, msg: TrackStatus) => void;
 
@@ -1220,6 +1252,9 @@ export class MoqtConnection {
    * (draft-18 §10.18) after validation. We are the publisher — answer via
    * acceptSubscribeNamespace / rejectSubscribeNamespace, then announce matching
    * namespaces with sendNamespace / sendNamespaceDone on the same stream.
+   * If unset, an unanswered request is refused with NOT_SUPPORTED when delivered.
+   * To answer later, set this hook (even just to record the request), then use
+   * the accept or reject calls above.
    */
   onSubscribeNamespace?: (requestId: bigint, msg: SubscribeNamespace) => void;
 
@@ -1234,6 +1269,9 @@ export class MoqtConnection {
    * (draft-18 §10.19) after validation. We are the publisher — answer via
    * acceptSubscribeTracks / rejectSubscribeTracks, then optionally report
    * unservable tracks with sendPublishBlocked on the same stream.
+   * If unset, an unanswered request is refused with NOT_SUPPORTED when delivered.
+   * To answer later, set this hook (even just to record the request), then use
+   * the accept or reject calls above.
    */
   onSubscribeTracks?: (requestId: bigint, msg: SubscribeTracks) => void;
 
@@ -1781,6 +1819,7 @@ export class MoqtConnection {
     // connect() owns the supplied transport from entry, including preflight
     // failures. A caller can always tear it down through close().
     this.transport = transport;
+    Object.assign(this, { getConnectionStats: transport.getConnectionStats?.bind(transport) });
     const transportKind = transport.kind ?? 'webtransport';
     let selectedVersion = this.session.draftVersion;
     let nativeRouting: MoqtSetupRouting | undefined;
@@ -3421,7 +3460,7 @@ export class MoqtConnection {
     return true;
   }
 
-  private deliverPublishEvent(pub: IncomingPublish, event: PendingAliasEvent): void {
+  private deliverPublishEvent(pub: IncomingPublish, event: PendingAliasEvent, owners?: readonly SubscriptionStateMachine[]): void {
     if (this.retainPublishEvent(pub.trackAlias, event, pub)) return;
     if (this._terminated || !this.publishAliasMaps.get(pub.trackAlias)?.includes(pub)) return;
     if (isDraft22(this.session.draftVersion)) {
@@ -3433,7 +3472,11 @@ export class MoqtConnection {
         if (this.hasDeliveredObject(owner, event.object)) return;
       } else if (window && !windowCoversGroup(window, event.header.groupId)) return;
     }
-    if (event.kind === 'object') pub.onObject?.(event.object);
+    if (event.kind === 'object') {
+      const owner = owners ? owners.find(sub => sub.requestId === pub.requestId) : this.session.getIncomingSubscription(pub.requestId);
+      if (owner && event.receivedAtMs !== undefined) owner.recordObjectReceived(event.object.kind === 'data' ? event.object.payload.byteLength : 0, event.receivedAtMs);
+      pub.onObject?.(event.object);
+    }
     else pub.onSubgroupClosed?.(event.header);
   }
 
@@ -3546,7 +3589,7 @@ export class MoqtConnection {
    * subscriptions; each receives it when its filter matches, at most once (the
    * publisher sends one copy per matching subscription).
    */
-  private deliverToSharedAlias(group: readonly RawSubState[], obj: MoqtObject): void {
+  private deliverToSharedAlias(group: readonly RawSubState[], obj: MoqtObject, atMs?: number, owners: readonly SubscriptionStateMachine[] = []): void {
     const groupId = BigInt(obj.groupId);
     const objectId = BigInt(obj.objectId);
     const key = `${groupId}/${String(obj.subgroupId ?? '')}/${objectId}`;
@@ -3558,6 +3601,7 @@ export class MoqtConnection {
       if (seen.has(key)) continue;
       seen.add(key);
       if (seen.size > SHARED_ALIAS_SEEN_LIMIT) seen.delete(seen.values().next().value!);
+      this.countDeliveredObject(obj, atMs, owners, raw.requestId);
       raw.sub.onObject?.(obj);
     }
   }
@@ -3616,7 +3660,16 @@ export class MoqtConnection {
       && (!owner.locationWindow || windowContains(owner.locationWindow, group, object)));
   }
 
-  private routeToTrackSubscription(streamId: bigint, obj: MoqtObject): boolean {
+  private countDeliveredObject(obj: MoqtObject, atMs: number | undefined,
+    owners: readonly SubscriptionStateMachine[], requestId?: bigint): void {
+    if (atMs === undefined || this._terminated) return; // Synthetic group-end events are not decoded objects.
+    const bytes = obj.kind === 'data' ? obj.payload.byteLength : 0;
+    for (const owner of owners) {
+      if (requestId === undefined || owner.requestId === requestId) owner.recordObjectReceived(bytes, atMs);
+    }
+  }
+
+  private routeToTrackSubscription(streamId: bigint, obj: MoqtObject, atMs?: number, owners: readonly SubscriptionStateMachine[] = []): boolean {
     const alias = BigInt(obj.trackAlias);
     if (!this.reboundAllowsObject(alias, obj.groupId, obj.objectId)) {
       this.objectReceiptObservers?.discard(obj, 'subscription policy');
@@ -3625,7 +3678,7 @@ export class MoqtConnection {
     const replay = this.pendingAliasReplays.get(alias);
     if (replay) {
       return this.appendPendingAliasReplay(replay, {
-        kind: 'object', streamId, object: obj, ownerGeneration: 0n,
+        kind: 'object', streamId, object: obj, ownerGeneration: 0n, receivedAtMs: atMs,
       });
     }
     if (isDraft22(this.session.draftVersion)) {
@@ -3638,11 +3691,12 @@ export class MoqtConnection {
           if (window && !windowContains(window, obj.groupId, obj.objectId)) continue;
           if (member.isPublishInitiated) {
             const pub = this.publishAliasMaps.get(alias)?.find(pub => pub.requestId === member.requestId);
-            if (pub) this.deliverPublishEvent(pub, { kind: 'object', streamId, object: obj, ownerGeneration: 0n });
+            if (pub) this.deliverPublishEvent(pub, { kind: 'object', streamId, object: obj, ownerGeneration: 0n, receivedAtMs: atMs }, owners);
             continue;
           }
           if (this.hasDeliveredObject(member, obj)) continue;
           const raw = this.rawSubscriptions.get(member.requestId);
+          this.countDeliveredObject(obj, atMs, owners, member.requestId);
           if (raw) raw.sub.onObject?.(obj);
           else generic.push(member);
         }
@@ -3653,19 +3707,19 @@ export class MoqtConnection {
     }
     const shared = this.sharedAliasSubs.get(alias);
     if (shared) {
-      this.deliverToSharedAlias(shared, obj);
+      this.deliverToSharedAlias(shared, obj, atMs, owners);
       return true;
     }
     const rawSub = this.rawAliasMaps.get(alias);
     if (rawSub) {
-      if (isDraft22(this.session.draftVersion)) this.deliverToSharedAlias([rawSub], obj);
-      else rawSub.sub.onObject?.(obj);
+      if (isDraft22(this.session.draftVersion)) this.deliverToSharedAlias([rawSub], obj, atMs, owners);
+      else { this.countDeliveredObject(obj, atMs, owners, rawSub.requestId); rawSub.sub.onObject?.(obj); }
       return true;
     }
     // draft-18 §10.10: objects for an accepted inbound PUBLISH route by alias.
     const pub = this.publishAliasMaps.get(alias)?.[0];
     if (pub) {
-      this.deliverPublishEvent(pub, { kind: 'object', streamId, object: obj, ownerGeneration: 0n });
+      this.deliverPublishEvent(pub, { kind: 'object', streamId, object: obj, ownerGeneration: 0n, receivedAtMs: atMs }, owners);
       return true;
     }
     // §11.1: the alias is tombstoned — its route was torn down synchronously,
@@ -3681,7 +3735,7 @@ export class MoqtConnection {
     }
     // An established generic subscribe() intentionally uses the connection-wide
     // onObject callback. A pending raw subscription elsewhere must not steal it.
-    if (this.session.getTrackByAlias(alias) !== undefined) return false;
+    if (this.session.getTrackByAlias(alias) !== undefined) { this.countDeliveredObject(obj, atMs, owners); return false; }
     // The publisher may deliver objects before its SUBSCRIBE_OK is processed
     // (control and data streams are not ordered relative to each other, §10.4);
     // dropping them would permanently starve the subscription of anything it
@@ -3690,8 +3744,8 @@ export class MoqtConnection {
     // while any is pending and replay once the alias binds — see
     // {@link bufferPendingAlias} for why this refuses aliases already claimed
     // by a torn-down subscription (§11.1) and fails closed on any limit.
-    if (this.bufferPendingAlias(alias, obj, undefined, streamId)) return true;
-    this.retainPublishEvent(alias, { kind: 'object', streamId, object: obj, ownerGeneration: 0n });
+    if (this.bufferPendingAlias(alias, obj, undefined, streamId, atMs)) return true;
+    this.retainPublishEvent(alias, { kind: 'object', streamId, object: obj, ownerGeneration: 0n, receivedAtMs: atMs });
     return false;
   }
 
@@ -3802,11 +3856,12 @@ export class MoqtConnection {
     obj: MoqtObject | undefined,
     closeHeader: SubgroupHeader | undefined,
     streamId: bigint = 0n,
+    atMs?: number,
   ): boolean {
     const replay = this.pendingAliasReplays.get(alias);
     if (replay) {
       const event: PendingAliasEvent = obj !== undefined
-        ? { kind: 'object', streamId, object: obj, ownerGeneration: 0n }
+        ? { kind: 'object', streamId, object: obj, ownerGeneration: 0n, receivedAtMs: atMs }
         : { kind: 'close', header: closeHeader!, ownerGeneration: 0n };
       return this.appendPendingAliasReplay(replay, event);
     }
@@ -3835,7 +3890,7 @@ export class MoqtConnection {
     }
     const pending = this.pendingAliasEvents.get(alias) ?? [];
     pending.push(obj !== undefined
-      ? { kind: 'object', streamId, object: obj, ownerGeneration }
+      ? { kind: 'object', streamId, object: obj, ownerGeneration, receivedAtMs: atMs }
       : { kind: 'close', header: closeHeader!, ownerGeneration });
     this.pendingAliasEvents.set(alias, pending);
     this.pendingAliasBytes.set(alias, currentAliasBytes + objectBytes);
@@ -3969,6 +4024,7 @@ export class MoqtConnection {
             this.objectReceiptObservers?.discard(event.object, 'subscription policy');
             continue;
           }
+          this.countDeliveredObject(event.object, event.receivedAtMs, this.session.getSubscriberRequestsForAlias(alias), replay.requestId);
           if (replay.raw) replay.raw.sub.onObject?.(event.object);
           else this.onObject?.(event.streamId, event.object);
         } else if (replay.raw) {
@@ -4463,7 +4519,7 @@ export class MoqtConnection {
   private admitUpdate(id: bigint, admit?: (id: bigint) => void): void {
     try { admit?.(id); }
     catch (error) {
-      if (!this.session.rollbackRequestUpdate(id) && this.draftVersion <= 16) this.closeSessionInternalError('Unsent update ID cannot be reclaimed after reentrant allocation');
+      if (!this.session.rollbackRequestUpdate(id, true) && this.draftVersion <= 16) this.closeSessionInternalError('Unsent update ID cannot be reclaimed after reentrant allocation');
       throw error;
     }
   }
@@ -4705,6 +4761,7 @@ export class MoqtConnection {
     // (a quiet local close fires no onClose, and cannot be upgraded into one).
     this._terminated = true;
     this._closeEmitted = true;
+    this._terminalReport = { code: Number(error ?? 0n), reason: reason ?? '', authoritative: true };
     this.localCloseIsGraceful = error === undefined || BigInt(error) === 0n;
     const actions = this.session.close(error, reason);
     this.failPendingRawSubscriptions(reason ?? 'Session closed');
@@ -5600,6 +5657,7 @@ export class MoqtConnection {
     if (pubAlias !== undefined) this.removePublishAliasMember(pubAlias, requestId);
     if (ownsRoute) this.armTerminatedAlias(pubAlias, null, /* strict */ false);
     const actions = this.session.rejectSubscribe(requestId, errorCode, reason);
+    this.inboundPublishTimeouts.delete(requestId);
     if (await this.writeInboundRequestResponse(requestId, actions)) {
       // §10.8: REQUEST_ERROR is the subscription's first AND terminal response
       // — flush deferred update acknowledgements behind it, then close BOTH
@@ -7578,18 +7636,18 @@ export class MoqtConnection {
           // Fire AFTER session processing so incomingSubscriptions is populated
           // when acceptSubscribe is called (§5.1: admission = a NEW SM identity,
           // and the session did not close on this message).
-          if (message.type === 'SUBSCRIBE' && this.onSubscribe) {
+          if (message.type === 'SUBSCRIBE') {
             const sub = message as Subscribe;
             const subAfter = this.session.getIncomingSubscription(sub.requestId);
             if (subAfter !== undefined && subAfter !== subBefore
                 && this.session.state !== SessionState.CLOSED) {
-              this.onSubscribe(sub.requestId, sub.trackNamespace, sub.trackName, sub.parameters as Map<bigint, any>);
+              await this.deliverRequest(this.onSubscribe, [sub.requestId, sub.trackNamespace, sub.trackName, sub.parameters as Map<bigint, unknown>], sub.requestId, this.rejectSubscribe);
             }
           }
           // draft-14/16: an inbound PUBLISH rides the CONTROL stream — surface
           // it to the application when the session admitted it, with the same
           // alias-routed IncomingPublish handle the draft-18 path builds.
-          if (message.type === 'PUBLISH' && this.onPublish) {
+          if (message.type === 'PUBLISH') {
             const pub = message as Publish;
             if (this.session.getIncomingSubscription(pub.requestId as bigint) !== undefined
                 && this.session.state !== SessionState.CLOSED) {
@@ -7602,7 +7660,7 @@ export class MoqtConnection {
                 onSubgroupClosed: null,
               });
               this.bindPublishAlias(incoming);
-              this.onPublish(incoming);
+              await this.deliverRequest(this.onPublish, [incoming], incoming.requestId, this.rejectSubscribe);
             }
           }
           // draft-14/16: an inbound FETCH rides the CONTROL stream — surface
@@ -7639,7 +7697,7 @@ export class MoqtConnection {
                   parkedJoin = true;
                 }
               }
-              if (!parkedJoin) this.onFetch?.(fReqId, f);
+              if (!parkedJoin) await this.deliverRequest(this.onFetch, [fReqId, f], fReqId, this.rejectFetch);
             }
           }
           // §5.1.1 (draft-14/16): an inbound UNSUBSCRIBE cancels the
@@ -7749,7 +7807,11 @@ export class MoqtConnection {
             continue;
           }
           const { datagram } = this.dataCodec!.decodeObjectDatagram(bytes, 0);
-          for (const owner of this.session.getSubscriberRequestsForAlias(datagram.trackAlias)) {
+          const owners = this.session.getSubscriberRequestsForAlias(datagram.trackAlias);
+          const receivedAtMs = datagramRead?.at ?? performance.now();
+          const receiveGeneration = this.session.receiveOwnerGeneration;
+          this.session.recordObjectReceived(datagram.payload.byteLength, receivedAtMs);
+          for (const owner of owners) {
             owner.updateLargestLocation(datagram.groupId, datagram.objectId);
           }
           // A whole datagram is one complete receive, whatever routing decides next.
@@ -7795,6 +7857,9 @@ export class MoqtConnection {
             await this.cancelMalformedObjectOwners(propertyFault, datagram.trackAlias);
             continue;
           }
+          const deliveredOwners = receiveGeneration === this.session.receiveOwnerGeneration ? owners
+            : this.session.getSubscriberRequestsForAlias(datagram.trackAlias);
+          for (const owner of deliveredOwners) owner.recordObjectReceived(datagram.payload.byteLength, receivedAtMs);
           this.onDatagram?.(datagram);
         } catch (err) {
           // §10.3.1, §10: Protocol violations (invalid flags, zero-length
@@ -8173,7 +8238,7 @@ export class MoqtConnection {
       const discard = !aliasDraining && doneAlias !== undefined
         ? this.applyTerminalStreamCount(doneAlias, BigInt(streamCount), originalId)
         : Promise.resolve();
-      await this.executeActions(this.session.handleInboundPublishDone(originalId));
+      await this.executeActions(this.session.handleInboundPublishDone(originalId, message.statusCode));
       this.onMessage?.(stamped);
       ctx.seal();
       this.inboundRequestContexts.delete(originalId);
@@ -8183,7 +8248,10 @@ export class MoqtConnection {
     }
 
     if (message.type === 'REQUEST_UPDATE') {
-      if (this.inboundRequestContexts.get(originalId) !== ctx) return; // DONE crossed an in-flight update.
+      if (this.inboundRequestContexts.get(originalId) !== ctx) { // DONE crossed an in-flight update.
+        this.session.recordDiscardedRequestUpdate(message.requestId, originalId);
+        return;
+      }
       // §10.14: TRACK_STATUS is one-shot — no REQUEST_UPDATE may follow it.
       if (ctx.openerKind === 'track-status') {
         throw new ProtocolViolationError('REQUEST_UPDATE is not valid on a TRACK_STATUS request stream');
@@ -8305,6 +8373,29 @@ export class MoqtConnection {
     this.terminate(Number(closeAction.error), closeAction.reason ?? fallbackReason);
   }
 
+  private deliverRequest<Args extends unknown[]>(
+    handler: ((...args: Args) => void) | undefined,
+    args: Args,
+    requestId: bigint,
+    reject: (requestId: bigint, errorCode: bigint, reason: string) => Promise<void>,
+  ): void | Promise<void> {
+    if (handler) {
+      handler.apply(this, args);
+      return;
+    }
+    // An observer may already have answered or cancelled before hook delivery.
+    const pending = this.session.getIncomingSubscription(requestId)?.isPending
+      || this.session.getIncomingFetch(requestId)?.isPending
+      || this.session.getIncomingTrackStatus(requestId) !== undefined
+      || this.session.getIncomingNamespaceSubscription(requestId)?.isPending
+      || this.session.getIncomingTrackSubscription(requestId)?.state === 'pending';
+    if (!pending) return;
+    // d14/16/18 §4; d22/23 §1.6: unsupported requests get NOT_SUPPORTED (0x3).
+    // Existing rejectors select the wire response and release state; request
+    // streams also FIN (d18 §3.3.2; d22/23 §6.4.2.3), without app processing.
+    return reject.call(this, requestId, 0x3n, 'Request is not supported');
+  }
+
   /** Validate + bind an inbound PUBLISH (§10.10). */
   private async bindInboundPublish(pub: Publish, ctx: InboundRequestStreamContext): Promise<void> {
     const requestId = pub.requestId as bigint;
@@ -8350,6 +8441,7 @@ export class MoqtConnection {
     // revoke the context before publishing mutable application callbacks.
     await Promise.resolve();
     if (ctx.cancelled) return;
+    if (!this.onPublish && !this.session.getIncomingSubscription(requestId)) return;
     // §11.1: refuse an inbound PUBLISH that reuses a Track Alias still guarded by
     // a terminating prior generation — binding it would risk misdelivering an old
     // late stream to this new track. Reject with REQUEST_ERROR (not a session
@@ -8385,11 +8477,11 @@ export class MoqtConnection {
     const props = this.trackPropsOf(pub);
     const pubObj = this.trackPropMs(props, 0x02n) ?? 0;
     const pubSub = this.trackPropMs(props, 0x06n) ?? 0;
-    this.inboundPublishTimeouts.set(requestId, { obj: pubObj, sub: pubSub });
+    if (this.session.getIncomingSubscription(requestId)?.isPending) this.inboundPublishTimeouts.set(requestId, { obj: pubObj, sub: pubSub });
     this.aliasPublisherTimeout.set(pubAlias, { obj: pubObj, sub: pubSub });
     const provisional = this.combineDeliveryTimeoutMs(pubObj, pubSub, 0, 0);
     if (provisional > 0) this.aliasDeliveryTimeoutMs.set(pubAlias, provisional);
-    this.onPublish?.(incoming);
+    await this.deliverRequest(this.onPublish, [incoming], requestId, this.rejectSubscribe);
   }
 
   /**
@@ -8445,7 +8537,7 @@ export class MoqtConnection {
     if (isDraft22(this.session.draftVersion) && sub.parameters.has(FILL_PARAMETERS)) {
       if (!this.rememberInboundFill(requestId, requestId, sub.parameters)) return;
     }
-    this.onSubscribe?.(requestId, sub.trackNamespace, sub.trackName, sub.parameters as Map<bigint, unknown>);
+    await this.deliverRequest(this.onSubscribe, [requestId, sub.trackNamespace, sub.trackName, sub.parameters as Map<bigint, unknown>], requestId, this.rejectSubscribe);
   }
 
   /**
@@ -8494,7 +8586,7 @@ export class MoqtConnection {
         return;
       }
     }
-    this.onFetch?.(requestId, fetch);
+    await this.deliverRequest(this.onFetch, [requestId, fetch], requestId, this.rejectFetch);
   }
 
   /** Timeout for a parked Joining Fetch (§10.12.2 "or the request times out"). */
@@ -8547,7 +8639,13 @@ export class MoqtConnection {
           continue;
         }
       }
-      this.onFetch?.(entry.requestId, entry.fetch);
+      const handler = this.onFetch;
+      try {
+        await this.deliverRequest(handler, [entry.requestId, entry.fetch], entry.requestId, this.rejectFetch);
+      } catch (error) {
+        if (handler) throw error;
+        // The default refusal must not strand other joins if this stream is gone.
+      }
     }
   }
 
@@ -8574,7 +8672,7 @@ export class MoqtConnection {
     this.inboundRequestContexts.set(requestId, ctx);
     await this.executeActions(actions);
     if (ctx.cancelled) return;
-    this.onTrackStatus?.(requestId, ts);
+    await this.deliverRequest(this.onTrackStatus, [requestId, ts], requestId, this.rejectTrackStatus);
   }
 
   /**
@@ -8645,7 +8743,7 @@ export class MoqtConnection {
     this.inboundRequestContexts.set(requestId, ctx);
     await this.executeActions(actions); // replenish only
     if (ctx.cancelled) return;
-    this.onSubscribeNamespace?.(requestId, sn);
+    await this.deliverRequest(this.onSubscribeNamespace, [requestId, sn], requestId, this.rejectSubscribeNamespace);
   }
 
   /**
@@ -8685,7 +8783,7 @@ export class MoqtConnection {
     this.inboundRequestContexts.set(requestId, ctx);
     await this.executeActions(actions); // replenish only
     if (ctx.cancelled) return;
-    this.onSubscribeTracks?.(requestId, st);
+    await this.deliverRequest(this.onSubscribeTracks, [requestId, st], requestId, this.rejectSubscribeTracks);
   }
 
   /**
@@ -8746,6 +8844,7 @@ export class MoqtConnection {
     let buf: Uint8Array = initial;
     let fetchReceiver: FetchReceiverState | undefined;
     let readTerminal: DataStreamReadTerminal = 'peer-fin';
+    let subgroupStream = false;
 
     try {
       // Phase 1: Accumulate bytes and decode the stream header
@@ -8781,6 +8880,7 @@ export class MoqtConnection {
       }
 
       if (headerResult.type === 'subgroup') {
+        subgroupStream = true;
         const header = headerResult.header as SubgroupHeader;
         const subgroupAlias = header.trackAlias as bigint;
         const discardReason = this.admitSubscriberStream(subgroupAlias);
@@ -8963,6 +9063,10 @@ export class MoqtConnection {
       const terminal: DataStreamTerminal = locallyDiscarded
         ? 'local-discard'
         : streamErrorCode !== undefined ? 'reset' : 'error';
+      const alias = this.incomingSubgroupAliases.get(streamId);
+      if (subgroupStream && terminal === 'reset' && !terminated && alias !== undefined) {
+        this.session.recordSubgroupReset(this.session.getSubscriberRequestsForAlias(alias), streamErrorCode!);
+      }
       // An attempt cut off here ends before the error and stream-close notifications.
       this.objectReception?.interrupt(reader,
         locallyDiscarded ? 'local-discard' : terminated ? 'connection-closed' : terminal === 'reset' ? 'reset' : 'error',
@@ -9146,8 +9250,21 @@ export class MoqtConnection {
     // d16/d18 §5.1.2: receipt starts at the first Object byte. A carrier
     // that predates its binding never acquires head authority retroactively.
     const streamBinding = this.session.getTrackByAlias(header.trackAlias);
-    let objectOwners: SubscriptionStateMachine[] | undefined;
+    let objectOwners: readonly SubscriptionStateMachine[] | undefined;
     let headObserved = false;
+    let receiveGeneration = -1, receiveToken: number | undefined;
+    let receiveOwners: readonly SubscriptionStateMachine[] = [];
+    let headBindingCurrent = false;
+    const refreshOwners = () => {
+      if (receiveGeneration === this.session.receiveOwnerGeneration) return;
+      receiveGeneration = this.session.receiveOwnerGeneration;
+      const token = this.session.receiveOwnerToken(header.trackAlias);
+      if (token !== receiveToken) {
+        receiveToken = token;
+        receiveOwners = this.session.getSubscriberRequestsForAlias(header.trackAlias);
+      }
+      headBindingCurrent = !!streamBinding && this.session.getTrackByAlias(header.trackAlias) === streamBinding;
+    };
     this.objectReception?.objectsBegin(reader, buf.length, () => this.subgroupReceptionCarrier(streamId, header, true));
 
     while (true) {
@@ -9155,8 +9272,8 @@ export class MoqtConnection {
       if (this.locallyDiscardedReaders.has(reader)) return 'local-discard';
       // Try to decode an object from the buffer
       if (buf.length > 0) {
-        objectOwners ??= streamBinding && this.session.getTrackByAlias(header.trackAlias) === streamBinding
-          ? this.session.getSubscriberRequestsForAlias(header.trackAlias) : [];
+        refreshOwners();
+        objectOwners ??= headBindingCurrent ? receiveOwners : [];
         if (!headObserved) {
           try {
             const head = this.dataCodec!.decodeSubgroupObjectHeader(buf, 0, header.hasExtensions, previousObjectId, isFirstObject);
@@ -9172,6 +9289,8 @@ export class MoqtConnection {
             previousObjectId,
             isFirstObject,
           );
+          const receivedAtMs = performance.now();
+          this.session.recordObjectReceived(object.payload.byteLength, receivedAtMs);
           const objectStart = buf;
           buf = buf.subarray(bytesRead);
           objectOwners = undefined;
@@ -9252,7 +9371,8 @@ export class MoqtConnection {
             receipts?.discard(delivered, 'late');
             return 'local-discard';
           }
-          if (!this.routeToTrackSubscription(streamId, delivered)) {
+          refreshOwners();
+          if (!this.routeToTrackSubscription(streamId, delivered, receivedAtMs, receiveOwners)) {
             this.onObject?.(streamId, delivered);
           }
           previousObjectId = object.objectId;
@@ -9348,6 +9468,7 @@ export class MoqtConnection {
 
           // Distinguish between FetchObject and FetchEndOfRange
           if ('payload' in item) {
+            this.session.recordFetchedObjectReceived(item.payload.byteLength, performance.now());
             // FetchObject
             const delivered: MoqtObjectData = {
               kind: 'data',
@@ -9528,6 +9649,7 @@ export class MoqtConnection {
           isFirstObject = false;
 
           if ('payload' in item) {
+            this.session.recordFetchedObjectReceived(item.payload.byteLength, performance.now());
             const delivered: MoqtObjectData = {
               kind: 'data',
               trackAlias: 0n, // fetch objects carry no track alias

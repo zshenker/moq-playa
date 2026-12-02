@@ -65,6 +65,7 @@ import { WatchdogController } from './watchdog.js';
 import { MediaLivenessMonitor, type LivenessTrack } from './media-liveness.js';
 import { PlayerStateMachine, PlayerState, type PlayerStateValue } from './state.js';
 import type { PlayerEventMap } from './events.js';
+import { diagnosticTeardown } from './diagnostics.js';
 import type { PlayerConnectionObservation, PlayerDiagnosticConnection, PlayerDiagnosticSnapshot } from './diagnostics.js';
 import {
   DEFAULT_PLAYER_CONFIG,
@@ -154,7 +155,7 @@ interface LocmafChunkDetails {
   readonly timescale: number;
   readonly baseMediaDecodeTime: bigint;
 }
-import type { MediaSourceLike, MediaAppendQueueLease, MediaSwitchRecovery, VideoPresentation, AudioOutputLike } from './interfaces.js';
+import type { VideoPlayoutCounters, MediaSourceLike, MediaAppendQueueLease, MediaSwitchRecovery, VideoPresentation, VideoRendererLike, AudioOutputLike } from './interfaces.js';
 import { CommandDispatcher, type DispatcherOutputObserver } from './command-dispatcher.js';
 import { LiveCatchUp, type PlaybackRateOutput } from './live-catch-up.js';
 import { LocRateOutput } from './loc-rate-output.js';
@@ -168,6 +169,7 @@ import { computePlaybackDelayUs,
   handlePipelineCommand as doPipelineCommand,
   handlePipelineEvent as doPipelineEvent,
   handleRecoveryAction as doRecoveryAction,
+  videoDecoderQueueDepth,
   type TrackInfo,
 } from './player-pipeline.js';
 import {
@@ -966,6 +968,8 @@ export class MoqtPlayer {
     owner: NonNullable<MoqtPlayer['videoPayloadMeasurement']>['owner'];
     cadence: LocGroupCadence;
   } | null = null;
+  /** Stats retain the last source duration independently of adaptation's active input lifetime. */
+  private videoBufferCadence: { track: string; durationUs: number } | null = null;
   /** Group-count buffer depth remains an approximation, with a two-second fallback. */
   private get estimatedGopDurationUs(): number {
     const current = this.videoGroupCadence;
@@ -981,8 +985,32 @@ export class MoqtPlayer {
    * Sans-I/O playback pipelines — one per media track.
    * @see draft-ietf-moq-loc-01 §4.2 (decode order)
    */
-  private videoPipeline: PlaybackPipeline | null = null;
-  private audioPipeline: PlaybackPipeline | null = null;
+  private readonly sampledGapCounts = new WeakMap<PlaybackPipeline, number>();
+  private pipelineGapCount = 0;
+  private usedFramePlayback = false;
+  private usedVideoFramePlayback = false;
+  private usedMediaElementPlayback = false;
+  private _videoPipeline: PlaybackPipeline | null = null;
+  private _audioPipeline: PlaybackPipeline | null = null;
+  private get videoPipeline(): PlaybackPipeline | null { return this._videoPipeline; }
+  private set videoPipeline(value: PlaybackPipeline | null) {
+    if (value) { this.usedFramePlayback = true; this.usedVideoFramePlayback = true; }
+    if (value !== this._videoPipeline) { this.samplePipelineGapCount(this._videoPipeline); this.sampleFrameCounts(this._videoPipeline); }
+    this._videoPipeline = value;
+  }
+  private get audioPipeline(): PlaybackPipeline | null { return this._audioPipeline; }
+  private set audioPipeline(value: PlaybackPipeline | null) {
+    if (value) this.usedFramePlayback = true;
+    if (value !== this._audioPipeline) this.samplePipelineGapCount(this._audioPipeline);
+    this._audioPipeline = value;
+  }
+
+  private samplePipelineGapCount(pipeline: PlaybackPipeline | null): void {
+    if (!pipeline) return;
+    const count = pipeline.gapCount ?? 0;
+    this.pipelineGapCount += Math.max(0, count - (this.sampledGapCounts.get(pipeline) ?? 0));
+    this.sampledGapCounts.set(pipeline, count);
+  }
 
   /** Shared A/V sync controller — audio-master model. @see draft-ietf-moq-loc-01 §2.3.1.1 */
   private syncController: SyncController | null = null;
@@ -1006,7 +1034,75 @@ export class MoqtPlayer {
    * buffering, decoding, and rendering via <video>.
    * @see draft-ietf-moq-cmsf-00 §3 (CMAF Packaging)
    */
-  private mediaSource: MediaSourceLike | null = null;
+  private _mediaSource: MediaSourceLike | null = null;
+  private get mediaSource(): MediaSourceLike | null { return this._mediaSource; }
+  private set mediaSource(value: MediaSourceLike | null) {
+    if (value) this.usedMediaElementPlayback = true;
+    if (value !== this._mediaSource) { this.sampleFrameCounts(this._mediaSource); this.sampleVideoPlayout(this._mediaSource); }
+    this._mediaSource = value;
+  }
+  private _statsRenderer: VideoRendererLike | null = null;
+  private get statsRenderer(): VideoRendererLike | null { return this._statsRenderer; }
+  private set statsRenderer(value: VideoRendererLike | null) {
+    if (value !== this._statsRenderer) { this.sampleFrameCounts(this._statsRenderer); this.sampleVideoPlayout(this._statsRenderer); }
+    this._statsRenderer = value;
+  }
+  private readonly videoPlayout: { -readonly [K in keyof VideoPlayoutCounters]: number } = {};
+  private readonly sampledVideoPlayout = new WeakMap<object, typeof this.videoPlayout>();
+  private sampleVideoPlayout(output: VideoPlayoutCounters | null): void {
+    if (!output) return;
+    const previous = this.sampledVideoPlayout.get(output) ?? {};
+    for (const key of ['freezeCount', 'totalFreezesDuration', 'pauseCount', 'totalPausesDuration'] as const) try {
+      const value = output[key];
+      if (value === undefined) continue;
+      this.videoPlayout[key] = (this.videoPlayout[key] ?? 0) + Math.max(0, value - (previous[key] ?? 0));
+      previous[key] = Math.max(value, previous[key] ?? 0);
+    } catch { /* Optional counters cannot interrupt playback or diagnostics. */ }
+    this.sampledVideoPlayout.set(output, previous);
+  }
+
+  private breakVideoContinuity(): void {
+    this.breakOutputVideoContinuity(this.statsRenderer);
+    this.breakOutputVideoContinuity(this.mediaSource);
+  }
+  private breakOutputVideoContinuity(output: Pick<VideoRendererLike, 'breakVideoContinuity'> | null | undefined): void {
+    try { output?.breakVideoContinuity?.(); }
+    catch { /* Optional measurement cannot interrupt playback. */ }
+  }
+  private readonly sampledFrameCounts = new WeakMap<object, readonly [number, number]>();
+  private keyframesSubmitted: number | undefined;
+  private readonly sampledKeyframes = new WeakMap<object, number>();
+  private sampleKeyframes(pipeline: Partial<Pick<PlaybackPipeline, 'keyframesSubmitted'>> | null): void {
+    const count = pipeline?.keyframesSubmitted;
+    if (pipeline && count !== undefined) {
+      const previous = this.sampledKeyframes.get(pipeline) ?? 0;
+      this.keyframesSubmitted = (this.keyframesSubmitted ?? 0) + Math.max(0, count - previous);
+      this.sampledKeyframes.set(pipeline, Math.max(count, previous));
+    }
+  }
+  private framesDropped = 0;
+  private hasMeasuredNativeVideoDrops = false;
+  private frameDenominator = 0;
+  // Weak keys prevent restored owners being counted twice without retaining retired outputs.
+  private sampleFrameCounts(part: (Pick<VideoRendererLike, 'lateFramesDiscarded'>
+    & Partial<Pick<PlaybackPipeline, 'objectsDiscardedBeforeDecodeByReason' | 'staleObjectsDiscardedFromSkippedGroups' | 'keyframesSubmitted'>>
+    & Pick<MediaSourceLike, 'cumulativeDroppedVideoFrames' | 'cumulativeTotalVideoFrames'>) | null): void {
+    if (!part) return;
+    try {
+      this.sampleKeyframes(part);
+      const nativeDrops = part.cumulativeDroppedVideoFrames, nativeTotal = part.cumulativeTotalVideoFrames;
+      if (nativeDrops !== undefined) this.hasMeasuredNativeVideoDrops = true;
+      const lateDrops = part.lateFramesDiscarded ?? 0;
+      const drops = (nativeDrops ?? 0) + lateDrops + (part.staleObjectsDiscardedFromSkippedGroups ?? 0)
+        + Object.entries(part.objectsDiscardedBeforeDecodeByReason ?? {}).reduce((sum, [reason, count]) =>
+          ['treated as a replay', 'stale group', 'track superseded', 'decoder reset'].includes(reason) ? sum : sum + count, 0);
+      const denominator = nativeDrops !== undefined || nativeTotal !== undefined ? nativeTotal ?? 0 : drops - lateDrops;
+      const previous = this.sampledFrameCounts.get(part) ?? [0, 0];
+      this.framesDropped += Math.max(0, drops - previous[0]);
+      this.frameDenominator += Math.max(0, denominator - previous[1]);
+      this.sampledFrameCounts.set(part, [Math.max(drops, previous[0]), Math.max(denominator, previous[1])]);
+    } catch { /* Optional counters cannot interrupt playback or stats reads. */ }
+  }
   /**
    * Per-track LOCMAF reconstruction state, keyed by issued namespace and name: each decoder is
    * seeded from that track's CMAF Header and turns LOCMAF Objects back into
@@ -1249,7 +1345,26 @@ export class MoqtPlayer {
   private videoTimingMapped = false;
   private videoTimingSource: VideoTimingSource | undefined;
   private mappedClockOwner: object | null = null;
-  private audioOutput: AudioOutputLike | null = null;
+  private _audioOutput: AudioOutputLike | null = null;
+  private get audioOutput(): AudioOutputLike | null { return this._audioOutput; }
+  private set audioOutput(value: AudioOutputLike | null) {
+    if (value !== this._audioOutput) this.sampleAudioPlayout();
+    this._audioOutput = value;
+  }
+  private readonly audioPlayout: { -readonly [K in keyof NonNullable<PlayerDiagnosticSnapshot['audioPlayout']>]: number } = {};
+  private readonly sampledAudioPlayout = new WeakMap<AudioOutputLike, typeof this.audioPlayout>();
+  private sampleAudioPlayout(): void {
+    const output = this.audioOutput;
+    if (!output) return;
+    const previous = this.sampledAudioPlayout.get(output) ?? {};
+    for (const key of ['runDryCount', 'runDrySilenceMs', 'scheduledDurationMs'] as const) try {
+      const value = output[key];
+      if (value === undefined) continue;
+      this.audioPlayout[key] = (this.audioPlayout[key] ?? 0) + Math.max(0, value - (previous[key] ?? 0));
+      previous[key] = Math.max(value, previous[key] ?? 0);
+    } catch { /* Optional counters cannot interrupt playback or diagnostics. */ }
+    this.sampledAudioPlayout.set(output, previous);
+  }
   private lastAudioDomainOwner: object | null = null;
   private lastAudioDomain: AudioTimelineReference['domain'] | null = null;
   private readonly installedDecoderConfigurations = new Map<'video' | 'audio', InstalledDecoderConfiguration>();
@@ -1305,7 +1420,7 @@ export class MoqtPlayer {
   /** Injectable clock for playback timing (microseconds). */
   private readonly clock: ClockSource;
 
-  /** QUIC handshake RTT — used for startup buffer network classification. */
+  /** Transport connection setup time (construction to ready), not a round-trip time; sets the render cushion floor. */
   private _handshakeRttMs: number | undefined;
 
 
@@ -1495,6 +1610,7 @@ export class MoqtPlayer {
     frame?: { readonly attempt: LocSeekAttempt; readonly cancel: () => void; readonly cancelPending: () => void };
     deadlineMs?: number | undefined;
     oldTrackName: string;
+    oldBitrate: number | undefined;
     oldSourceKey?: string;
     newTrackName: string;
     newSourceKey?: string;
@@ -1652,14 +1768,16 @@ export class MoqtPlayer {
   /** Only playback-admitted Objects advance the handover watermark. */
   private readonly deliveredLocations = new WeakMap<object, { group: bigint; object: bigint }>();
   private readonly deliverySubscriptions = new Map<bigint, object>();
+  private readonly pipelineSubscriptions = new WeakMap<PlaybackPipeline, object>();
 
   /** One initial retrieval and its completed/abandoned fence per issued owner. */
   private readonly warmMediaOwners = new Map<object, WarmMediaOwner>();
 
-  private recordDeliveredObject(obj: { kind: MoqtObject['kind']; trackAlias: bigint; groupId: bigint; objectId: bigint }): void {
+  private recordDeliveredObject(obj: { kind: MoqtObject['kind']; trackAlias: bigint; groupId: bigint; objectId: bigint }, pipeline?: PlaybackPipeline): void {
     if (obj.kind !== 'data') return;
     const sub = this.deliverySubscriptions.get(BigInt(obj.trackAlias));
     if (!sub) return;
+    if (pipeline) this.pipelineSubscriptions.set(pipeline, sub);
     const previous = this.deliveredLocations.get(sub);
     const location = { group: BigInt(obj.groupId), object: BigInt(obj.objectId) };
     if (!previous || location.group > previous.group || location.group === previous.group && location.object > previous.object) {
@@ -2639,7 +2757,7 @@ export class MoqtPlayer {
     // Invalidate old asynchronous retypes before destroying their resources.
     this.commandDispatcher = null; this.cmafAssembler = null; this.mediaSource = null;
     this.pendingRetypes.clear(); this.retypingMedia.clear(); this.mediaSelection = null;
-    this.videoPipeline = null; this.audioPipeline = null; this.audioOutput = null;
+    this.statsRenderer = null; this.videoPipeline = null; this.audioPipeline = null; this.audioOutput = null;
     this.syncController = null; this.recoveryController = null; this.locRateOutput = null;
     this.pipelinesCreated = false;
     this.cmafInitialized = false; this.cmafPendingInit = null; this.cmafVideoSynced = false;
@@ -2776,6 +2894,7 @@ export class MoqtPlayer {
    * @see draft-jennings-moq-metrics-02 (informational)
    */
   get stats(): Readonly<PlayerStats> {
+    this.samplePipelineGapCount(this.videoPipeline); this.samplePipelineGapCount(this.audioPipeline);
     // LOC timing gauges sampled at snapshot time (null on the CMAF path):
     // the live adaptive gap fuse and the render cushion actually applied
     // (same formula as recomputeVideoRenderTime — observability only).
@@ -2794,8 +2913,16 @@ export class MoqtPlayer {
         displayedVideoFrames: quality.displayedVideoFrames, creationTimeMs: quality.creationTimeMs,
       });
     } catch { /* Optional adapter measurements cannot break the stats getter. */ }
+    this.sampleFrameCounts(this.videoPipeline); this.sampleFrameCounts(this.statsRenderer); this.sampleFrameCounts(this.mediaSource);
+    const snapshot = this._stats.snapshot(locGauges);
+    const totalFrames = snapshot.framesDecoded + this.frameDenominator;
     return Object.freeze({
-      ...this._stats.snapshot(locGauges),
+      ...snapshot,
+      framesDropped: this.framesDropped,
+      dropRatio: totalFrames > 0 ? this.framesDropped / totalFrames : 0,
+      gapCount: snapshot.gapCount + this.pipelineGapCount,
+      loc: { ...snapshot.loc, gapDetectedCount: snapshot.loc.gapDetectedCount + this.pipelineGapCount },
+      ...this.readBufferDepths(),
       currentLatencyMs: captureTimestampAgeMs ?? 0,
       captureTimestampAgeMs,
       videoPlaybackQuality,
@@ -2803,6 +2930,27 @@ export class MoqtPlayer {
       videoPresentationObservation: this.readVideoPresentationObservation(),
       ...(this.audioTimingMapped ? { avSkewMs: null, avSkewEwmaMs: null } : {}),
     });
+  }
+
+  private videoBufferDurationUs(): number | null {
+    const selected = this._selection.video, measured = this.videoBufferCadence;
+    return measured && selected && measured.track === identityKey(selected.namespaceFields, selected.name)
+      ? measured.durationUs : null;
+  }
+
+  /** Buffer depths at read time. Reads only: no smoothing, measurement or cadence state advances. */
+  private readBufferDepths(): Pick<PlayerStats, 'videoBufferDepth' | 'audioBufferDepth' | 'videoDecoderQueueDepth'> {
+    let aheadUs: number | null = null;
+    try { aheadUs = this.mediaSource?.getBufferAheadUs?.() ?? null; }
+    catch { /* Optional adapter measurements cannot break the stats getter. */ }
+    const elementS = aheadUs !== null && Number.isFinite(aheadUs) && aheadUs >= 0 ? aheadUs / 1_000_000 : 0;
+    const video = this.videoPipeline, durationUs = this.videoBufferDurationUs() ?? 0;
+    return {
+      videoBufferDepth: video ? video.bufferedGroupCount * durationUs / 1_000_000
+        : this._selection.video ? elementS : 0,
+      audioBufferDepth: !this.audioPipeline && this._selection.audio ? elementS : 0,
+      videoDecoderQueueDepth: videoDecoderQueueDepth(this.videoCommandDispatcher()) ?? 0,
+    };
   }
 
   /**
@@ -3371,7 +3519,7 @@ export class MoqtPlayer {
       this.discardMediaInput(input, 'track superseded'); return;
     }
     const pipeline = mediaType === 'video' ? this.videoPipeline : this.audioPipeline;
-    if (pipeline) this.recordDeliveredObject(frame);
+    if (pipeline) this.recordDeliveredObject(frame, pipeline);
     if (!pipeline) this.discardMediaInput(input, 'not attached');
     else if (samples && frame.kind === 'data') pipeline.pushSampleObject(frame, samples, input, {
       ...(delivery?.backfill ? { backfill: true } : {}), allowIndependentGap: samples[0]?.chunk.type === 'key',
@@ -3824,7 +3972,7 @@ export class MoqtPlayer {
     const done = new Promise<void>(resolve => { settle = resolve; });
     const sw: NonNullable<MoqtPlayer['pendingVideoSwitch']> = {
       connection: switchConn, generation, mediaSource: this.mediaSource,
-      oldRequestId: currentVideoRequestId, oldTrackName: currentVideoTrackName ?? currentTrack.name,
+      oldRequestId: currentVideoRequestId, oldTrackName: currentVideoTrackName ?? currentTrack.name, oldBitrate: currentTrack.bitrate,
       newTrackName: trackName, newRequestId: null, newTrackPackaging: mediaTrackPackaging(targetTrack.packaging),
       targetTrack, catalog: this._catalogState, initData: undefined, cmafContext: undefined,
       ...(this.keyedCmafIdentity ? {
@@ -4205,7 +4353,7 @@ export class MoqtPlayer {
     const toFlush = keyframeIdx >= 0 ? staged.slice(keyframeIdx) : staged;
     for (const entry of keyframeIdx > 0 ? staged.slice(0, keyframeIdx) : []) this.discardMediaInput(entry.input, 'awaiting keyframe');
     for (const { obj: stagedObj, headers: stagedHeaders, samples, input } of toFlush) {
-      if (this.videoPipeline) this.recordDeliveredObject(stagedObj);
+      if (this.videoPipeline) this.recordDeliveredObject(stagedObj, this.videoPipeline);
       if (!this.videoPipeline) this.discardMediaInput(input, 'not attached');
       else if (samples && stagedObj.kind === 'data') this.videoPipeline.pushSampleObject(stagedObj, samples, input, { allowIndependentGap: samples[0]?.chunk.type === 'key' });
       else if (input) this.videoPipeline.pushObject(stagedObj, stagedHeaders, input);
@@ -4447,7 +4595,7 @@ export class MoqtPlayer {
     const issued = sw.newRequestId === null ? undefined : this.activeSubscriptions.get(sw.newRequestId);
     const newTrack = adopted?.track ?? (issued === undefined ? undefined : this.catalogTrackFor(sw.newTrackName,
       issued.namespace ?? namespaceFields(this.config.namespace), 'video'));
-    this.commitVideoQuality(newTrack);
+    this.commitVideoQuality(newTrack, sw.oldBitrate, sw.reason);
     if (adopted && sw.historical) sw.historical.attempt.videoSelection = this.mseSelection('video');
     this.refreshMediaSelection({ video: adopted?.identity ?? this.acceptedSelection('video') });
     this.emitQualityEvent('quality_switched', {
@@ -4567,6 +4715,13 @@ export class MoqtPlayer {
     return ['cmaf-append-stages', 'loc-video-stages', 'loc-audio-stages'];
   }
 
+  private locDiagnosticGraphs(): PreparedFramePipelines[] {
+    return [...this.retiringLocDiagnosticGraphs ?? [], ...[this.preparingLocSeek, this.activeLocSeek].flatMap(attempt => {
+      return attempt ? [...attempt.playback.videoDiagnosticGraphs, ...(attempt.output ? [attempt.output] : []),
+        ...(attempt.videoOutput ? [attempt.videoOutput] : [])] : [];
+    })];
+  }
+
   private bindLocDiagnostics(runtime: MediaDiagnosticRuntime | undefined): void {
     let binding = this.locDiagnosticBindings;
     if (binding && binding.runtime !== runtime) {
@@ -4584,10 +4739,7 @@ export class MoqtPlayer {
       };
       this.locDiagnosticBindings = binding;
     }
-    const graphs = [...this.retiringLocDiagnosticGraphs ?? [], ...[this.preparingLocSeek, this.activeLocSeek].flatMap(attempt => {
-      return attempt ? [...attempt.playback.videoDiagnosticGraphs, ...(attempt.output ? [attempt.output] : []),
-        ...(attempt.videoOutput ? [attempt.videoOutput] : [])] : [];
-    })];
+    const graphs = this.locDiagnosticGraphs();
     const pipelines = [...new Set([this.videoPipeline, this.audioPipeline,
       ...graphs.flatMap(graph => [graph.pipelines.videoPipeline, graph.pipelines.audioPipeline])]
       .filter((pipeline): pipeline is PlaybackPipeline => pipeline !== null))];
@@ -4663,6 +4815,21 @@ export class MoqtPlayer {
 
   /** On-demand copied metadata for optional tooling; never retains media or credentials. */
   diagnosticSnapshot(): PlayerDiagnosticSnapshot {
+    this.sampleVideoPlayout(this.statsRenderer); this.sampleVideoPlayout(this.mediaSource);
+    this.sampleFrameCounts(this.mediaSource);
+    let audioContextPlaybackStats: AudioOutputLike['audioContextPlaybackStats'];
+    try {
+      const stats = this.audioOutput?.audioContextPlaybackStats;
+      if (stats) {
+        const { underrunDuration, underrunEvents, totalDuration, averageLatency, minimumLatency, maximumLatency } = stats;
+        if ([underrunDuration, underrunEvents, totalDuration, averageLatency, minimumLatency, maximumLatency].every(Number.isFinite)) {
+          audioContextPlaybackStats = { underrunDuration, underrunEvents, totalDuration, averageLatency, minimumLatency, maximumLatency };
+        }
+      }
+    } catch { /* Optional diagnostics. */ }
+    this.sampleAudioPlayout();
+    this.sampleKeyframes(this.videoPipeline);
+    for (const graph of this.locDiagnosticGraphs()) this.sampleKeyframes(graph.pipelines.videoPipeline);
     const connections: PlayerDiagnosticConnection[] = [];
     const add = (connection: MoqtConnection | null | undefined, endpoint: string | undefined) => {
       if (!connection || connections.some(c => c.connection === connection)) return;
@@ -4680,6 +4847,9 @@ export class MoqtPlayer {
       namespace: [...trackNamespaceFields(track, this.config.namespace)], name: track.name,
       mediaType: track.role ?? null, codec: track.codec ?? null, packaging: track.packaging ?? null,
     }));
+    let elementBufferUs: number | null = null;
+    try { elementBufferUs = this.mediaSource?.getBufferAheadUs?.() ?? null; }
+    catch { /* Optional adapter measurements cannot break a snapshot. */ }
     const subscriptions: PlayerDiagnosticSnapshot['subscriptions'][number][] = [];
     for (const [requestId, sub] of this.activeSubscriptions) {
       const connection = sub.trackAlias !== null && this.supersededRouting?.aliases.has(sub.trackAlias)
@@ -4703,7 +4873,35 @@ export class MoqtPlayer {
         + (this.locDiagnosticBindings?.pipelines.reduce((sum, pipeline) => sum + pipeline.inputEvidenceLossCount, 0) ?? 0),
     }; }
     catch { /* A faulty custom diagnostics getter cannot break a player snapshot. */ }
-    return { destroyed: this._destroyed, state: this.state, connections, tracks, subscriptions, ...(mediaStages ? { mediaStages } : {}) };
+    const pipelineOwner = (pipeline: PlaybackPipeline | null, mediaType: 'video' | 'audio') => {
+      const selected = this.mseSelection(mediaType);
+      return !this.activeLocSeek && subscriptions.find(sub => sub.trackAlias !== null
+        && sub.connection === this.connection && identityKey(sub.namespace, sub.name) === selected?.key
+        && this.activeSubscriptions.get(sub.requestId) === (pipeline && this.pipelineSubscriptions.get(pipeline)));
+    };
+    const pipelineJitter: NonNullable<PlayerDiagnosticSnapshot['pipelineJitter']>[number][] = [];
+    for (const [mediaType, pipeline] of [['video', this.videoPipeline], ['audio', this.audioPipeline]] as const) {
+      const jitterEmaMs = pipeline?.jitterEmaMs, jitterVarMs = pipeline?.jitterVarMs;
+      const owner = pipelineOwner(pipeline, mediaType);
+      if (owner && jitterEmaMs !== undefined && jitterVarMs !== undefined) pipelineJitter.push({
+        connection: owner.connection, requestId: owner.requestId, jitterEmaMs, jitterVarMs,
+      });
+    }
+    const groupId = this.videoPipeline?.currentGroupId, consumer = pipelineOwner(this.videoPipeline, 'video');
+    return { ...(groupId !== undefined && groupId >= 0n && consumer
+      ? { currentVideoGroup: { connection: consumer.connection, requestId: consumer.requestId, groupId } } : {}),
+      playbackPaths: { video: this.usedVideoFramePlayback || (!this.config.disableVideo && this.mseSelection('video') !== null),
+        videoBuffer: this.videoPipeline !== null ? this.videoBufferDurationUs() !== null
+          : elementBufferUs !== null && Number.isFinite(elementBufferUs) && elementBufferUs >= 0
+            && !this.config.disableVideo && this.mseSelection('video') !== null,
+        frame: this.usedFramePlayback, videoFrame: this.usedVideoFramePlayback,
+        mediaElement: this.usedMediaElementPlayback, videoDrops: this.usedVideoFramePlayback || this.hasMeasuredNativeVideoDrops },
+      ...(this.keyframesSubmitted !== undefined ? { keyframesSubmitted: this.keyframesSubmitted } : {}),
+      ...(pipelineJitter.length ? { pipelineJitter } : {}),
+      ...(Object.keys(this.videoPlayout).length ? { videoPlayout: { ...this.videoPlayout } } : {}),
+      ...(Object.keys(this.audioPlayout).length ? { audioPlayout: { ...this.audioPlayout } } : {}),
+      ...(audioContextPlaybackStats ? { audioContextPlaybackStats } : {}),
+      destroyed: this._destroyed, state: this.state, connections, tracks, subscriptions, ...(mediaStages ? { mediaStages } : {}) };
   }
 
   /**
@@ -4954,7 +5152,7 @@ export class MoqtPlayer {
           this.discardMediaInput(input, deliveryState === PlayerState.PAUSED ? 'paused' : 'route retired'); return;
         }
       }
-      if (pipeline) this.recordDeliveredObject(obj);
+      if (pipeline) this.recordDeliveredObject(obj, pipeline);
       if (pipeline && (mediaType === 'video' || mediaType === 'audio') && obj.kind === 'data'
           && !delivery?.backfill && !delivery?.fetched && headers.captureTimestamp !== undefined) {
         const record = this.livePlaybackRecord(), previous = record?.newest.get(mediaType);
@@ -5291,6 +5489,7 @@ export class MoqtPlayer {
         transport.close();
         throw new Error('Player destroyed or connection superseded during transport creation');
       }
+      this._stats.recordTransportConnected();
       this._handshakeRttMs = transport.handshakeRttMs;
       if (this._handshakeRttMs !== undefined) {
         const classification = this._handshakeRttMs < 1 ? 'LAN (2 frames)'
@@ -5334,11 +5533,12 @@ export class MoqtPlayer {
     if (this.subscriptionManager) this.subscriptionManager.draftVersion = conn.draftVersion;
 
     this.watchPublisher(conn);
-    this._stats.recordTransportConnected();
-    this._stats.recordSetupComplete();
+    if (this._adapterOwned) this._stats.recordSetupComplete();
+    // A custom connection that reports no draft keeps the historical 0n.
+    const draft: unknown = conn.draftVersion;
     this.emitter.emit('session_established', {
       type: 'session_established',
-      selectedVersion: 0n,
+      selectedVersion: Number.isSafeInteger(draft) ? BigInt(draft as number) : 0n,
     });
 
     // Watchdog: expect catalog within 10s (unless externally injected)
@@ -5698,6 +5898,7 @@ export class MoqtPlayer {
     // Same transaction shape as play(): validate, commit everything, announce
     // last. See play() for why the announcement cannot come earlier.
     const fromState = this.applyState(PlayerState.PAUSED);
+    this.breakVideoContinuity();
     this.subscriptionManager?.invalidateMediaInputs();
     this.livePlaybackOwner = null;
     this.stopLiveCatchUp();
@@ -5828,6 +6029,8 @@ export class MoqtPlayer {
       return;
     }
 
+    const seekOwner = {};
+    this._stats.recordSeek('started', seekOwner);
     // Emit seeking event before pipeline reset
     this.emitter.emit('seeking', {
       type: 'seeking',
@@ -5840,6 +6043,7 @@ export class MoqtPlayer {
     // rather than censoring an outage that is still running. The LOC path is
     // cancelled inside CommandDispatcher.flush() below; CMAF needs its own
     // call, and it must land before the resets.
+    this.breakVideoContinuity();
     this.mediaSource?.cancelStallEpisode?.();
 
     // Reset playback pipelines — flush jitter buffer, decoder state, sync reference.
@@ -5870,6 +6074,7 @@ export class MoqtPlayer {
           },
         }).catch((err: unknown) => {
           const cause = err instanceof Error ? err : new Error(String(err));
+          this._stats.recordSeek('failed', seekOwner);
           this.log.warn('REQUEST_UPDATE seek failed for reqId=%s: %s', requestId, cause.message);
           this.emitError(createPlayerError(
             'degraded', 'connection', PlayerErrorCode.SEEK_FAILED,
@@ -5880,6 +6085,7 @@ export class MoqtPlayer {
       }
     }
 
+    this._stats.recordSeek('landed', seekOwner);
     // Emit seeked event — optimistic (REQUEST_UPDATE sent, awaiting objects)
     this.emitter.emit('seeked', {
       type: 'seeked',
@@ -10661,9 +10867,11 @@ export class MoqtPlayer {
     this.lastLiveJumpUs = now;
     record.since = null;
     const dispatcher = this.commandDispatcher!;
-    dispatcher.flush();
+    const stallDurationMs = dispatcher.flush();
+    if (stallDurationMs !== undefined) this._stats.recordStallRecovered(stallDurationMs);
     // LOC audio is independently decodable; retire decodes carrying pre-jump render times.
     dispatcher.dispatch({ type: 'reset', mediaType: 'audio', reason: 'live latency jump' });
+    this._stats.recordRecoveryAction();
     this.emitter.emit('recovery_action', { type: 'recovery_action',
       action: { type: 'jump_to_live', trigger: 'latency', byMs: Math.round(byUs / 1000) } });
   }
@@ -10716,7 +10924,8 @@ export class MoqtPlayer {
     this.lateAudioAsksUs.length = 0;
     this.lateAudioDebtUs += byUs;
     sync.slipReference(byUs);
-    dispatcher.flush();
+    const stallDurationMs = dispatcher.flush();
+    if (stallDurationMs !== undefined) this._stats.recordStallRecovered(stallDurationMs);
     dispatcher.dispatch({ type: 'reset', mediaType: 'audio', reason: 'sustained late audio' });
     return true;
   }
@@ -11245,7 +11454,11 @@ export class MoqtPlayer {
    */
   async destroy(): Promise<void> {
     if (this._destroyed) return;
+    this.sampleKeyframes(this.videoPipeline);
+    for (const graph of this.locDiagnosticGraphs()) this.sampleKeyframes(graph.pipelines.videoPipeline);
     this._destroyed = true;
+    const capture = diagnosticTeardown.get(this); diagnosticTeardown.delete(this);
+    try { capture?.(); } catch { /* Optional report failures cannot interrupt teardown. */ }
     this.catalogReselection?.cancel(); this.catalogReselection = null;
     this.stopLiveCatchUp();
     const retirementFailures: unknown[] = [];
@@ -11366,7 +11579,8 @@ export class MoqtPlayer {
       for (const stream of this.subgroupStreams.values()) stream.releaseReceiving?.();
       this.subgroupStreams.clear();
       this.mseCompletions = null;
-      this.videoPipeline = null;
+      this.statsRenderer = null; this.videoPipeline = null;
+      this.videoBufferCadence = null;
       this.audioPipeline = null;
       this.syncController = null;
       this.recoveryController = null;
@@ -13914,13 +14128,13 @@ export class MoqtPlayer {
         this.log.info('First frame rendered');
         this.emitter.emit('first_frame', { type: 'first_frame' });
       },
-      onStallRecovered: (durationMs) => {
+      onStallRecovered: (durationMs, countDuration = true) => {
         if (this.videoDeliveryEnding()) return;
-        this._stats.recordStallRecovered(durationMs);
+        if (countDuration) this._stats.recordStallRecovered(durationMs);
         this.emitter.emit('stall_recovered', { type: 'stall_recovered', durationMs });
       },
       onStall: (durationMs) => {
-        if (this.videoDeliveryEnding()) return;
+        if (this.videoDeliveryEnding()) return false;
         this._stats.recordStall(durationMs);
         this.emitter.emit('stall', { type: 'stall', durationMs });
         // A closed session still contributes stall stats, but cannot recover media.
@@ -13951,6 +14165,7 @@ export class MoqtPlayer {
           // Tell relay to restart from live edge
           this.requestFreshSubscriptionStart('video');
 
+          this._stats.recordRecoveryAction();
           this.emitter.emit('recovery_action', {
             type: 'recovery_action',
             action: { type: 'jump_to_live', trigger: 'stalls' },
@@ -13963,6 +14178,7 @@ export class MoqtPlayer {
         // must self-detect via stall rate.
         if (this.recoveryController) {
           const action = this.recoveryController.evaluate({ type: 'stall' as any, durationMs } as any);
+          this._stats.recordRecoveryAction();
           this.emitter.emit('recovery_action', {
             type: 'recovery_action',
             action,
@@ -14142,6 +14358,7 @@ export class MoqtPlayer {
     this.audioPipeline = pipelines.audioPipeline;
     this.syncController = pipelines.syncController;
     const outputs = pipelines.frameOutput;
+    this.statsRenderer = outputs?.renderer ?? null;
     this.locRateOutput = (this.config.maxCatchUpRate ?? 1) > 1 && !!(pipelines.videoPipeline || pipelines.audioPipeline)
       && (!pipelines.videoPipeline || outputs?.renderer?.setPlaybackRate)
       && (!pipelines.audioPipeline || outputs?.audioOutput?.setPlaybackRate
@@ -15217,7 +15434,6 @@ export class MoqtPlayer {
   private handlePipelineEvent(mediaType: 'video' | 'audio', evt: PlaybackEvent): void {
     // Stats: record event-level metrics before delegating
     if (evt.type === 'gap_detected') this._stats.recordGapDetected();
-    if (evt.type === 'recovery') this._stats.recordRecoveryAction();
     if (evt.type === 'partial_group_abandoned' && mediaType === 'video') {
       this.lastLocPartialAbandonUs = this.clock.now();
       this.locHealthyRenderCount = 0;
@@ -15234,6 +15450,7 @@ export class MoqtPlayer {
       recoveryHook: (action) => {
         const result = this.hooks.onRecovery.run(action);
         if (result) {
+          this._stats.recordRecoveryAction();
           doRecoveryAction(result, mediaType, this.qualityController, this.log, {
             onQualityReduced: (newTrack) => {
               if (!this.mediaRecoveryOwnsConnection(this.connection)) return;
@@ -15465,6 +15682,7 @@ export class MoqtPlayer {
         restart.refusal = null;
         restart.failure = null;
         restart.attempts++;
+        this._stats.recordRecoveryAction();
         this.emitter.emit('recovery_action', {
           type: 'recovery_action',
           action: {
@@ -15947,6 +16165,8 @@ export class MoqtPlayer {
     }
     // An explicitly dependent start cannot establish an independently playable Group.
     current.cadence.observe(BigInt(obj.groupId), headers.videoFrameMarking?.independent === false ? {} : headers);
+    const durationUs = current.cadence.durationUs;
+    if (durationUs !== null) this.videoBufferCadence = { track: owner.sourceKey, durationUs };
   }
 
   /** Retire receipts captured before a whole-output reset without changing media policy. */
@@ -16291,6 +16511,7 @@ export class MoqtPlayer {
 
     // Now that the replacement exists and its outcome is observed, announce it.
     if (cause === 'too_far_behind') {
+      this._stats.recordRecoveryAction();
       this.emitter.emit('recovery_action', {
         type: 'recovery_action',
         action: { type: 'track_resubscribe', trigger: 'too_far_behind', trackName, mediaType },
@@ -16528,7 +16749,7 @@ export class MoqtPlayer {
     let settle!: () => void;
     const done = new Promise<void>(resolve => { settle = resolve; });
     const sw: NonNullable<MoqtPlayer['pendingVideoSwitch']> = {
-      connection, generation, mediaSource: this.mediaSource, oldRequestId: null, oldTrackName: old.name,
+      connection, generation, mediaSource: this.mediaSource, oldRequestId: null, oldTrackName: old.name, oldBitrate: old.bitrate,
       newTrackName: target.name, newRequestId: null, newTrackPackaging: mediaTrackPackaging(target.packaging),
       targetTrack: target, catalog: this._catalogState!, initData: undefined, cmafContext: undefined,
       phase: 'preparing', requestReleased: false, failure: undefined, stagedBytes: 0, stagedObjects: 0, stagedSamples: 0,
@@ -16654,6 +16875,7 @@ export class MoqtPlayer {
         attempt.tracks.splice(index, 1, targetTrack);
         attempt.retrievals.set('video', retrieval); attempt.preparingRetrievals.delete(retrieval);
         attempt.preparingRetrievals.add(previous); attempt.videoOutput = graph;
+        this.statsRenderer = graph.output.renderer ?? null;
         this.videoPipeline = graph.pipelines.videoPipeline;
         this.installedDecoderConfigurations.set('video', configuration);
         this.currentVideoCodec = target.codec ?? null;
@@ -16662,7 +16884,7 @@ export class MoqtPlayer {
         try {
           // Match the paused-quality contract: controller/configuration follow
           // adopted output; public success still waits for the actual picture.
-          this.commitVideoQuality(actual);
+          this.commitVideoQuality(actual, old.bitrate, reason);
           if (!baseCurrent()) return;
           this.refreshMediaSelection({ video: { name: actual.name, namespaceFields: targetNs } });
         } finally {
@@ -16709,7 +16931,7 @@ export class MoqtPlayer {
             onPresented: () => { presented = true; finish(); },
             onGraphCreated: () => { this.refreshLocFrameResources(attempt); this.bindLocDiagnostics(this.mediaDiagnosticRuntime); },
             onGraphRetiring: graph => { (this.retiringLocDiagnosticGraphs ??= new Set()).add(graph); },
-            onGraphRetired: graph => { this.retiringLocDiagnosticGraphs?.delete(graph); this.refreshLocFrameResources(attempt); this.bindLocDiagnostics(this.mediaDiagnosticRuntime); },
+            onGraphRetired: graph => { this.sampleKeyframes(graph.pipelines.videoPipeline); this.retiringLocDiagnosticGraphs?.delete(graph); this.refreshLocFrameResources(attempt); this.bindLocDiagnostics(this.mediaDiagnosticRuntime); },
             onCommand: command => {
               if (!current()) return;
               if (command.type === 'configure') this._stats.recordDecoderConfigured();
@@ -17017,8 +17239,11 @@ export class MoqtPlayer {
       const retained = candidate, requiresReset = retained?.requiresReset ?? true;
       if (!stillAdmitted() || !admitted() || candidate !== retained) return;
       if (requiresReset) failReplacement(error);
-      else this.emitError(createPlayerError('degraded', 'player', PlayerErrorCode.SEEK_FAILED,
-        `Historical video retrieval stopped: ${error.message}`, { cause: error }));
+      else {
+        this._stats.recordSeek('failed', attempt.epoch);
+        this.emitError(createPlayerError('degraded', 'player', PlayerErrorCode.SEEK_FAILED,
+          `Historical video retrieval stopped: ${error.message}`, { cause: error }));
+      }
     }, () => phase === 'preparing' ? plan.location.groupId : null);
     attempt.preparingRetrievals.add(retrieval);
     const retainedCandidate = candidate, retainedRetrieval = retrieval;
@@ -17310,7 +17535,8 @@ export class MoqtPlayer {
     if (this.preparingLocSeek === attempt) this.preparingLocSeek = null;
     if (this.activeLocSeek === attempt) this.activeLocSeek = null;
     if (attempt.output && this.commandDispatcher === attempt.output.pipelines.commandDispatcher) {
-      this.commandDispatcher = null; this.videoPipeline = null; this.audioPipeline = null;
+      this.commandDispatcher = null; this.statsRenderer = null; this.videoPipeline = null; this.audioPipeline = null;
+      this.audioOutput = null;
       this.frameOutputResources = [];
     }
     const failures: unknown[] = [];
@@ -17368,6 +17594,7 @@ export class MoqtPlayer {
     let oldDispatcher = this.commandDispatcher;
     const quality = continuation?.reason === 'quality' ? continuation.quality : undefined;
     const resume = continuation?.reason === 'resume' ? continuation.resume : undefined;
+    const fromBitrate = quality && selection.video ? this.catalogTrackFor(quality.fromTrackName, selection.video.namespaceFields, 'video')?.bitrate : undefined;
     quality?.preparation?.validate();
     if (!this.config.createFrameOutput) throw new Error('Frame-mode seek requires createFrameOutput');
     const tracks: SeekRetrievalTrack[] = [], outputs: LocSeekTrack[] = [];
@@ -17455,6 +17682,7 @@ export class MoqtPlayer {
           toTrackName: quality.toTrackName, reason: quality.reason, error: cause });
         return;
       }
+      this._stats.recordSeek('failed', epoch);
       const report = createPlayerError(committed ? 'fatal' : 'degraded', 'player', PlayerErrorCode.SEEK_FAILED,
         `LOC seek media preparation failed: ${cause.message}`, { cause });
       if (committed) this.failCatalogPlayback(report); else this.emitError(report);
@@ -17470,6 +17698,7 @@ export class MoqtPlayer {
         }
       },
       onGraphRetired: graph => {
+        this.sampleKeyframes(graph.pipelines.videoPipeline);
         this.retiringLocDiagnosticGraphs?.delete(graph);
         if (this.retiringLocDiagnosticGraphs?.size === 0) this.retiringLocDiagnosticGraphs = undefined;
         this.refreshLocFrameResources(attempt);
@@ -17491,10 +17720,15 @@ export class MoqtPlayer {
             throw new Error('Frame quality target decoder configuration changed');
           }
         }
+        if (attempt.reason === 'seek') {
+          this.breakVideoContinuity();
+          this.breakOutputVideoContinuity(output.output.renderer);
+        }
         const previous = this.activeLocSeek, oldVideo = this.videoPipeline, oldAudio = this.audioPipeline;
         const initialDispatcher = attempt.initialDispatcher; attempt.initialDispatcher = null;
         attempt.output = output; attempt.videoOutput = output; this.activeLocSeek = attempt;
         if (this.preparingLocSeek === attempt) this.preparingLocSeek = null;
+        this.statsRenderer = output.output.renderer ?? null;
         this.videoPipeline = output.pipelines.videoPipeline; this.audioPipeline = output.pipelines.audioPipeline;
         this.commandDispatcher = output.pipelines.commandDispatcher; this.syncController = output.pipelines.syncController;
         this.recoveryController = output.pipelines.recoveryController; this.frameOutputResources = output.resources;
@@ -17510,7 +17744,7 @@ export class MoqtPlayer {
           if (quality) {
             const target = quality.preparation!.track;
             if (quality.reason === 'manual') this.qualityController?.lockManual();
-            this.commitVideoQuality(target);
+            this.commitVideoQuality(target, fromBitrate, quality.reason);
             if (!live()) return;
             this.refreshMediaSelection({ video: { name: target.name, namespaceFields: trackNamespaceFields(target, this.config.namespace) } });
           }
@@ -17544,6 +17778,7 @@ export class MoqtPlayer {
           this.emitQualityEvent('quality_switched', { type: 'quality_switched',
             fromTrackName: quality.fromTrackName, toTrackName: quality.toTrackName, reason: quality.reason });
         }
+        if (!continuation) this._stats.recordSeek('landed', epoch);
         if (!continuation) this.emitter.emit('seeked', { type: 'seeked', actualTimeMs,
           groupId: Number(actualLocation.groupId), objectId: Number(actualLocation.objectId) });
       },
@@ -17588,6 +17823,7 @@ export class MoqtPlayer {
       onFailure: (error, kind, current) => {
         if (!current()) return;
         if (kind !== 'live') { failed(error); return; }
+        this._stats.recordSeek('failed', epoch);
         this.emitError(createPlayerError('degraded', 'player', PlayerErrorCode.SEEK_FAILED,
           `Live ${track.role} continuation unavailable: ${error.message}`, { cause: error }));
       },
@@ -17603,6 +17839,7 @@ export class MoqtPlayer {
       && (this.state === PlayerState.PLAYING || this.state === PlayerState.PAUSED))).setPlaying(this.playbackIntent === true);
     this.seekPosition.begin(epoch, timeMs);
     try {
+      if (!continuation) this._stats.recordSeek('started', epoch);
       if (!continuation) this.emitter.emit('seeking', { type: 'seeking', targetTimeMs: timeMs });
       if (quality) this.emitQualityEvent('quality_switching', { type: 'quality_switching', fromTrackName: quality.fromTrackName,
         toTrackName: quality.toTrackName, reason: quality.reason });
@@ -17750,6 +17987,7 @@ export class MoqtPlayer {
     const failed = (error: Error): void => {
       if (!live()) return;
       const committed = attempt.committed;
+      this._stats.recordSeek('failed', epoch);
       const report = createPlayerError(committed ? 'fatal' : 'degraded', 'player', PlayerErrorCode.SEEK_FAILED,
         `Seek media preparation failed: ${error.message}`, { cause: error });
       if (committed && adopted !== null && this.ownedSeekOutput === adopted && this.mseOutputEpoch === epoch
@@ -17833,6 +18071,7 @@ export class MoqtPlayer {
           if (!admitted()) return;
           if (!owned || accepted !== this.ownedSeekOutput) { failed(error); return; }
         } else if (kind === 'planning' && !attempt.positioned) { failed(error); return; }
+        this._stats.recordSeek('failed', epoch);
         this.emitError(createPlayerError('degraded', 'player', PlayerErrorCode.SEEK_FAILED,
           kind === 'live' ? `Live ${role} continuation unavailable: ${error.message}`
             : `Historical ${role} retrieval stopped: ${error.message}`, { cause: error }));
@@ -17867,6 +18106,7 @@ export class MoqtPlayer {
           this.retireMediaSubscription(id, connection);
           void connection.unsubscribe(varint(id)).catch(() => {});
         }
+        this.breakOutputVideoContinuity(source);
         source.cancelStallEpisode?.();
         // The seek now replaces the output; a refused or still-preparing seek leaves playback, and this, as they were.
         this.revokeVideoSwitchRecovery();
@@ -17892,6 +18132,7 @@ export class MoqtPlayer {
         if (!this.seekPosition.activate(epoch, this.seekPositionReader(resource))) return;
         if (!live()) return;
         attempt.positioned = true;
+        this._stats.recordSeek('landed', epoch);
         this.emitter.emit('seeked', { type: 'seeked', actualTimeMs: sample.currentTime * 1000, ...target });
         this.finishMseSeekInput(attempt);
       },
@@ -17913,6 +18154,7 @@ export class MoqtPlayer {
     })).setPlaying(this.playbackIntent === true);
     this.seekPosition.begin(epoch, timeMs);
     try {
+      this._stats.recordSeek('started', epoch);
       this.emitter.emit('seeking', { type: 'seeking', targetTimeMs: timeMs });
       if (live()) { playback.start(); pump(); } else this.retireMseSeek(attempt);
     } catch (error) { this.retireMseSeek(attempt); this.seekPosition.retire(epoch); throw error; }
@@ -17942,14 +18184,14 @@ export class MoqtPlayer {
   }
 
 
-  private commitVideoQuality(newTrack: CatalogTrack | undefined): void {
+  private commitVideoQuality(newTrack: CatalogTrack | undefined, fromBitrate: number | undefined, reason: string): void {
     if (newTrack) {
-      this._stats.recordQualitySwitch(defined({
+      this._stats.recordCommittedQualitySwitch(defined({
         codec: newTrack.codec,
         bitrate: newTrack.bitrate,
         width: newTrack.width,
         height: newTrack.height,
-      }));
+      }), fromBitrate, reason);
     }
     // Commit QualityController to the new track index.
     if (newTrack && this._catalogState && this.qualityController) {
