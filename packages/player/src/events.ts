@@ -510,6 +510,21 @@ export interface AbrProbeEvent {
   readonly estimateKbps: number | null;
   readonly targetTrackName: string;
   readonly upshift: boolean;
+  /** Why a probe was inconclusive or failed. */
+  readonly reason?: string;
+  /** A measured probe: bytes counted and the window they were timed over. */
+  readonly bytes?: number;
+  readonly durationMs?: number;
+  /** The burst arrived too fast to time from its own first object: `estimateKbps` is a lower bound. */
+  readonly lowerBound?: boolean;
+  /** The verdict came before the burst ended, and the rest was cancelled. */
+  readonly early?: boolean;
+  /** No upshift: the burst was too small to judge, and a larger one follows soon. */
+  readonly retryLarger?: boolean;
+  /** No upshift: a full measurement below the rate already being played. */
+  readonly belowCurrent?: boolean;
+  /** No upshift: how long until the next probe may start. */
+  readonly nextProbeInMs?: number;
 }
 
 /**

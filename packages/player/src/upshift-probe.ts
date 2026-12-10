@@ -48,8 +48,12 @@ export class ProbeMeter {
   private bytes = 0;
   private objects = 0;
 
-  /** @param sentUs When the FETCH was sent, if known: anchors the lower bound. */
-  constructor(private readonly sentUs?: number) {}
+  /**
+   * @param sentUs When the FETCH was sent, if known: anchors the lower bound.
+   * @param pathRttUs The connection's minimum round-trip time, if known: the
+   *   part of the lower bound's window spent on propagation, not on the burst.
+   */
+  constructor(private readonly sentUs?: number, private readonly pathRttUs?: number) {}
 
   observeProbe(bytes: number, atUs: number): void {
     this.objects++;
@@ -78,6 +82,16 @@ export class ProbeMeter {
    * object. Both stamps err the safe way (sent no later, received no
    * earlier), so the round trip makes the bound conservative but never
    * optimistic. Without a send time it falls back to `minDurationUs`.
+   *
+   * On a long path that round trip is most of the window: at 700 ms a 90 kB
+   * burst can never score above about 1 Mb/s, whatever the link carries. With
+   * the connection's minimum round-trip time known, it is taken out. The
+   * burst crossed the bottleneck no earlier than the request's one-way trip
+   * after sending and no later than the response's one-way trip before its
+   * last object arrived, and the minimum round trip is no longer than those
+   * two together, so the bound still never overstates the link. It is not
+   * cut below `minDurationUs`, or below the uncorrected window if that is
+   * shorter.
    */
   result(minBytes: number, minDurationUs: number, early = false, endUs?: number): ProbeResult {
     if (this.firstUs === null || this.objects < 2) return { kind: 'inconclusive', reason: 'too few objects' };
@@ -87,7 +101,11 @@ export class ProbeMeter {
       return { kind: 'measured', linkKbps: (this.bytes * 8) / spanUs * 1000, bytes: this.bytes, durationUs: spanUs, early, lowerBound: false };
     }
     const bytes = this.bytes + this.firstBytes;
-    const durationUs = this.sentUs === undefined ? minDurationUs : Math.max(endAt - this.sentUs, 1_000);
+    const sinceSentUs = this.sentUs === undefined ? null : endAt - this.sentUs;
+    const durationUs = sinceSentUs === null ? minDurationUs
+      : this.pathRttUs !== undefined && this.pathRttUs > 0
+        ? Math.max(sinceSentUs - this.pathRttUs, Math.min(sinceSentUs, minDurationUs), 1_000)
+        : Math.max(sinceSentUs, 1_000);
     return { kind: 'measured', linkKbps: (bytes * 8) / durationUs * 1000, bytes, durationUs, early, lowerBound: true };
   }
 }
@@ -104,9 +122,12 @@ export interface UpshiftProbeOptions {
    * A probe with no object by this long after its request found no spare
    * capacity: on a full link a low-priority FETCH gets no turn at all.
    * It fails then, rather than holding the delivery-lag signal off until
-   * `timeoutUs`.
+   * `timeoutUs`. With the path's round-trip time known, the wait is at least
+   * `firstByteRtts` round trips (never past `timeoutUs`): on a long path the
+   * first object cannot arrive within a fixed second even on an idle link.
    */
   readonly firstByteUs: number;
+  readonly firstByteRtts: number;
   readonly minBytes: number;
   readonly minDurationUs: number;
   /**
@@ -135,6 +156,7 @@ export const DEFAULT_UPSHIFT_PROBE_OPTIONS: UpshiftProbeOptions = {
   timeoutUs: 4_000_000,
   // An unloaded path answers in about one round trip.
   firstByteUs: 1_000_000,
+  firstByteRtts: 3,
   // A low rung's partial group can be only ~15 kB; a whole range arriving
   // inside minDurationUs is scored as a lower bound over that window.
   minBytes: 8_000,
@@ -165,7 +187,11 @@ export type ProbeVerdict =
   | { readonly upshift: true; readonly estimateKbps: number; readonly result: ProbeResult }
   | { readonly upshift: false; readonly estimateKbps: number | null; readonly result: ProbeResult;
     /** The burst was too small to judge; the next probe follows soon and should ask for more. */
-    readonly retryLarger: boolean };
+    readonly retryLarger: boolean;
+    /** A full measurement below the rate already being played: the next probe waits the longest backoff. */
+    readonly belowCurrent?: boolean;
+    /** How long until the next probe may start. */
+    readonly nextProbeInUs: number };
 
 /**
  * Probing schedule: at most one probe in flight, exponential backoff after a
@@ -174,7 +200,8 @@ export type ProbeVerdict =
  */
 export class UpshiftProbe {
   private inFlight: { id: number; meter: ProbeMeter; startedUs: number; handle: ProbeHandle | null;
-    requiredKbps: number; onVerdict: (v: ProbeVerdict) => void } | null = null;
+    requiredKbps: number; currentKbps: number | undefined; firstByteUs: number;
+    onVerdict: (v: ProbeVerdict) => void } | null = null;
   private nextProbeUs = 0;
   private backoffUs: number;
   private seq = 0;
@@ -215,14 +242,21 @@ export class UpshiftProbe {
     request: ProbeRequest;
     /** Total bitrate the step needs: the next video rung plus any audio. */
     requiredKbps: number;
+    /** Total bitrate being played now (video plus audio), if known. */
+    currentKbps?: number;
+    /** The connection's minimum round-trip time, if known. */
+    pathRttUs?: number;
     issue: (request: ProbeRequest, arrive: (bytes: number) => void, end: (ok: boolean, reason?: string, retryable?: boolean) => void) => ProbeHandle;
     onVerdict: (verdict: ProbeVerdict) => void;
   }): void {
     if (this.inFlight) return;
     const id = ++this.seq;
     const startedUs = this.clock.now();
-    const state = { id, meter: new ProbeMeter(startedUs), startedUs, handle: null as ProbeHandle | null,
-      requiredKbps: params.requiredKbps, onVerdict: params.onVerdict };
+    const rtt = params.pathRttUs !== undefined && params.pathRttUs > 0 ? params.pathRttUs : undefined;
+    const firstByteUs = rtt === undefined ? this.options.firstByteUs
+      : Math.min(this.options.timeoutUs, Math.max(this.options.firstByteUs, rtt * this.options.firstByteRtts));
+    const state = { id, meter: new ProbeMeter(startedUs, rtt), startedUs, handle: null as ProbeHandle | null,
+      requiredKbps: params.requiredKbps, currentKbps: params.currentKbps, firstByteUs, onVerdict: params.onVerdict };
     this.inFlight = state;
     const current = () => this.inFlight?.id === id;
     try {
@@ -277,8 +311,8 @@ export class UpshiftProbe {
     if (!state) return;
     const now = this.clock.now(), waitedUs = now - state.startedUs;
     const reason = waitedUs > this.options.timeoutUs ? 'timed out'
-      : state.meter.elapsedUs(now) === null && waitedUs > this.options.firstByteUs
-        ? `no probe data within ${Math.round(this.options.firstByteUs / 1000)} ms` : null;
+      : state.meter.elapsedUs(now) === null && waitedUs > state.firstByteUs
+        ? `no probe data within ${Math.round(state.firstByteUs / 1000)} ms` : null;
     if (reason === null) return;
     this.finish({ kind: 'failed', reason });
     state.handle?.cancel();
@@ -294,28 +328,38 @@ export class UpshiftProbe {
     const small = supplyLimited && !enough
       && (result.kind === 'inconclusive' || (result.kind === 'measured' && result.lowerBound));
     const retryLarger = small && this.smallStreak < this.options.maxSmallRetries;
-    let verdict: ProbeVerdict;
-    if (result.kind === 'measured') {
-      verdict = enough
-        ? { upshift: true, estimateKbps: result.linkKbps, result }
-        : { upshift: false, estimateKbps: result.linkKbps, result, retryLarger };
-    } else {
-      verdict = { upshift: false, estimateKbps: null, result, retryLarger };
-    }
-    this.history.push({ ...verdict, atUs: now });
-    if (this.history.length > 32) this.history.shift();
-    if (verdict.upshift) {
+    // A full measurement (not a lower bound) below what is already being
+    // played says the link is at its limit: probing again soon would only
+    // take from the live media. A downshift starts the schedule over.
+    const belowCurrent = !enough && !retryLarger && result.kind === 'measured' && !result.lowerBound
+      && state.currentKbps !== undefined && state.currentKbps > 0 && result.linkKbps < state.currentKbps;
+    if (enough) {
       this.backoffUs = this.options.initialBackoffUs;
       this.smallStreak = 0;
     } else if (retryLarger) {
       // Not evidence about the link: neither back off nor double the backoff.
       this.smallStreak++;
       this.nextProbeUs = now + this.options.smallRetryUs;
+    } else if (belowCurrent) {
+      this.smallStreak = 0;
+      this.backoffUs = this.options.maxBackoffUs;
+      this.nextProbeUs = now + this.backoffUs;
     } else {
       this.smallStreak = 0;
       this.nextProbeUs = now + this.backoffUs;
       this.backoffUs = Math.min(this.backoffUs * 2, this.options.maxBackoffUs);
     }
+    const nextProbeInUs = Math.max(0, this.nextProbeUs - now);
+    let verdict: ProbeVerdict;
+    if (result.kind === 'measured') {
+      verdict = enough
+        ? { upshift: true, estimateKbps: result.linkKbps, result }
+        : { upshift: false, estimateKbps: result.linkKbps, result, retryLarger, nextProbeInUs, ...(belowCurrent ? { belowCurrent } : {}) };
+    } else {
+      verdict = { upshift: false, estimateKbps: null, result, retryLarger, nextProbeInUs };
+    }
+    this.history.push({ ...verdict, atUs: now });
+    if (this.history.length > 32) this.history.shift();
     state.onVerdict(verdict);
   }
 }

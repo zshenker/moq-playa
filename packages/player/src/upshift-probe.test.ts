@@ -37,6 +37,34 @@ describe('ProbeMeter', () => {
     expect(result).toMatchObject({ kind: 'measured', lowerBound: true, bytes: 8_000, durationUs: 200_000 });
     expect(result.kind === 'measured' && result.linkKbps).toBeLessThanOrEqual(400);
   });
+
+  // A satellite path: a 700 ms minimum round trip, and a 90 kB burst that
+  // arrives in one clump 800 ms after the FETCH was sent.
+  const clump = (meter: ProbeMeter) => { for (let i = 0; i < 9; i++) meter.observeProbe(10_000, 800_000); };
+
+  it('takes the path round trip out of a short burst\'s window', () => {
+    const plain = new ProbeMeter(0), corrected = new ProbeMeter(0, 700_000);
+    clump(plain); clump(corrected);
+    expect(plain.result(1, 40_000)).toMatchObject({ lowerBound: true, durationUs: 800_000 });
+    expect(corrected.result(1, 40_000)).toMatchObject({ lowerBound: true, bytes: 90_000, durationUs: 100_000,
+      linkKbps: 90_000 * 8 / 100_000 * 1000 });
+  });
+
+  it('never cuts a corrected window below the minimum window, or below the uncorrected one', () => {
+    // The round trip read larger than this request's: the window stops at minDurationUs.
+    const long = new ProbeMeter(0, 790_000); clump(long);
+    expect(long.result(1, 40_000)).toMatchObject({ durationUs: 40_000 });
+    // A short path: the uncorrected window is already under minDurationUs.
+    const lan = new ProbeMeter(0, 1_000);
+    for (let i = 0; i < 9; i++) lan.observeProbe(10_000, 5_000);
+    expect(lan.result(1, 40_000)).toMatchObject({ durationUs: 5_000 });
+  });
+
+  it('leaves a burst timed from its own first object alone', () => {
+    const meter = new ProbeMeter(0, 700_000);
+    meter.observeProbe(10_000, 750_000); meter.observeProbe(20_000, 850_000);
+    expect(meter.result(1, 40_000)).toMatchObject({ lowerBound: false, bytes: 20_000, durationUs: 100_000 });
+  });
 });
 
 function harness() {
@@ -46,8 +74,8 @@ function harness() {
   const verdicts: ProbeVerdict[] = [];
   let arrive!: (bytes: number) => void, end!: (ok: boolean, reason?: string, retryable?: boolean) => void;
   let cancels = 0;
-  const start = (requiredKbps = 3_000) => probe.start({
-    request: { trackName: 'v', startGroup: 1n, startObject: 1n, endGroup: 1n, endObject: 20n }, requiredKbps,
+  const start = (requiredKbps = 3_000, extra: { currentKbps?: number; pathRttUs?: number } = {}) => probe.start({
+    request: { trackName: 'v', startGroup: 1n, startObject: 1n, endGroup: 1n, endObject: 20n }, requiredKbps, ...extra,
     // Like the transport, cancellation reports the local discard synchronously.
     issue: (_r, a, e) => { arrive = a; end = e; return { cancel: () => { cancels++; e(false, 'stream ended: local-discard'); } }; },
     onVerdict: v => verdicts.push(v),
@@ -99,6 +127,28 @@ describe('UpshiftProbe', () => {
     expect(h.cancels()).toBe(1);
     expect(h.probe.probing).toBe(false);
     expect(h.probe.due()).toBe(false); // backed off
+  });
+
+  it('waits longer for a first object on a long path, up to the timeout', () => {
+    const { firstByteRtts, timeoutUs } = DEFAULT_UPSHIFT_PROBE_OPTIONS;
+    const h = harness();
+    h.start(3_000, { pathRttUs: 700_000 });
+    h.advance(1_500_000); h.probe.observeLive(5_000);
+    expect(h.verdicts).toEqual([]); // the fixed second has passed, but not three round trips
+    h.advance(700_000 * firstByteRtts - 1_500_000 + 1); h.probe.observeLive(5_000);
+    expect(h.verdicts[0]).toMatchObject({ result: { kind: 'failed', reason: `no probe data within ${700 * firstByteRtts} ms` } });
+    const capped = harness();
+    capped.start(3_000, { pathRttUs: 2_000_000 });
+    capped.advance(timeoutUs + 1); capped.probe.observeLive(5_000);
+    expect(capped.verdicts[0]).toMatchObject({ result: { kind: 'failed', reason: 'timed out' } });
+  });
+
+  it('keeps the fixed first-byte wait on a short path', () => {
+    const { firstByteUs } = DEFAULT_UPSHIFT_PROBE_OPTIONS;
+    const h = harness();
+    h.start(3_000, { pathRttUs: 50_000 });
+    h.advance(firstByteUs + 1); h.probe.observeLive(5_000);
+    expect(h.verdicts[0]).toMatchObject({ result: { kind: 'failed', reason: `no probe data within ${firstByteUs / 1000} ms` } });
   });
 
   it('lets a probe whose first object arrives before firstByteUs run on', () => {
@@ -161,6 +211,36 @@ describe('UpshiftProbe', () => {
     expect(h.probe.wantsLarger).toBe(false);
     h.advance(DEFAULT_UPSHIFT_PROBE_OPTIONS.smallRetryUs);
     expect(h.probe.due()).toBe(false);
+  });
+
+  it.each([
+    ['below the current rate', 2_000, true],
+    ['above the current rate', 1_000, false],
+    ['without a current rate', undefined, false],
+  ] as const)('a full measurement %s sets the backoff', (_name, currentKbps, longest) => {
+    const { initialBackoffUs, maxBackoffUs } = DEFAULT_UPSHIFT_PROBE_OPTIONS;
+    const h = harness();
+    h.start(3_000, currentKbps === undefined ? {} : { currentKbps });
+    h.arrive(1_000);
+    for (let i = 0; i < 10; i++) { h.advance(10_000); h.arrive(2_000); } // 1600 kbps, cut at decideByUs
+    expect(h.verdicts[0]).toMatchObject({ upshift: false, retryLarger: false,
+      result: { kind: 'measured', lowerBound: false }, nextProbeInUs: longest ? maxBackoffUs : initialBackoffUs });
+    expect((h.verdicts[0] as { belowCurrent?: boolean }).belowCurrent === true).toBe(longest);
+    // A later downshift starts the schedule over.
+    h.probe.resetBackoff();
+    h.advance(maxBackoffUs);
+    h.start(3_000); h.end(false);
+    expect(h.verdicts[1]).toMatchObject({ nextProbeInUs: initialBackoffUs });
+  });
+
+  it('a lower bound below the current rate is not a full measurement', () => {
+    const { smallRetryUs } = DEFAULT_UPSHIFT_PROBE_OPTIONS;
+    const h = harness();
+    h.start(3_000, { currentKbps: 2_000 });
+    // Too fast to time from its own first object, and slow from the send: about 90 kb/s.
+    h.advance(900_000); h.arrive(1_000); h.advance(1_000); h.arrive(9_000); h.end(true);
+    expect(h.verdicts[0]).toMatchObject({ retryLarger: true, result: { lowerBound: true }, nextProbeInUs: smallRetryUs });
+    expect((h.verdicts[0] as { belowCurrent?: boolean }).belowCurrent).toBeUndefined();
   });
 
   it('a retryable failure (an unavailable range) is retried soon as inconclusive', () => {

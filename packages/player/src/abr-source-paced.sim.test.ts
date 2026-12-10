@@ -30,6 +30,7 @@ import type { ControlMessage, MoqtObject } from '@openmoq/transport';
 import { varint, ObjectStatus } from '@openmoq/transport';
 import { encodeLocHeaders, locWireProfileForDraft } from '@openmoq/loc';
 import { NON_SYNC_FLAGS, SYNC_FLAGS, buildChunk, videoInit } from '../../locmaf/test-support/cmaf.js';
+import { DEFAULT_UPSHIFT_PROBE_OPTIONS } from './upshift-probe.js';
 
 // ─── Media and link model ────────────────────────────────────────────
 
@@ -159,7 +160,9 @@ class SourcePacedRelay {
   readonly standaloneFetches: { atUs: number; requestId: bigint; trackName: string; options: any }[] = [];
   /** How the relay answers a standalone FETCH. */
   /** 'current-group-only': like a relay that keeps one group, an older group is refused. */
-  standaloneFetchMode: 'serve' | 'refuse' | 'current-group-only' = 'serve';
+  standaloneFetchMode: 'serve' | 'refuse' | 'current-group-only' | 'silent' = 'serve';
+  /** The minimum round-trip time the connection statistics report, in ms; none when unset. */
+  connectionMinRttMs: number | undefined = undefined;
   congestedUntilUs = Infinity;
   private readonly fetches: JoiningFetch[] = [];
   private readonly cancelledFetches = new Set<bigint>();
@@ -230,6 +233,7 @@ class SourcePacedRelay {
         const sub = relay.subs.get(BigInt(id));
         if (sub) sub.active = false;
       }),
+      getConnectionStats: async () => relay.connectionMinRttMs === undefined ? undefined : { minRtt: relay.connectionMinRttMs },
       // Standalone FETCH: a cached range of any track, served like a Joining
       // FETCH (all frames released at once, at the request's priority).
       fetch: vi.fn(async (_ns: Uint8Array[], name: Uint8Array, opts?: any) => {
@@ -240,6 +244,7 @@ class SourcePacedRelay {
         relay.standaloneFetches.push({ atUs: relay.nowUs, requestId, trackName, options: opts });
         if (!opts?.receiver) return varint(requestId);
         if (relay.standaloneFetchMode === 'refuse') throw new Error('REQUEST_ERROR NOT_SUPPORTED');
+        if (relay.standaloneFetchMode === 'silent') return varint(requestId);
         const largest = Math.floor(relay.nowUs / FRAME_US);
         if (relay.standaloneFetchMode === 'current-group-only' && Number(opts.startGroup) < Math.floor(largest / GOP_FRAMES)) {
           throw new Error('REQUEST_ERROR 0x11 history unavailable');
@@ -530,7 +535,9 @@ interface Scenario {
   /** The relay drops the session at this time (µs). */
   readonly closeAtUs?: number;
   /** How the relay answers a standalone FETCH (default 'serve'). */
-  readonly standaloneFetch?: 'serve' | 'refuse' | 'current-group-only';
+  readonly standaloneFetch?: 'serve' | 'refuse' | 'current-group-only' | 'silent';
+  /** The minimum round-trip time the connection statistics report, in ms. */
+  readonly connectionMinRttMs?: number;
   /**
    * From this time (µs) the source is gone: the relay ends the playing video
    * subscription with PUBLISH_DONE, sends nothing more, and refuses every
@@ -571,7 +578,8 @@ interface Run {
   readonly joiningFetches: SourcePacedRelay['joiningFetches'];
   readonly fills: SourcePacedRelay['fills'];
   readonly standaloneFetches: SourcePacedRelay['standaloneFetches'];
-  readonly probes: readonly { atUs: number; result: string; estimateKbps: number | null; upshift: boolean }[];
+  readonly probes: readonly { atUs: number; result: string; estimateKbps: number | null; upshift: boolean;
+    reason?: string; lowerBound?: boolean; nextProbeInMs?: number }[];
   readonly errors: readonly PlayerError[];
   readonly lastDeliveryUs: ReadonlyMap<string, number>;
   readonly recoveryReservations: number;
@@ -603,6 +611,7 @@ async function runScenario(s: Scenario): Promise<Run> {
     s.relayPriority, s.joiningFetch, s.draft, s.groupFrames, s.keyframeShare);
   relay.congestedUntilUs = s.congestedUntilUs ?? Infinity;
   relay.standaloneFetchMode = s.standaloneFetch ?? 'serve';
+  relay.connectionMinRttMs = s.connectionMinRttMs;
   let clockUs = 0;
   let firstVideoUs: number | null = null;
   const clock = { now: () => clockUs };
@@ -676,8 +685,11 @@ async function runScenario(s: Scenario): Promise<Run> {
     subscribedTrack(mediaType: 'video'): { name: string } | undefined;
   };
 
-  const probes: Array<{ atUs: number; result: string; estimateKbps: number | null; upshift: boolean }> = [];
-  player.on('abr_probe', e => probes.push({ atUs: clockUs, result: e.result, estimateKbps: e.estimateKbps, upshift: e.upshift }));
+  const probes: Array<{ atUs: number; result: string; estimateKbps: number | null; upshift: boolean;
+    reason?: string; lowerBound?: boolean; nextProbeInMs?: number }> = [];
+  player.on('abr_probe', e => probes.push({ atUs: clockUs, result: e.result, estimateKbps: e.estimateKbps, upshift: e.upshift,
+    ...(e.reason !== undefined ? { reason: e.reason } : {}), ...(e.lowerBound !== undefined ? { lowerBound: e.lowerBound } : {}),
+    ...(e.nextProbeInMs !== undefined ? { nextProbeInMs: e.nextProbeInMs } : {}) }));
   const errors: PlayerError[] = [];
   player.on('error', event => { errors.push(event.error); });
   const lastDeliveryUs = new Map<string, number>();
@@ -1070,6 +1082,28 @@ describe('ABR under source-paced live delivery', () => {
       expect(run.probes[0]?.result).toBe('inconclusive');
       expect(run.probes.slice(1).every(p => p.result === 'failed')).toBe(true);
       expect(run.probes.length).toBeLessThanOrEqual(4);
+    });
+
+    // A relay that accepts the probe FETCH and sends nothing, as a low-priority
+    // FETCH gets on a full link. With the connection's round trip known, the
+    // probe waits three round trips for its first object, not a fixed second.
+    it.each([
+      ['unknown', undefined, 1000],
+      ['700 ms', 700, 2100],
+    ] as const)('a probe that gets no data, with the path round trip %s, fails at the scaled wait', async (_name, connectionMinRttMs, waitMs) => {
+      const run = await runScenario({ packaging: 'loc', capacityBps: AMPLE_BPS, durationUs: SECONDS(20), standaloneFetch: 'silent',
+        ...(connectionMinRttMs !== undefined ? { connectionMinRttMs } : {}) });
+      expect(run.probes[0]).toMatchObject({ result: 'failed', upshift: false, reason: `no probe data within ${waitMs} ms`,
+        nextProbeInMs: DEFAULT_UPSHIFT_PROBE_OPTIONS.initialBackoffUs / 1000 });
+      expect(run.switches).toEqual([]);
+      expect(run.errors).toEqual([]);
+    });
+
+    it('a measured probe reports whether its estimate is a lower bound', async () => {
+      const run = await runScenario({ packaging: 'loc', capacityBps: AMPLE_BPS, durationUs: SECONDS(20) });
+      const measured = run.probes.find(p => p.result === 'measured');
+      expect(measured).toBeDefined();
+      expect(typeof measured!.lowerBound).toBe('boolean');
     });
 
     it('after congestion clears, probes climb back without a stall', async () => {
