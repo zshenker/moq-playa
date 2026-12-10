@@ -28,6 +28,8 @@ export interface PlayerEventMap {
   'timeupdate': TimeupdateEvent;
   /** Duration became available or changed. */
   'durationchange': DurationchangeEvent;
+  /** Selected liveness changed after ready; unchanged catalog or quality updates emit nothing. */
+  'livechange': LivechangeEvent;
   /** Seek started. */
   'seeking': SeekingEvent;
   /** Seek completed. */
@@ -38,8 +40,14 @@ export interface PlayerEventMap {
 
   /** Quality levels available from catalog. */
   'levelsloaded': LevelsloadedEvent;
+  /** Ordered quality list contents changed after ready. */
+  'levelschange': LevelschangeEvent;
+  /** Ordered audio list contents changed after ready. */
+  'audiotrackschange': AudiotrackschangeEvent;
   /** Quality level switched (ABR or manual). */
   'qualitychange': QualitychangeEvent;
+  /** Final quality abandonment after ready; existing error notifications are unchanged. */
+  'qualitychangefailed': QualitychangefailedEvent;
   /** Audio output selection was adopted. */
   'audiochange': AudiochangeEvent;
   /** Audio selection rejected. An unrecoverable restore also reports a fatal playback error. */
@@ -69,6 +77,8 @@ export interface PlayerEventMap {
 }
 
 export interface ReadyEvent {
+  /** Whether the planned video or audio selection is live at catalog acceptance. */
+  readonly isLive: boolean;
   readonly levels: Level[];
   readonly audioTracks: AudioTrack[];
   readonly duration?: number | undefined;
@@ -80,6 +90,10 @@ export interface TimeupdateEvent {
 
 export interface DurationchangeEvent {
   readonly duration: number;
+}
+
+export interface LivechangeEvent {
+  readonly isLive: boolean;
 }
 
 export interface SeekingEvent {
@@ -99,9 +113,24 @@ export interface LevelsloadedEvent {
   readonly levels: Level[];
 }
 
+export interface LevelschangeEvent {
+  readonly levels: Level[];
+}
+
+export interface AudiotrackschangeEvent {
+  readonly audioTracks: AudioTrack[];
+}
+
 export interface QualitychangeEvent {
   readonly level: Level;
   readonly auto: boolean;
+}
+
+export interface QualitychangefailedEvent {
+  readonly level: Level | null;
+  /** True for automatic switches, including recovery; false for manual selection. */
+  readonly auto: boolean;
+  readonly message: string;
 }
 
 export interface AudiochangeEvent {

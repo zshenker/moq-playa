@@ -192,6 +192,7 @@ await player.destroy();     // tear down connection and clean up
 player.state          // 'idle' | 'loading' | 'playing' | 'paused' | 'ended' | 'error'
 player.currentTime    // ms; sampled on access, including hidden/no-RAF reads
 player.duration       // known timeline duration in ms, otherwise undefined
+player.isLive         // planned selection at ready, then adopted video or audio is live; undefined before catalog acceptance
 player.seekable       // current timeline covers the selected media identities
 player.volume         // 0–1
 player.muted          // boolean
@@ -217,13 +218,18 @@ if (spanish?.id) await player.selectAudioTrack(spanish.id);
 player.setAudioTrack(index);     // compatibility wrapper; handles rejection
 
 // Events
-player.on('ready',          ({ levels, audioTracks }) => console.log(levels, audioTracks));
+player.on('ready',          ({ levels, audioTracks, isLive }) => console.log(levels, audioTracks, isLive)); // Planned selection at catalog acceptance.
 player.on('timeupdate',     ({ currentTime }) => console.log(currentTime));
 player.on('durationchange', ({ duration }) => console.log(duration));
+player.on('livechange',     ({ isLive }) => console.log(isLive)); // Changed catalog or adopted selection after ready; never after destroy.
+player.on('levelschange',   ({ levels }) => console.log(levels)); // Changed list contents after ready; never after destroy.
+player.on('audiotrackschange', ({ audioTracks }) => console.log(audioTracks)); // Changed list contents after ready; never after destroy.
 player.on('seeking',        ({ targetTime }) => console.log(targetTime));
 player.on('seeked',         ({ currentTime }) => console.log(currentTime));
 player.on('qualitychange',  ({ level, auto }) => console.log(level, auto));
 player.on('audiochange',    ({ track }) => console.log(track));
+// Final quality failures supplement existing error events; rejected calls and superseded attempts emit nothing.
+player.on('qualitychangefailed', ({ level, auto, message }) => console.warn(level, auto, message));
 player.on('audiochangefailed', ({ trackId, message }) => console.warn(trackId, message));
 player.on('programchange',  ({ program }) => console.log(program));
 player.on('viewchange',     ({ view }) => console.log(view));
@@ -232,6 +238,14 @@ player.on('unstall',        ({ durationMs }) => console.log(durationMs)); // Ful
 player.on('error',          ({ severity, code, message }) => console.error(severity, code, message));
 player.on('statechange',    ({ state }) => console.log(state));
 ```
+
+Each `Level` includes optional `framerate` in catalog frames per second, absent when
+undeclared. Labels stay unchanged unless equal base labels have differing rates:
+then declared rates are appended without rounding (`1080p60`, `1080p29.97`).
+An undeclared rate stays unsuffixed; equal-rate duplicates remain equal, and labels
+are not identifiers. A change to `framerate` also triggers `levelschange`.
+
+`levelschange` and `audiotrackschange` report changed list contents after `ready`: an entry added, removed or moved, or a change to its identity or displayed fields (`index` follows position). A program or view selection can change the lists; a quality or audio switch that leaves the choices unchanged fires neither. The new list is already in `player.levels` or `player.audioTracks` when the event fires, and changes made during `ready` are reported after it. `levelsloaded` still fires once per catalog arrival.
 
 Register event listeners before `load()` to observe startup events. The lifecycle,
 state and event lines above illustrate separate API calls, not a playback script.
@@ -397,6 +411,8 @@ situation and recoverable in another.
 `@openmoq/playa` exports `PlayerErrorCode`, to compare `code` by name, and its
 `PlayerErrorCodeValue` type.
 
+`MoqtPlayer` and facade integrators now receive `CATALOG_LOAD_FAILED` (0x1205) instead of `LOAD_FAILED` (0x1301) when the catalog subscription cannot be sent, ends before a catalog arrives, or catalog retrieval overflows.
+
 | Code | Value | Meaning |
 |------|-------|---------|
 | `CONTROL_STREAM_LOST` | `0x1000` | The MOQT control stream was lost; the session is over |
@@ -416,8 +432,9 @@ situation and recoverable in another.
 | `CMAF_INIT_INVALID` | `0x1202` | A selected CMAF track's codec string or inline init data is missing or invalid |
 | `CMAF_INIT_TIMEOUT` | `0x1203` | A CMAF track produced no init segment, or no frame rendered, before the bootstrap deadline |
 | `CATALOG_WAIT_TIMEOUT` | `0x1204` | The catalog has not arrived by the diagnostic deadline; the player keeps waiting |
+| `CATALOG_LOAD_FAILED` | `0x1205` | Catalog subscription send failed, the track ended before a catalog arrived, or retrieval overflowed; fatal |
 | `SEEK_FAILED` | `0x1300` | A seek failed |
-| `LOAD_FAILED` | `0x1301` | Startup could not subscribe to the catalog or to the media tracks |
+| `LOAD_FAILED` | `0x1301` | Startup could not subscribe to the media tracks (media subscriptions only) |
 | `SUBSCRIPTION_REFUSED` | `0x1302` | The relay refused a subscription |
 | `ALL_TRACKS_REFUSED` | `0x1303` | The relay refused every media track; nothing is playable |
 | `SELECTION_FAILED` | `0x1304` | An explicit selection, such as an audio track, could not be adopted |

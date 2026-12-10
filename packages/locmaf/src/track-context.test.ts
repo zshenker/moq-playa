@@ -5,6 +5,7 @@
 import { describe, it, expect } from 'vitest';
 import { parseLocmafTrackContext } from './track-context.js';
 import { LocmafFormatError } from './errors.js';
+import { LocmafReadBudget, LocmafReadLimitError } from './read-budget.js';
 import { audioInit, buildInit, cencVideoInit, videoInit } from '../test-support/cmaf.js';
 import { ascii, concat, indexOfFourcc, isoBox, u32 } from '../test-support/bytes.js';
 
@@ -74,6 +75,26 @@ describe('parseLocmafTrackContext', () => {
         expect(enca).toMatchObject({ isProtected: true, perSampleIvSize: 16, sampleEntryType: 'enca', codecFourcc: 'mp4a' });
     });
 
+    it('rejects a schm too short for its fields (section 13)', () => {
+        const init = buildInit({
+            trackId: 1, timescale: 90000, handler: 'vide', encryption: { scheme: 'cenc', perSampleIvSize: 8 },
+        });
+        const at = indexOfFourcc(init, 'schm') - 4;
+        // Shrink schm to its version and flags; the rest of the old box becomes a free box.
+        new DataView(init.buffer).setUint32(at, 12);
+        init.set(concat(u32(8), ascii('free')), at + 12);
+        expect(sectionOf(init)).toBe('13');
+    });
+
+    it('rejects a protected tenc with no constant IV and no per-sample IV (section 13)', () => {
+        const init = cencVideoInit(0);
+        const at = indexOfFourcc(init, 'tenc') - 4;
+        // Shrink tenc to end after default_KID; the constant IV becomes a free box.
+        new DataView(init.buffer).setUint32(at, 32);
+        init.set(concat(u32(17), ascii('free')), at + 32);
+        expect(sectionOf(init)).toBe('13');
+    });
+
     it('rejects a multi-track init (section 4.1)', () => {
         expect(sectionOf(buildInit({ trackId: 1, timescale: 90000, handler: 'vide', extraTraks: 1 }))).toBe('4.1');
     });
@@ -104,5 +125,51 @@ describe('parseLocmafTrackContext', () => {
         const at = indexOfFourcc(init, 'mdhd') - 4;
         new DataView(init.buffer).setUint32(at, 12); // mdhd too short for its timescale
         expect(sectionOf(init)).toBe('6');
+    });
+});
+
+/** Shorten one box and its ancestors without introducing broken sibling framing. */
+function shortField(init: Uint8Array, type: string, contentBytes: number): Uint8Array {
+    const at = indexOfFourcc(init, type) - 4;
+    const original = new DataView(init.buffer, init.byteOffset, init.byteLength);
+    const oldSize = original.getUint32(at);
+    const newSize = 8 + contentBytes;
+    const out = concat(init.subarray(0, at + newSize), init.subarray(at + oldSize));
+    const view = new DataView(out.buffer);
+    view.setUint32(at, newSize);
+    for (const parent of ['moov', 'trak', 'mdia', 'minf', 'stbl', 'stsd', 'encv', 'sinf', 'schi']) {
+        const offset = indexOfFourcc(init, parent) - 4;
+        if (offset >= 0 && offset < at && offset + original.getUint32(offset) >= at + oldSize) {
+            view.setUint32(offset, original.getUint32(offset) - (oldSize - newSize));
+        }
+    }
+    return out;
+}
+
+describe('track field boundaries', () => {
+    it.each([
+        ['mdhd', 0, 23, '6'], ['mdhd', 1, 35, '6'], ['hdlr', 0, 19, '6'],
+        ['frma', 0, 3, '13'], ['schm', 0, 8, '13'], ['schm', 0, 9, '13'],
+        ['schm', 0, 10, '13'], ['schm', 0, 11, '13'],
+    ] as const)('rejects short %s v%i with %i content bytes', (type, headerVersion, length, section) => {
+        const init = buildInit({ trackId: 1, timescale: 90000, handler: 'vide', headerVersion,
+            encryption: { scheme: 'cenc', perSampleIvSize: 8 } });
+        expect(() => parseLocmafTrackContext(shortField(init, type, length))).toThrow(LocmafFormatError);
+        try { parseLocmafTrackContext(shortField(init, type, length)); } catch (error) {
+            expect(error).toMatchObject({ section, offset: indexOfFourcc(init, type) - 4 });
+        }
+    });
+
+    it.each([8, 0])('charges the tenc KID and constant IV before copying (IV size %i)', (ivSize) => {
+        const init = cencVideoInit(ivSize);
+        const required = ivSize === 0 ? 32 : 16;
+        const budget = new LocmafReadBudget({ maxSamples: 1, maxEntries: 1000, maxBytes: required });
+        const context = parseLocmafTrackContext(init, budget);
+        expect(budget.usage.bytes).toBe(required);
+        expect(context.defaultKid?.buffer).not.toBe(init.buffer);
+        if (ivSize === 0) expect(context.constantIv?.buffer).not.toBe(init.buffer);
+        const short = new LocmafReadBudget({ maxSamples: 1, maxEntries: 1000, maxBytes: required - 1 });
+        expect(() => parseLocmafTrackContext(init, short)).toThrow(LocmafReadLimitError);
+        expect(short.usage.bytes).toBe(ivSize === 0 ? 16 : 0);
     });
 });

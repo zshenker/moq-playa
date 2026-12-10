@@ -293,6 +293,9 @@ export interface PartialGroupAbandonedEvent {
  *   advanced the shared timeline and flushed queued output.
  * - `track_restart` — the media-liveness ladder restarted a starved track's
  *   delivery (REQUEST_UPDATE refresh or full resubscribe).
+ * - `playhead_recovery` — an MSE watchdog action ran: rung 1 nudges forward
+ *   or seeks to the same position after a wide-hole crossing; rung 2 pulses pause/play;
+ *   rung 3 seeks toward live. Fatal rung 4 is excluded.
  * - `track_resubscribe` — the publisher ended the subscription for a reason
  *   the player recovers from by replacing it. The logical track stays
  *   selected, so this is NOT a `track_unsubscribed`; `trigger` names the
@@ -300,6 +303,8 @@ export interface PartialGroupAbandonedEvent {
  */
 export type PlayerRecoveryAction =
   | RecoveryAction
+  | { readonly type: 'playhead_recovery'; readonly rung: 1 | 2 | 3;
+    readonly method: 'nudge' | 'seek' | 'pulse' }
   | { readonly type: 'jump_to_live';
     /** Cause, when known; omitted by legacy emitters. */
     readonly trigger?: 'stalls' | 'latency';
@@ -383,12 +388,17 @@ export interface FirstFrameEvent {
 }
 
 /**
- * Playback stall **detected** — nothing rendered for longer than the
- * threshold.
+ * Playback stall: MSE starts from a stopped media clock (`waiting`); LOC uses
+ * the renderer's missing-frame timeout. A `media-gap` stall reports an already-elapsed
+ * skipped source hole, not an ongoing episode.
+ * Video freezes are measured by freezeCount / totalFreezesDuration in the stats
+ * report's `video-playout` entry from createStatsSource in `@openmoq/player/diagnostics`,
+ * or diagnosticSnapshot().videoPlayout. Adjacent-frame gaps over 5 s contribute to
+ * pauseCount / totalPausesDuration; batched observations use mean intervals and no durations.
  *
- * `durationMs` is the elapsed time when detection fired, not the length of the
- * outage: the episode is still in progress. Wait for {@link StallRecoveredEvent}
- * for the completed duration.
+ * Except for `media-gap`, `durationMs` is elapsed-at-detection while the episode
+ * is still in progress; wait for {@link StallRecoveredEvent} for its completed duration.
+ * For `media-gap`, it is the full skipped-hole interval; no recovery event follows.
  */
 export interface StallEvent {
   readonly type: 'stall';
@@ -443,6 +453,10 @@ export interface QualitySwitchingEvent {
   readonly fromTrackName: string;
   readonly toTrackName: string;
   readonly reason: string;
+  /** Resolved source namespace; omitted by older event producers. */
+  readonly fromNamespace?: readonly string[];
+  /** Resolved requested target namespace, including on rollback; omitted by older producers. */
+  readonly toNamespace?: readonly string[];
 }
 
 /**
@@ -459,6 +473,10 @@ export interface QualitySwitchedEvent {
   readonly fromTrackName: string;
   readonly toTrackName: string;
   readonly reason: string;
+  /** Resolved source namespace; omitted by older event producers. */
+  readonly fromNamespace?: readonly string[];
+  /** Resolved requested target namespace, including on rollback; omitted by older producers. */
+  readonly toNamespace?: readonly string[];
 }
 
 /**
@@ -474,6 +492,10 @@ export interface QualitySwitchFailedEvent {
   readonly toTrackName: string;
   readonly reason: string;
   readonly error: Error;
+  /** Resolved source namespace; omitted by older event producers. */
+  readonly fromNamespace?: readonly string[];
+  /** Resolved requested target namespace, including on rollback; omitted by older producers. */
+  readonly toNamespace?: readonly string[];
 }
 
 /**

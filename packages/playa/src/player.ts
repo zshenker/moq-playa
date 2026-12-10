@@ -152,10 +152,19 @@ export class Player {
   private acceptedView: string | null = null;
   private audioReferences = new Map<string, TrackIdentity>();
   private audioIndexes: readonly (string | null)[] = [];
+  private qualityCalls = new Set<{ id: string; done: Promise<boolean> }>();
   private _autoQuality: boolean;
   private _volume: number;
   private _muted: boolean;
   private _duration: number | undefined;
+  private _isLive: boolean | undefined;
+  private catalogReady = false;
+  // Keep ready readback stable while reentrant selections commit their final value.
+  private readyLiveness: boolean | undefined;
+  private reportedLiveness: boolean | undefined;
+  private reportedLevels = '';
+  private reportedAudioTracks = '';
+  private liveTracks = new Map<string, CatalogTrack>();
   private _currentTime = 0;
   private statsTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -294,6 +303,11 @@ export class Player {
     const observation = this.engine.videoPresentation;
     return this.presentationRetired ? null : observation;
   }
+
+  /** Whether the planned selection at ready, then adopted video or audio, is live. Undefined before catalog acceptance.
+   * Empty or unresolved selections retain the last known value.
+   * Retains its last value after destroy; no further livechange events are emitted. */
+  get isLive(): boolean | undefined { return this.readyLiveness ?? this._isLive; }
 
   /** Stream duration in ms, or undefined for live. */
   get duration(): number | undefined { return this._duration; }
@@ -459,8 +473,15 @@ export class Player {
     this._autoQuality = false;
     this.engine.setAutoQuality(false);
     const level = this._levels[levelIndex]!;
-    await this.engine.selectVideoTrack(level.namespace === undefined ? level.trackName
-      : { name: level.trackName, namespace: [...level.namespace] }, 'manual');
+    let settle!: (accepted: boolean) => void;
+    const call = { id: level.id!, done: new Promise<boolean>(resolve => { settle = resolve; }) };
+    this.qualityCalls.add(call);
+    try {
+      await this.engine.selectVideoTrack(level.namespace === undefined ? level.trackName
+        : { name: level.trackName, namespace: [...level.namespace] }, 'manual');
+      settle(true);
+    } catch (error) { settle(false); throw error; }
+    finally { this.qualityCalls.delete(call); }
   }
 
   /** Set audio track by index. */
@@ -902,6 +923,7 @@ export class Player {
   }
 
   private applySelection(selection: MediaSelectionSnapshot, catalog: CatalogState | null, updateOutput: boolean): void {
+    if (this.presentationRetired) return;
     const previous = this.adoptedSelection?.audio;
     this.adoptedSelection = selection;
     this._autoQuality = selection.autoQuality;
@@ -928,6 +950,7 @@ export class Player {
         this.setRenderSelection(menu.video, menu.audio, selection.audio === null && selection.audioChoices.length > 0);
       } else if (this.webAudioRequired !== previousAudioOutput) this.applyVolumeState();
     }
+    this.updateLiveness(menu.video, menu.audio, selection);
     if (updateOutput && selection.audio !== null && this._currentAudioTrack >= 0
         && (previous === undefined || previous === null
           || identityKey(previous.namespaceFields, previous.name) !== identityKey(selection.audio.namespaceFields, selection.audio.name))) {
@@ -942,6 +965,60 @@ export class Player {
       const views = programs.programs.find(item => item.id === this.acceptedProgram)?.views;
       this.emitter.emit('viewchange', { view: views?.find(item => item.id === this.acceptedView) ?? null });
     }
+    if (this.adoptedSelection === selection) {
+      this.emitListChanges();
+      this.emitLiveness();
+    }
+  }
+
+  // Ordered public contents define equality; index is derived from the position.
+  private levelsKey(): string {
+    return JSON.stringify(this._levels.map(t => [t.id, t.namespace, t.trackName, t.label, t.codec, t.width, t.height, t.bitrate, t.framerate]));
+  }
+
+  private audioTracksKey(): string {
+    return JSON.stringify(this._audioTracks.map(t => [t.id, t.namespace, t.trackName, t.label, t.language, t.codec]));
+  }
+
+  private emitListChanges(): void {
+    if (this.presentationRetired || !this.catalogReady || this.readyLiveness !== undefined) return;
+    const levels = this.levelsKey();
+    if (levels !== this.reportedLevels) {
+      this.reportedLevels = levels;
+      this.emitter.emit('levelschange', { levels: this._levels });
+    }
+    // A listener can destroy the player or synchronously replace both lists.
+    if (this.presentationRetired) return;
+    const audioTracks = this.audioTracksKey();
+    if (audioTracks !== this.reportedAudioTracks) {
+      this.reportedAudioTracks = audioTracks;
+      this.emitter.emit('audiotrackschange', { audioTracks: this._audioTracks });
+    }
+  }
+
+  private updateLiveness(video: CatalogTrack | undefined, audio: CatalogTrack | undefined, selection?: MediaSelectionSnapshot): void {
+    if (this.presentationRetired) return;
+    const selected = { video, audio };
+    if (selection) {
+      const retained = new Map<string, CatalogTrack>();
+      for (const role of ['video', 'audio'] as const) {
+        const identity = selection[role];
+        const key = identity === null ? undefined : identityKey(identity.namespaceFields, identity.name);
+        selected[role] = key === undefined ? undefined : selected[role] ?? this.liveTracks.get(key);
+        if (key !== undefined && selected[role] !== undefined) retained.set(key, selected[role]);
+      }
+      this.liveTracks = retained;
+    }
+    if (selected.video === undefined && selected.audio === undefined) return;
+    this._isLive = selected.video?.isLive === true || selected.audio?.isLive === true;
+  }
+
+  private emitLiveness(): void {
+    const isLive = this._isLive;
+    if (this.presentationRetired || !this.catalogReady || this.readyLiveness !== undefined
+        || isLive === undefined || isLive === this.reportedLiveness) return;
+    this.reportedLiveness = isLive;
+    this.emitter.emit('livechange', { isLive });
   }
 
   private programChoices(): ReturnType<typeof programMenu> {
@@ -954,7 +1031,18 @@ export class Player {
   }
 
   private emitCatalogReady(): void {
-    this.emitter.emit('ready', { levels: this._levels, audioTracks: this._audioTracks, duration: this._duration });
+    if (this.presentationRetired || this._isLive === undefined) return;
+    this.reportedLevels = this.levelsKey();
+    this.reportedAudioTracks = this.audioTracksKey();
+    this.readyLiveness = this.reportedLiveness = this._isLive;
+    try {
+      this.emitter.emit('ready', { levels: this._levels, audioTracks: this._audioTracks, duration: this._duration, isLive: this._isLive });
+    } finally {
+      this.readyLiveness = undefined;
+      this.catalogReady = true;
+      this.emitListChanges();
+      this.emitLiveness();
+    }
     this.emitter.emit('levelsloaded', { levels: this._levels });
     if (this.options.autoplay ?? DEFAULTS.autoplay) this.play();
   }
@@ -1041,6 +1129,7 @@ export class Player {
         audio: composed.audio.state === 'selected' ? composed.audio.track.track : undefined,
       };
       this.setRenderSelection(selected.video, selected.audio);
+      this.updateLiveness(selected.video, selected.audio);
       if (selected.video !== undefined || selected.audio !== undefined) this.emitCatalogReady();
     });
 
@@ -1095,6 +1184,24 @@ export class Player {
         this._currentLevel = level.index;
         this.emitter.emit('qualitychange', { level, auto: this._autoQuality });
       }
+    });
+
+    this.engine.on('quality_switch_failed', e => {
+      if (this.presentationRetired || (!this.catalogReady && this.readyLiveness === undefined)) return;
+      // These retire intent, not an unsuccessful attempt to keep that intent.
+      if (['Switch superseded by a newer selection', 'Automatic quality request withdrawn before emission',
+        'Playing catalog declaration replaced', 'Session replaced during the video switch',
+        'Playing frame rendition cancelled by pause'].includes(e.error.message)) return;
+      if (e.toNamespace === undefined) return; // Older producers cannot identify a failed target exactly.
+      const id = identityKey(e.toNamespace, e.toTrackName);
+      const calls = e.reason === 'manual' ? [...this.qualityCalls].filter(call => call.id === id) : [];
+      // Wait for the caller's outcome and synchronous rollback/ready listeners before publishing.
+      void Promise.all(calls.map(call => call.done)).then(accepted => {
+        if (accepted.includes(false) || this.presentationRetired || !this.catalogReady
+            || this.engine.state === 'error' || this.engine.state === 'ended') return;
+        const level = this._levels.find(level => level.id === id) ?? null;
+        this.emitter.emit('qualitychangefailed', { level, auto: e.reason !== 'manual', message: e.error.message });
+      }).catch(() => { /* Application observers cannot interrupt engine rollback. */ });
     });
 
     this.engine.on('duration_changed', (e) => {
