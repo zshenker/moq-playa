@@ -11198,6 +11198,37 @@ export class MoqtPlayer {
    * previous group: probes there use the current group only.
    */
   private readonly probePreviousGroupUnavailable = new WeakSet<MoqtConnection>();
+  /**
+   * Each session's minimum round-trip time from the browser's connection
+   * statistics, read in the background before probes. A probe uses the last
+   * value read; without one it keeps its fixed first-byte wait and its
+   * uncorrected lower bound.
+   */
+  private readonly probePathRtt = new WeakMap<MoqtConnection, { rttUs?: number; readAtUs: number; reading: boolean }>();
+  /** How often the path round-trip time is re-read for probing. */
+  private static readonly PROBE_RTT_REFRESH_US = 10_000_000;
+
+  /** Start a background read of the session's minimum round-trip time when due. */
+  private refreshProbePathRtt(connection: MoqtConnection): void {
+    const getStats = connection.getConnectionStats;
+    if (typeof getStats !== 'function') return;
+    const now = this.clock.now();
+    const entry = this.probePathRtt.get(connection) ?? { readAtUs: -Infinity, reading: false };
+    this.probePathRtt.set(connection, entry);
+    if (entry.reading || now - entry.readAtUs < MoqtPlayer.PROBE_RTT_REFRESH_US) return;
+    entry.reading = true;
+    entry.readAtUs = now;
+    let pending: Promise<unknown>;
+    try { pending = Promise.resolve(getStats.call(connection)); } catch { entry.reading = false; return; }
+    pending.then((stats) => {
+      // WebTransport reports round-trip times in milliseconds.
+      const minRtt = typeof stats === 'object' && stats !== null ? (stats as { minRtt?: unknown }).minRtt : undefined;
+      if (typeof minRtt === 'number' && Number.isFinite(minRtt) && minRtt > 0) {
+        const rttUs = minRtt * 1000;
+        entry.rttUs = entry.rttUs === undefined ? rttUs : Math.min(entry.rttUs, rttUs);
+      }
+    }, () => { /* Statistics are optional. */ }).finally(() => { entry.reading = false; });
+  }
 
   private isLocDeliveryHealthy(): boolean {
     const now = this.clock.now();
@@ -11538,6 +11569,7 @@ export class MoqtPlayer {
       created.defer(MoqtPlayer.PROBE_SETTLE_US);
       return created;
     })();
+    this.refreshProbePathRtt(connection);
     if (!probe.due()) return;
     const now = this.clock.now();
     if (this.lastAbrDownshiftUs > 0 && now - this.lastAbrDownshiftUs < MoqtPlayer.ABR_UPSHIFT_STABILITY_US) return;
@@ -11568,6 +11600,10 @@ export class MoqtPlayer {
     const audioTrack = audioSel ? this.catalogTrackFor(audioSel.name, audioSel.namespaceFields, 'audio') : undefined;
     const audioKbps = (audioTrack?.bitrate ?? 0) / 1000;
     const requiredKbps = nextKbps + (Number.isFinite(audioKbps) && audioKbps > 0 ? audioKbps : 0);
+    const playingVideoKbps = (current.bitrate ?? 0) / 1000;
+    const playingKbps = Number.isFinite(playingVideoKbps) && playingVideoKbps > 0
+      ? playingVideoKbps + (requiredKbps - nextKbps) : undefined;
+    const pathRttUs = this.probePathRtt.get(connection)?.rttUs;
     // From each group's second object: the keyframe is the largest object, and
     // a scheduler that cannot pre-empt an object in progress would hold live
     // media behind it. The current group goes up to the newest object seen;
@@ -11597,6 +11633,8 @@ export class MoqtPlayer {
     probe.start({
       request,
       requiredKbps,
+      ...(playingKbps !== undefined ? { currentKbps: playingKbps } : {}),
+      ...(pathRttUs !== undefined ? { pathRttUs } : {}),
       issue: (request, arrive, end) => {
         let requestId: bigint | null = null, cancelled = false, objects = 0;
         // A refused or empty previous group says nothing about the link: fall
@@ -11639,9 +11677,15 @@ export class MoqtPlayer {
     this.log.info('ABR probe: %s; estimate %s kbps → %s', r.kind === 'measured'
       ? `${r.bytes} B over ${r.lowerBound ? '<' : ''}${(r.durationUs / 1000).toFixed(0)} ms${r.early ? ' (decided early)' : ''}` : `${r.kind}: ${r.reason}`,
       verdict.estimateKbps === null ? 'n/a' : Math.round(verdict.estimateKbps),
-      verdict.upshift ? `upshift to ${target.name}` : verdict.retryLarger ? 'hold; too small to judge, retrying larger' : 'hold');
+      verdict.upshift ? `upshift to ${target.name}` : verdict.retryLarger ? 'hold; too small to judge, retrying larger'
+        : verdict.belowCurrent ? 'hold; below the current rate, longest backoff' : 'hold');
     this.emitter.emit('abr_probe', { type: 'abr_probe', result: r.kind, estimateKbps: verdict.estimateKbps,
-      targetTrackName: target.name, upshift: verdict.upshift });
+      targetTrackName: target.name, upshift: verdict.upshift,
+      ...(r.kind === 'measured'
+        ? { bytes: r.bytes, durationMs: r.durationUs / 1000, lowerBound: r.lowerBound, early: r.early }
+        : { reason: r.reason }),
+      ...(!verdict.upshift ? { retryLarger: verdict.retryLarger, belowCurrent: verdict.belowCurrent === true,
+        nextProbeInMs: verdict.nextProbeInUs / 1000 } : {}) });
     if (!verdict.upshift || !live()) return;
     const controller = this.qualityController;
     if (!controller || controller.peekHigherVideoQuality() !== target) return;
