@@ -15731,6 +15731,601 @@ var PlayaPlayer = (() => {
     }
   };
 
+  // ../../node_modules/.pnpm/@svta+cml-utils@1.8.0/node_modules/@svta/cml-utils/dist/index.js
+  function decodeUtf8Bytes(bytes) {
+    const { length } = bytes;
+    let str = "";
+    let codePoint = 0;
+    let needed = 0;
+    let lower = 128;
+    let upper = 191;
+    for (let i = 0; i < length; i++) {
+      const byte = bytes[i];
+      if (needed !== 0) {
+        if (byte < lower || byte > upper) {
+          needed = 0;
+          str += "\uFFFD";
+          i--;
+        } else {
+          codePoint = codePoint << 6 | byte & 63;
+          if (--needed === 0) str += String.fromCodePoint(codePoint);
+        }
+        lower = 128;
+        upper = 191;
+      } else if (byte < 128) str += String.fromCharCode(byte);
+      else if (byte < 194 || byte > 244) str += "\uFFFD";
+      else {
+        needed = byte < 224 ? 1 : byte < 240 ? 2 : 3;
+        codePoint = byte & 63 >> needed;
+        if (byte === 224) lower = 160;
+        else if (byte === 237) upper = 159;
+        else if (byte === 240) lower = 144;
+        else if (byte === 244) upper = 143;
+      }
+    }
+    if (needed !== 0) str += "\uFFFD";
+    return str;
+  }
+  function decodeUtf8(data) {
+    if (typeof TextDecoder !== "undefined") return new TextDecoder().decode(data);
+    return decodeUtf8Bytes(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+  }
+
+  // ../../node_modules/.pnpm/@svta+cml-iso-bmff@2.1.0_@svta+cml-utils@1.8.0/node_modules/@svta/cml-iso-bmff/dist/index.js
+  function take(cursor, size) {
+    const { pos, end } = cursor;
+    if (!(size >= 0 && pos + size <= end) || size % 1) throw new RangeError(`Cannot read ${size} bytes at position ${pos}: the box ends at ${end}`);
+    cursor.pos = pos + size;
+    return pos;
+  }
+  function readWideNumber(cursor, size, signed) {
+    const at = take(cursor, size);
+    const { view } = cursor;
+    const value = signed ? view.getInt32(at) : view.getUint32(at);
+    return size === 8 ? value * 4294967296 + view.getUint32(at + 4) : value;
+  }
+  function reserve(cursor, size) {
+    const { pos, bytes } = cursor;
+    const needed = pos + size;
+    if (needed > bytes.length) {
+      const grown = new Uint8Array(Math.max(bytes.length * 2, needed));
+      grown.set(bytes.subarray(0, pos));
+      cursor.bytes = grown;
+      cursor.view = new DataView(grown.buffer);
+    }
+    cursor.pos = needed;
+    return pos;
+  }
+  function writeFourCc(cursor, value) {
+    if (typeof value !== "string" || value.length !== 4 || (value.charCodeAt(0) | value.charCodeAt(1) | value.charCodeAt(2) | value.charCodeAt(3)) > 255) throw new RangeError(`A four-character code must have 4 characters of 1 byte each, received "${String(value)}"`);
+    const pos = reserve(cursor, 4);
+    for (let i = 0; i < 4; i++) cursor.view.setUint8(pos + i, value.charCodeAt(i));
+  }
+  function failRange(name, expected, value) {
+    throw new RangeError(`${name} must be ${expected}, received ${String(value)}`);
+  }
+  function failInteger(name, value, min, max) {
+    return failRange(name, `an integer from ${min} to ${max}`, value);
+  }
+  function writeUint32(cursor, value) {
+    if (typeof value !== "number" || value >>> 0 !== value) failInteger("writeUint32: value", value, 0, 4294967295);
+    const pos = reserve(cursor, 4);
+    cursor.view.setUint32(pos, value);
+  }
+  function beginIsoBox(cursor, type) {
+    const start = cursor.pos;
+    writeUint32(cursor, 0);
+    writeFourCc(cursor, type);
+    return start;
+  }
+  function writeUint24(cursor, value) {
+    if (typeof value !== "number" || (value & 16777215) !== value) failInteger("writeUint24: value", value, 0, 16777215);
+    const pos = reserve(cursor, 3);
+    cursor.view.setUint16(pos, value >> 8);
+    cursor.view.setUint8(pos + 2, value);
+  }
+  function writeUint82(cursor, value) {
+    if (typeof value !== "number" || (value & 255) !== value) failInteger("writeUint8: value", value, 0, 255);
+    const pos = reserve(cursor, 1);
+    cursor.view.setUint8(pos, value);
+  }
+  function beginIsoFullBox(cursor, type, version, flags) {
+    const start = beginIsoBox(cursor, type);
+    writeUint82(cursor, version);
+    writeUint24(cursor, flags);
+    return start;
+  }
+  function createIsoBoxReadCursor(data, config) {
+    const view = ArrayBuffer.isView(data) ? new DataView(data.buffer, data.byteOffset, data.byteLength) : new DataView(data);
+    return {
+      view,
+      start: 0,
+      pos: 0,
+      end: view.byteLength,
+      readers: config?.readers,
+      int64: config?.int64,
+      truncated: config?.truncated
+    };
+  }
+  function createIsoBoxWriteCursor(config) {
+    const bytes = new Uint8Array(config?.capacity ?? 1024);
+    return {
+      view: new DataView(bytes.buffer),
+      bytes,
+      pos: 0,
+      writers: config?.writers
+    };
+  }
+  var TYPES = /* @__PURE__ */ new Map();
+  function decodeFourCc(view, at) {
+    const code = view.getUint32(at);
+    let type = TYPES.get(code);
+    if (!type) {
+      if (TYPES.size > 127) TYPES.clear();
+      type = String.fromCharCode(code >>> 24, code >> 16 & 255, code >> 8 & 255, code & 255);
+      TYPES.set(code, type);
+    }
+    return type;
+  }
+  function endIsoBox(cursor, start) {
+    const { view } = cursor;
+    const size = cursor.pos - start;
+    if (size > 4294967295) throw new RangeError(`The box ${decodeFourCc(view, start + 4)} has ${size} bytes, above the limit of 2^32 - 1 bytes`);
+    view.setUint32(start, size);
+  }
+  function writeBytes(cursor, data) {
+    const length = data?.length;
+    if (!(length >= 0) || length % 1) failRange("writeBytes: data", "a Uint8Array or an array of numbers", data);
+    if (!(data instanceof Uint8Array)) {
+      for (let i = 0; i < length; i++) if ((data[i] & 255) !== data[i]) failInteger("writeBytes: value", data[i], 0, 255);
+    }
+    const pos = reserve(cursor, length);
+    cursor.bytes.set(data, pos);
+  }
+  var CONTAINERS = [
+    "dinf",
+    "edts",
+    "grpl",
+    "ludt",
+    "mdia",
+    "meco",
+    "mfra",
+    "minf",
+    "moof",
+    "moov",
+    "mvex",
+    "rinf",
+    "schi",
+    "sinf",
+    "stbl",
+    "strd",
+    "strk",
+    "traf",
+    "trak",
+    "tref",
+    "trgr",
+    "udta",
+    "vttc"
+  ];
+  function writeContainerBox(cursor, box) {
+    const start = beginIsoBox(cursor, box.type);
+    writeChildBoxes(cursor, box.boxes);
+    endIsoBox(cursor, start);
+  }
+  function writeChildBoxes(cursor, boxes) {
+    const map = cursor.writers;
+    for (const box of boxes) {
+      if (ArrayBuffer.isView(box)) {
+        writeBytes(cursor, new Uint8Array(box.buffer, box.byteOffset, box.byteLength));
+        continue;
+      }
+      if ("bytes" in box) {
+        writeBytes(cursor, box.bytes);
+        continue;
+      }
+      const type = box.type;
+      const writer = map?.[type] || map?.[type.trim()];
+      if (writer) writer(cursor, box);
+      else if (CONTAINERS.includes(type)) writeContainerBox(cursor, box);
+      else throw new Error(`No writer found for box type: ${type}`);
+    }
+  }
+  function checkTruncated(state, at, end) {
+    if (at < end && state.truncated === "throw") {
+      const { view } = state;
+      const left = end - at;
+      let size = left < 8 ? Infinity : view.getUint32(at);
+      if (size === 1) size = left < 16 ? Infinity : view.getUint32(at + 8) * 4294967296 + view.getUint32(at + 12);
+      else if (size === 0) size = left;
+      throw new RangeError(`Truncated box at ${at}: ${size <= left ? `size ${size} is below the header size` : `data ends at ${end}`}`);
+    }
+  }
+  function createCursorAt(state, start, pos, end) {
+    const cursor = {
+      view: state.view,
+      start,
+      pos,
+      end,
+      readers: state.readers,
+      int64: state.int64,
+      truncated: state.truncated
+    };
+    if (state.depth) cursor.depth = state.depth;
+    return cursor;
+  }
+  function readIsoBoxSize(view, at, end, ignoreUserType) {
+    const left = end - at;
+    if (left < 8) return 0;
+    let size = view.getUint32(at);
+    let header = 8;
+    if (size === 1) {
+      if (left < 16) return 0;
+      size = view.getUint32(at + 8) * 4294967296 + view.getUint32(at + 12);
+      header = 16;
+    } else if (size === 0) size = left;
+    if (!ignoreUserType && view.getUint32(at + 4) === 1970628964) header += 16;
+    return size >= header && size <= left ? size : 0;
+  }
+  function* iterate(state, at, end) {
+    const { view } = state;
+    for (; ; ) {
+      const size = readIsoBoxSize(view, at, end);
+      if (!size) {
+        checkTruncated(state, at, end);
+        return;
+      }
+      const child = createCursorAt(state, at, at + (view.getUint32(at) === 1 ? 16 : 8), at + size);
+      yield [decodeFourCc(view, at + 4), child];
+      at += size;
+    }
+  }
+  function iterateChildBoxes(cursor) {
+    return iterate(cursor, cursor.pos, cursor.end);
+  }
+  function readInt32(cursor) {
+    return cursor.view.getInt32(take(cursor, 4));
+  }
+  function readUint32(cursor) {
+    return cursor.view.getUint32(take(cursor, 4));
+  }
+  function readUint64(cursor) {
+    return cursor.view.getBigUint64(take(cursor, 8));
+  }
+  function readInt64AsBigInt(cursor, size, signed) {
+    if (size === 8) {
+      const value = readUint64(cursor);
+      return signed ? BigInt.asIntN(64, value) : value;
+    }
+    return BigInt(signed ? readInt32(cursor) : readUint32(cursor));
+  }
+  function fourCcToUint32(code) {
+    return (code.charCodeAt(0) << 24 | code.charCodeAt(1) << 16 | code.charCodeAt(2) << 8 | code.charCodeAt(3)) >>> 0;
+  }
+  function seekFirstIsoBox(cursor, path, level, at, end) {
+    const { view } = cursor;
+    const code = fourCcToUint32(path[level]);
+    for (let size; size = readIsoBoxSize(view, at, end); at += size) if (view.getUint32(at + 4) === code) {
+      const pos = at + (view.getUint32(at) === 1 ? 16 : 8);
+      if (level === path.length - 1) {
+        cursor.start = at;
+        cursor.pos = pos;
+        cursor.end = at + size;
+        return true;
+      }
+      if (seekFirstIsoBox(cursor, path, level + 1, pos, at + size)) return true;
+    }
+    checkTruncated(cursor, at, end);
+    return false;
+  }
+  function seekIsoBox(data, path, config) {
+    const cursor = "pos" in data ? createCursorAt(data, data.start, data.pos, data.end) : createIsoBoxReadCursor(data, config);
+    for (const type of path) if (type.length !== 4) throw new RangeError(`A four-character code must have 4 characters, received "${type}"`);
+    return !path.length || seekFirstIsoBox(cursor, path, 0, cursor.pos, cursor.end) ? cursor : null;
+  }
+  function collectIsoBoxes(state, codes, level, at, end, result) {
+    const { view } = state;
+    const code = codes[level];
+    for (let size; size = readIsoBoxSize(view, at, end); at += size) if (view.getUint32(at + 4) === code) {
+      const pos = at + (view.getUint32(at) === 1 ? 16 : 8);
+      if (level === codes.length - 1) result.push(createCursorAt(state, at, pos, at + size));
+      else collectIsoBoxes(state, codes, level + 1, pos, at + size, result);
+    }
+    checkTruncated(state, at, end);
+  }
+  function seekIsoBoxes(data, path, config) {
+    const state = "pos" in data ? data : createIsoBoxReadCursor(data, config);
+    const result = [];
+    const codes = [];
+    for (const type of path) {
+      if (type.length !== 4) throw new RangeError(`A four-character code must have 4 characters, received "${type}"`);
+      codes.push(fourCcToUint32(type));
+    }
+    if (codes.length) collectIsoBoxes(state, codes, 0, state.pos, state.end, result);
+    else result.push(createCursorAt(state, state.start, state.pos, state.end));
+    return result;
+  }
+  function writeIsoBoxes(boxes, config) {
+    const cursor = createIsoBoxWriteCursor(config);
+    const direct = Array.isArray(boxes);
+    const parts = [];
+    let size = 0;
+    for (const box of boxes) {
+      const bytes = ArrayBuffer.isView(box) ? new Uint8Array(box.buffer, box.byteOffset, box.byteLength) : box.bytes;
+      if (direct && bytes instanceof Uint8Array) {
+        parts.push(cursor.pos, bytes);
+        size += bytes.length;
+      } else writeChildBoxes(cursor, [box]);
+    }
+    if (!size) return cursor.bytes.slice(0, cursor.pos);
+    const result = new Uint8Array(cursor.pos + size);
+    let from = 0;
+    let to = 0;
+    for (let i = 0; i < parts.length; i += 2) {
+      const pos = parts[i];
+      const bytes = parts[i + 1];
+      if (pos > from) {
+        result.set(cursor.bytes.subarray(from, pos), to);
+        to += pos - from;
+        from = pos;
+      }
+      result.set(bytes, to);
+      to += bytes.length;
+    }
+    result.set(cursor.bytes.subarray(from, cursor.pos), to);
+    return result;
+  }
+  function writeIsoBox(box, config) {
+    return writeIsoBoxes([box], config);
+  }
+  function readBytes2(cursor, length) {
+    const pos = take(cursor, length);
+    const { view } = cursor;
+    return new Uint8Array(view.buffer, view.byteOffset + pos, length);
+  }
+  function readFourCc(cursor) {
+    return decodeFourCc(cursor.view, take(cursor, 4));
+  }
+  function readUtf8(cursor, length) {
+    const bytes = readBytes2(cursor, length);
+    return length ? decodeUtf8(bytes) : "";
+  }
+  function readTerminatedUtf8(cursor) {
+    const { view, pos, end } = cursor;
+    let i = pos;
+    while (i < end && view.getUint8(i)) i++;
+    const text = readUtf8(cursor, i - pos);
+    if (i < end) cursor.pos++;
+    return text;
+  }
+  function readUint16(cursor) {
+    return cursor.view.getUint16(take(cursor, 2));
+  }
+  function readUint24(cursor) {
+    const pos = take(cursor, 3);
+    return cursor.view.getUint16(pos) << 8 | cursor.view.getUint8(pos + 2);
+  }
+  function readUint82(cursor) {
+    return cursor.view.getUint8(take(cursor, 1));
+  }
+  function readWideUint(cursor, size) {
+    const { int64 } = cursor;
+    return int64 ? int64(cursor, size, false) : readWideNumber(cursor, size, false);
+  }
+  function writeInt32(cursor, value) {
+    if (typeof value !== "number" || (value | 0) !== value) failInteger("writeInt32: value", value, -2147483648, 2147483647);
+    const pos = reserve(cursor, 4);
+    cursor.view.setInt32(pos, value);
+  }
+  function readFrma(cursor) {
+    return {
+      type: "frma",
+      dataFormat: readFourCc(cursor)
+    };
+  }
+  function readHdlr(cursor) {
+    return {
+      type: "hdlr",
+      version: readUint82(cursor),
+      flags: readUint24(cursor),
+      preDefined: readUint32(cursor),
+      handlerType: readFourCc(cursor),
+      reserved: [
+        readUint32(cursor),
+        readUint32(cursor),
+        readUint32(cursor)
+      ],
+      name: readTerminatedUtf8(cursor)
+    };
+  }
+  function readMdhd(cursor) {
+    const version = readUint82(cursor);
+    const flags = readUint24(cursor);
+    const size = version == 1 ? 8 : 4;
+    const creationTime = readWideUint(cursor, size);
+    const modificationTime = readWideUint(cursor, size);
+    const timescale = readUint32(cursor);
+    const duration2 = readWideUint(cursor, size);
+    const lang = readUint16(cursor);
+    return {
+      type: "mdhd",
+      version,
+      flags,
+      creationTime,
+      modificationTime,
+      timescale,
+      duration: duration2,
+      language: String.fromCharCode((lang >> 10 & 31) + 96, (lang >> 5 & 31) + 96, (lang & 31) + 96),
+      preDefined: readUint16(cursor)
+    };
+  }
+  function readSchm(cursor) {
+    const version = readUint82(cursor);
+    const flags = readUint24(cursor);
+    return {
+      type: "schm",
+      version,
+      flags,
+      schemeType: readFourCc(cursor),
+      schemeVersion: readUint32(cursor),
+      schemeUri: flags & 1 ? readTerminatedUtf8(cursor) : void 0
+    };
+  }
+  function readTenc(cursor) {
+    const version = readUint82(cursor);
+    const flags = readUint24(cursor);
+    cursor.pos += 1;
+    const pattern = readUint82(cursor);
+    const defaultIsProtected = readUint82(cursor);
+    const defaultPerSampleIvSize = readUint82(cursor);
+    return {
+      type: "tenc",
+      version,
+      flags,
+      defaultPerSampleIvSize,
+      defaultKid: readBytes2(cursor, 16),
+      defaultIsProtected,
+      defaultCryptByteBlock: version > 0 ? pattern >> 4 : void 0,
+      defaultSkipByteBlock: version > 0 ? pattern & 15 : void 0,
+      defaultConstantIv: defaultIsProtected === 1 && defaultPerSampleIvSize === 0 && cursor.pos < cursor.end ? readBytes2(cursor, readUint82(cursor)) : void 0
+    };
+  }
+  function readTfdt(cursor) {
+    const version = readUint82(cursor);
+    return {
+      type: "tfdt",
+      version,
+      flags: readUint24(cursor),
+      baseMediaDecodeTime: readWideUint(cursor, version == 1 ? 8 : 4)
+    };
+  }
+  function readTfhd(cursor) {
+    const version = readUint82(cursor);
+    const flags = readUint24(cursor);
+    return {
+      type: "tfhd",
+      version,
+      flags,
+      trackId: readUint32(cursor),
+      baseDataOffset: flags & 1 ? readWideUint(cursor, 8) : void 0,
+      sampleDescriptionIndex: flags & 2 ? readUint32(cursor) : void 0,
+      defaultSampleDuration: flags & 8 ? readUint32(cursor) : void 0,
+      defaultSampleSize: flags & 16 ? readUint32(cursor) : void 0,
+      defaultSampleFlags: flags & 32 ? readUint32(cursor) : void 0
+    };
+  }
+  function readTrex(cursor) {
+    return {
+      type: "trex",
+      version: readUint82(cursor),
+      flags: readUint24(cursor),
+      trackId: readUint32(cursor),
+      defaultSampleDescriptionIndex: readUint32(cursor),
+      defaultSampleDuration: readUint32(cursor),
+      defaultSampleSize: readUint32(cursor),
+      defaultSampleFlags: readUint32(cursor)
+    };
+  }
+  function readTrun(cursor) {
+    const version = readUint82(cursor);
+    const flags = readUint24(cursor);
+    const sampleCount = readUint32(cursor);
+    const dataOffset = flags & 1 ? readInt32(cursor) : void 0;
+    const firstSampleFlags = flags & 4 ? readUint32(cursor) : void 0;
+    const hasDuration = (flags & 256) !== 0;
+    const hasSize = (flags & 512) !== 0;
+    const hasFlags = (flags & 1024) !== 0;
+    const hasOffset = (flags & 2048) !== 0;
+    const readOffset = version === 0 ? readUint32 : readInt32;
+    const recordSize = (hasDuration ? 4 : 0) + (hasSize ? 4 : 0) + (hasFlags ? 4 : 0) + (hasOffset ? 4 : 0);
+    let samples;
+    if (recordSize) {
+      const left = cursor.end - cursor.pos;
+      if (sampleCount * recordSize > left) throw new RangeError(`readTrun: sample_count must be at most ${Math.floor(left / recordSize)} for the ${left} bytes of sample records in the box, received ${sampleCount}`);
+      samples = new Array(sampleCount);
+      for (let i = 0; i < sampleCount; i++) samples[i] = {
+        sampleDuration: hasDuration ? readUint32(cursor) : void 0,
+        sampleSize: hasSize ? readUint32(cursor) : void 0,
+        sampleFlags: hasFlags ? readUint32(cursor) : void 0,
+        sampleCompositionTimeOffset: hasOffset ? readOffset(cursor) : void 0
+      };
+    }
+    return {
+      type: "trun",
+      version,
+      flags,
+      dataOffset,
+      firstSampleFlags,
+      sampleCount: samples ? void 0 : sampleCount,
+      samples
+    };
+  }
+  function readTrunTotals(cursor) {
+    cursor.pos += 1;
+    const flags = readUint24(cursor);
+    const sampleCount = readUint32(cursor);
+    if (flags & 1) readUint32(cursor);
+    if (flags & 4) readUint32(cursor);
+    const hasDuration = (flags & 256) !== 0;
+    const recordSize = (hasDuration ? 4 : 0) + (flags & 512 ? 4 : 0) + (flags & 1024 ? 4 : 0) + (flags & 2048 ? 4 : 0);
+    const { view, pos } = cursor;
+    const left = cursor.end - pos;
+    const end = pos + sampleCount * recordSize;
+    let totalSampleDuration;
+    if (sampleCount * recordSize > left) throw new RangeError(`readTrun: sample_count must be at most ${Math.floor(left / recordSize)} for the ${left} bytes of sample records in the box, received ${sampleCount}`);
+    if (hasDuration) {
+      totalSampleDuration = 0;
+      for (let at = pos; at < end; at += recordSize) totalSampleDuration += view.getUint32(at);
+    }
+    cursor.pos = end;
+    return {
+      sampleCount,
+      totalSampleDuration
+    };
+  }
+  function resolveTrunSamples(trun, tfhd, trex) {
+    const duration2 = tfhd?.defaultSampleDuration ?? trex?.defaultSampleDuration;
+    const size = tfhd?.defaultSampleSize ?? trex?.defaultSampleSize;
+    const flags = tfhd?.defaultSampleFlags ?? trex?.defaultSampleFlags;
+    const result = [];
+    const { samples, sampleCount } = trun;
+    let first = trun.firstSampleFlags;
+    if (samples) for (const sample of samples) {
+      result.push({
+        sampleDuration: sample.sampleDuration ?? duration2,
+        sampleSize: sample.sampleSize ?? size,
+        sampleFlags: sample.sampleFlags ?? first ?? flags,
+        sampleCompositionTimeOffset: sample.sampleCompositionTimeOffset ?? 0
+      });
+      first = void 0;
+    }
+    else for (let i = 0; i < sampleCount; i++) {
+      result.push({
+        sampleDuration: duration2,
+        sampleSize: size,
+        sampleFlags: first ?? flags,
+        sampleCompositionTimeOffset: 0
+      });
+      first = void 0;
+    }
+    return result;
+  }
+  function writeTrun(cursor, box) {
+    const { flags, samples, sampleCount } = box;
+    const start = beginIsoFullBox(cursor, "trun", box.version, flags);
+    const writeCompositionTimeOffset = box.version ? writeInt32 : writeUint32;
+    writeUint32(cursor, samples ? samples.length : sampleCount);
+    if (flags & 1) writeInt32(cursor, box.dataOffset);
+    if (flags & 4) writeUint32(cursor, box.firstSampleFlags);
+    if (samples) for (const sample of samples) {
+      if (flags & 256) writeUint32(cursor, sample.sampleDuration);
+      if (flags & 512) writeUint32(cursor, sample.sampleSize);
+      if (flags & 1024) writeUint32(cursor, sample.sampleFlags);
+      if (flags & 2048) writeCompositionTimeOffset(cursor, sample.sampleCompositionTimeOffset);
+    }
+    else if (flags & 3840) failRange("samples", "an array", samples);
+    endIsoBox(cursor, start);
+  }
+
   // ../locmaf/dist/iso-box.js
   function fourccAt(buf, offset) {
     return String.fromCharCode(buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]);
@@ -15802,6 +16397,15 @@ var PlayaPlayer = (() => {
       throw new LocmafFormatError(SECTION, box.start, `'${box.type}' box too short (${box.end - box.contentStart} < ${bytes} bytes)`);
     }
   }
+  function readFields(buf, box, reader, section = SECTION) {
+    try {
+      return reader(createIsoBoxReadCursor(buf.subarray(box.contentStart, box.end)));
+    } catch (error) {
+      if (!(error instanceof RangeError))
+        throw error;
+      throw new LocmafFormatError(section, box.start, `'${box.type}' box too short for its fields`);
+    }
+  }
   function parseLocmafTrackContext(init, budget) {
     if (init.length < 8) {
       throw new LocmafFormatError(SECTION, 0, "empty initialization segment");
@@ -15836,15 +16440,9 @@ var PlayaPlayer = (() => {
     const mdia = need(findChild(init, trak.contentStart, trak.end, "mdia", SECTION, budget), "mdia", trak.start);
     const mdiaChildren = childBoxes(init, mdia.contentStart, mdia.end, SECTION, budget);
     const mdhd = need(mdiaChildren.find((b) => b.type === "mdhd"), "mdhd", mdia.start);
-    const mdhdV1 = init[mdhd.contentStart] === 1;
-    requireContent(mdhd, mdhdV1 ? 24 : 16);
-    const timescale = view.getUint32(mdhd.contentStart + (mdhdV1 ? 20 : 12));
+    const { timescale } = readFields(init, mdhd, readMdhd);
     const hdlr = mdiaChildren.find((b) => b.type === "hdlr");
-    let handlerType = "";
-    if (hdlr !== void 0) {
-      requireContent(hdlr, 12);
-      handlerType = fourccAt(init, hdlr.contentStart + 8);
-    }
+    const handlerType = hdlr === void 0 ? "" : readFields(init, hdlr, readHdlr).handlerType;
     const minf = mdiaChildren.find((b) => b.type === "minf");
     const stbl = minf && findChild(init, minf.contentStart, minf.end, "stbl", SECTION, budget);
     const stsd = stbl && findChild(init, stbl.contentStart, stbl.end, "stsd", SECTION, budget);
@@ -15867,44 +16465,42 @@ var PlayaPlayer = (() => {
       if (sinf !== void 0) {
         const sinfChildren = childBoxes(init, sinf.contentStart, sinf.end, "13", budget);
         const frma = sinfChildren.find((b) => b.type === "frma");
-        if (frma !== void 0 && frma.end - frma.contentStart >= 4)
-          codecFourcc = fourccAt(init, frma.contentStart);
+        if (frma !== void 0)
+          codecFourcc = readFields(init, frma, readFrma, "13").dataFormat;
         const schm = sinfChildren.find((b) => b.type === "schm");
-        if (schm !== void 0 && schm.end - schm.contentStart >= 8)
-          schemeType = fourccAt(init, schm.contentStart + 4);
+        if (schm !== void 0)
+          schemeType = readFields(init, schm, readSchm, "13").schemeType;
         const schi = sinfChildren.find((b) => b.type === "schi");
         const tenc = schi && findChild(init, schi.contentStart, schi.end, "tenc", "13", budget);
         if (tenc !== void 0) {
-          const c = tenc.contentStart;
-          if (tenc.end - c < 24) {
-            throw new LocmafFormatError("13", tenc.start, "tenc box too short");
-          }
-          isProtected = init[c + 6] === 1;
-          perSampleIvSize = init[c + 7];
-          budget?.claimBytes(16);
-          defaultKid = init.slice(c + 8, c + 24);
+          const fields = readFields(init, tenc, readTenc, "13");
+          isProtected = fields.defaultIsProtected === 1;
+          perSampleIvSize = fields.defaultPerSampleIvSize;
+          budget?.claimBytes(fields.defaultKid.length);
+          defaultKid = fields.defaultKid.slice();
           if (isProtected && perSampleIvSize === 0) {
-            if (tenc.end - c < 25 || tenc.end - c < 25 + init[c + 24]) {
-              throw new LocmafFormatError("13", tenc.start, "tenc constant IV truncated");
+            if (fields.defaultConstantIv === void 0) {
+              throw new LocmafFormatError("13", tenc.start, "tenc constant IV missing");
             }
-            budget?.claimBytes(init[c + 24]);
-            constantIv = init.slice(c + 25, c + 25 + init[c + 24]);
+            budget?.claimBytes(fields.defaultConstantIv.length);
+            constantIv = fields.defaultConstantIv.slice();
           }
         }
       }
     }
     const mvex = need(moovChildren.find((b) => b.type === "mvex"), "mvex", moov.start);
-    const trex = childBoxes(init, mvex.contentStart, mvex.end, SECTION, budget).find((b) => b.type === "trex" && b.end - b.contentStart >= 24 && view.getUint32(b.contentStart + 4) === trackId);
-    if (trex === void 0) {
+    const trexBox = childBoxes(init, mvex.contentStart, mvex.end, SECTION, budget).find((b) => b.type === "trex" && b.end - b.contentStart >= 24 && view.getUint32(b.contentStart + 4) === trackId);
+    if (trexBox === void 0) {
       throw new LocmafFormatError(SECTION, mvex.start, `no trex for track ${trackId}`);
     }
+    const trex = readFields(init, trexBox, readTrex);
     return {
       trackId,
       timescale,
-      defaultSampleDescriptionIndex: view.getUint32(trex.contentStart + 8),
-      defaultSampleDuration: view.getUint32(trex.contentStart + 12),
-      defaultSampleSize: view.getUint32(trex.contentStart + 16),
-      defaultSampleFlags: view.getUint32(trex.contentStart + 20),
+      defaultSampleDescriptionIndex: trex.defaultSampleDescriptionIndex,
+      defaultSampleDuration: trex.defaultSampleDuration,
+      defaultSampleSize: trex.defaultSampleSize,
+      defaultSampleFlags: trex.defaultSampleFlags,
       handlerType,
       sampleEntryType: entry?.type ?? null,
       codecFourcc,
@@ -17477,6 +18073,7 @@ var PlayaPlayer = (() => {
     staged = [];
     pending = null;
     retired = null;
+    restarting = false;
     independent = false;
     /** Copied media plus retained sample-interval accounting. */
     stagedBytes = 0;
@@ -17634,6 +18231,10 @@ var PlayaPlayer = (() => {
       } else if (this.sourceTimeUs === null && (groupId > this.options.location.groupId || groupId === this.options.location.groupId && firstObjectId > this.options.location.objectId)) {
         throw new Error("Seek FETCH did not contain its indexed Object");
       }
+      if (this.restarting && this.options.role === "video" && !isSyncSampleFlags(first.effective.flags[0] ?? -1)) {
+        throw new Error("Live return does not begin independently");
+      }
+      this.restarting = false;
       this.independent ||= this.options.role === "audio" || isSyncSampleFlags(first.effective.flags[0] ?? -1);
       const chunk = {
         bytes,
@@ -17674,6 +18275,17 @@ var PlayaPlayer = (() => {
         this.retire(this.retired ?? "invalid media");
         throw new Error("Seek FETCH ended without complete indexed media and independent preroll");
       }
+    }
+    /** Drop incomplete history while retaining its validated presentation mapping. */
+    restart() {
+      if (!this.ready)
+        throw new Error("Cannot restart an unprepared media consumer");
+      const anchor = this.sourceTimeUs;
+      this.retire("decoder reset");
+      this.sourceTimeUs = anchor;
+      this.independent = true;
+      this.retired = null;
+      this.restarting = true;
     }
     /** Retire only preparation-owned inputs; returned chunks already belong to the caller. */
     cancel() {
@@ -17890,6 +18502,34 @@ var PlayaPlayer = (() => {
         onObject: (object, input) => this.receive(output, page, object, input),
         onClosed: (terminal) => this.finish(output, page, terminal)
       };
+    }
+    async restartInput() {
+      this.assertCurrent();
+      const outputs = [...this.outputs.values()].filter((output) => !output.live && !output.ended);
+      const work = outputs.map((output) => output.page?.work);
+      for (const output of outputs) {
+        this.assertOutput(output);
+        const page = output.page;
+        if (page)
+          this.failPage(output, page, new Error("Historical input abandoned"));
+      }
+      await Promise.all(work.map((pending) => pending?.catch(() => {
+      })));
+      for (const output of outputs) {
+        this.assertCurrent();
+        if (!this.installed(output) || output.live || output.ended)
+          continue;
+        this.assertOutput(output);
+        output.page = null;
+        if (output.hold)
+          this.resumeHold(output, output.hold);
+        if (!this.installed(output))
+          continue;
+        this.assertOutput(output);
+        output.input.restart();
+        output.retainedRawObjects = output.retainedRawBytes = output.work.rawObjects = output.work.rawBytes = 0;
+        this.assertOutput(output);
+      }
     }
     /** Keeps the adopted consumer; the engine owns live ordering and stream admission. */
     beginLive(role, owner) {
@@ -18364,7 +19004,7 @@ var PlayaPlayer = (() => {
         output.work.rawCut = null;
     }
     /** Runs at the serial consumer frontier, never on concurrent raw receipt. */
-    async pushInput(output, object, input, assertOwner, take, observation) {
+    async pushInput(output, object, input, assertOwner, take2, observation) {
       for (; ; ) {
         assertOwner();
         const hold = output.hold, group = BigInt(object.groupId);
@@ -18407,7 +19047,7 @@ var PlayaPlayer = (() => {
         const bytes = object.kind === "data" ? object.payload.length : 0;
         if (hold?.cut?.credit && !this.chargeRaw(output, hold, 1, bytes))
           continue;
-        take();
+        take2();
         if (output.highestEnteredGroup === null || group > output.highestEnteredGroup)
           output.highestEnteredGroup = group;
         if (output.live)
@@ -22686,6 +23326,7 @@ var PlayaPlayer = (() => {
     interrupt = () => this.cancel();
     datagramInputs;
     maxLocationId;
+    startLocation;
     requestId = null;
     alias = null;
     boundary = null;
@@ -22707,6 +23348,7 @@ var PlayaPlayer = (() => {
     constructor(connection, options) {
       this.connection = connection;
       this.options = options;
+      this.startLocation = options.start;
       const draft = connection.draftVersion;
       if (draft !== 14 && draft !== 16 && draft !== 18 && draft !== 22) {
         throw new RangeError("Seek live bridge requires draft 14, 16, 18 or 22");
@@ -22719,7 +23361,10 @@ var PlayaPlayer = (() => {
       this.datagramInputs = options.capture ? /* @__PURE__ */ new WeakMap() : null;
       this.requests = new SeekFetchRequests(connection, {
         isCurrent: () => this.current(),
-        onRegister: () => options.validateStart?.(),
+        onRegister: () => {
+          if (!options.newest)
+            options.validateStart?.();
+        },
         onError: (error) => this.fail(error)
       });
       this.queue = new SeekLiveQueue({
@@ -22729,7 +23374,7 @@ var PlayaPlayer = (() => {
         ...options.capture ? { capture: (object) => options.capture(this.datagramInputs?.get(object) ?? object) } : {},
         onDiscard: options.onDiscard,
         consumePrefix: async (object, input, current) => {
-          if (compare3(location2(object), options.start) < 0) {
+          if (compare3(location2(object), this.startLocation) < 0) {
             await this.discard(input);
             return;
           }
@@ -22877,18 +23522,18 @@ var PlayaPlayer = (() => {
       const sub = await this.connection.subscribeTrack(this.options.track.namespace.map((field) => encoder2.encode(field)), encoder2.encode(this.options.track.name), {
         filter: { type: "LargestObject" },
         groupOrder: varint(1n),
-        ...this.connection.draftVersion === 22 ? { fill: { filter: {
-          type: "AbsoluteStart",
-          startGroup: this.options.start.groupId,
-          startObject: this.options.start.objectId
-        }, groupOrder: "ascending" } } : {},
+        ...this.connection.draftVersion === 22 ? { fill: {
+          filter: this.options.newest ? { type: "RelativeStart", groups: 1n } : { type: "AbsoluteStart", startGroup: this.startLocation.groupId, startObject: this.startLocation.objectId },
+          groupOrder: "ascending"
+        } } : {},
         onRequestId: (id) => {
           this.registering = true;
           try {
             this.requestId = id;
             if (!this.current())
               throw aborted2();
-            this.options.validateStart?.();
+            if (!this.options.newest)
+              this.options.validateStart?.();
           } finally {
             this.registering = false;
           }
@@ -22933,7 +23578,9 @@ var PlayaPlayer = (() => {
         this.unsubscribe();
         return;
       }
-      if (!initial || compare3(initial, this.options.start) < 0) {
+      if (initial && this.options.newest)
+        this.startLocation = { groupId: initial.groupId, objectId: 0n };
+      if (!initial || compare3(initial, this.startLocation) < 0) {
         this.defer();
         return;
       }
@@ -22957,7 +23604,7 @@ var PlayaPlayer = (() => {
       if (kind === "fill")
         this.accept(this.boundary);
       else
-        this.requests.join(sub.requestId, this.options.start.groupId, {
+        this.requests.join(sub.requestId, this.startLocation.groupId, {
           onObject: (object) => this.prefix.push(object),
           onClosed: (terminal) => {
             if (this.current())
@@ -23103,6 +23750,7 @@ var PlayaPlayer = (() => {
     bridge = null;
     first = true;
     stopped = false;
+    returning = false;
     ended = false;
     retired = false;
     constructor(options) {
@@ -23197,7 +23845,7 @@ var PlayaPlayer = (() => {
     onPageError(identity, error) {
       const page = this.page;
       if (page?.identity === identity)
-        this.failPage(page, error);
+        this.failPage(page, error, "output");
     }
     cancel() {
       if (this.retired)
@@ -23207,6 +23855,27 @@ var PlayaPlayer = (() => {
       this.settleFirst(Object.assign(new Error("Seek role issuance retired"), { name: "AbortError" }));
       this.bridge?.cancel();
       this.requests.dispose();
+    }
+    get needsLiveReturn() {
+      return !this.ended && !this.bridge?.input;
+    }
+    stopHistory() {
+      if (!this.needsLiveReturn)
+        return;
+      this.clearResponseDeadline();
+      this.page = null;
+      this.stopped = true;
+      this.bridge?.cancel();
+      this.requests.dispose();
+    }
+    /** Keep the output owner and replace failed history with the existing live bridge. */
+    returnToLive() {
+      if (!this.current() || this.returning || !this.needsLiveReturn)
+        return;
+      this.returning = true;
+      this.stopHistory();
+      this.stopped = false;
+      this.openBridge(void 0, true);
     }
     settleFirst(result) {
       if (this.firstSettled)
@@ -23234,7 +23903,7 @@ var PlayaPlayer = (() => {
         clearTimeout(this.responseTimer);
       this.responseTimer = null;
     }
-    failPage(page, error) {
+    failPage(page, error, kind = "page") {
       if (!this.current() || this.page !== page)
         return;
       this.clearResponseDeadline();
@@ -23245,7 +23914,7 @@ var PlayaPlayer = (() => {
       page.cancel?.();
       page.receiver.onClosed("error");
       if (this.current())
-        this.options.onFailure(error, "page", () => this.current());
+        this.options.onFailure(error, this.returning ? "live" : kind, () => this.current());
     }
     openPage() {
       if (!this.current() || this.page || this.stopped || this.ended)
@@ -23296,7 +23965,15 @@ var PlayaPlayer = (() => {
           const captured = this.options.capture(object);
           await this.options.consume(object, captured, current, (value, input) => receiver.onObject(value, input));
         },
-        onClosed: (terminal) => receiver.onClosed(terminal)
+        onClosed: (terminal) => {
+          if (terminal === "fin")
+            receiver.onClosed(terminal);
+          else
+            queueMicrotask(() => {
+              if (this.page === page)
+                receiver.onClosed(terminal);
+            });
+        }
       };
       const page = { start, identity, receiver, transport, proof: plan?.proof, accepted: null, cancel: null };
       const first = this.first;
@@ -23329,12 +24006,20 @@ var PlayaPlayer = (() => {
       else
         page.cancel = cancel;
     }
-    openBridge(proof) {
+    openBridge(proof, newest = false) {
       const draft = this.draft;
-      if (this.cut.kind !== "before" || !this.options.canProbeLive() || !this.current())
+      if (!this.current())
         return;
-      const start = Object.freeze({ groupId: this.cut.groupId, objectId: this.cut.objectId });
-      this.options.validateLocation?.(start);
+      if (!this.options.canProbeLive()) {
+        if (newest && this.current())
+          this.options.onFailure(new Error("Live return is unavailable"), "live", () => this.current());
+        return;
+      }
+      if (!newest && this.cut.kind !== "before")
+        return;
+      let start = Object.freeze(this.cut.kind === "before" && !newest ? { groupId: this.cut.groupId, objectId: this.cut.objectId } : { groupId: 0n, objectId: 0n });
+      if (!newest)
+        this.options.validateLocation?.(start);
       const track = this.options.track, abort = new AbortController();
       let retired = false, timer = null;
       const current = () => this.current() && !retired && this.bridge === owner && !this.stopped;
@@ -23366,7 +24051,7 @@ var PlayaPlayer = (() => {
           this.failPage(page, error ?? new Error("Live catch-up was declined"));
           return;
         }
-        if (owner.accepted)
+        if (owner.accepted || newest)
           this.stopped = true;
         this.lastNonProgress = proof;
         cancel();
@@ -23387,7 +24072,7 @@ var PlayaPlayer = (() => {
       this.options.onBridgeAdded(owner);
       try {
         if (!this.options.beforeSubscribe()) {
-          refused();
+          refused(newest ? new Error("Live return declined by beforeSubscribe") : void 0);
           return;
         }
         if (!current()) {
@@ -23397,12 +24082,18 @@ var PlayaPlayer = (() => {
         const bridge = new SeekLiveBridge(this.options.connection, {
           track,
           start,
+          newest,
           validateStart: () => this.options.validateLocation?.(start),
           maxObjects: this.options.maxObjects,
           maxBytes: this.options.maxBytes,
           isCurrent: current,
           signal: abort.signal,
-          admitHead: async () => current() && this.options.admitHead(),
+          admitHead: async () => {
+            const admitted = current() && await this.options.admitHead();
+            if (!admitted && newest && current())
+              throw new Error("Live return head admission declined");
+            return admitted;
+          },
           capture: this.options.capture,
           onDiscard: this.options.discard,
           ...this.options.liveObservation ? { liveObservation: this.options.liveObservation(owner) } : {},
@@ -23431,6 +24122,8 @@ var PlayaPlayer = (() => {
             if (!current())
               return;
             owner.ending ||= boundary.endOfTrack;
+            if (newest)
+              start = Object.freeze({ groupId: boundary.head.groupId, objectId: 0n });
             const identity = {}, receiver = this.options.beginPage(identity);
             if (!current())
               return;
@@ -29598,6 +30291,20 @@ var PlayaPlayer = (() => {
         this.fail(error);
       }
     }
+    admitRestartTarget = false;
+    establishRestartReference = false;
+    restartClock(resetSync = true) {
+      if (!this.live())
+        return;
+      this.admitRestartTarget = true;
+      this.establishRestartReference = resetSync;
+      this.pending.clear();
+      this.outstanding.clear();
+      this.targetProof = void 0;
+      this.options.renderer.flush();
+      if (this.live() && resetSync)
+        this.options.sync.reset();
+    }
     activate() {
       if (!this.started)
         this.start();
@@ -29613,6 +30320,8 @@ var PlayaPlayer = (() => {
     decide(proof) {
       if (!this.live())
         return "discard";
+      if (this.options.sync.hasReference)
+        this.establishRestartReference = false;
       const raw = this.contexts.get(proof.context), point = proof.sourceTimestamp;
       const domain = this.placement?.sourceAnchor.domain ?? "media";
       if (raw === void 0 || point.domain !== domain || typeof point.ticks !== "bigint" || typeof point.ticksPerSecond !== "bigint" || point.ticksPerSecond <= 0n) {
@@ -29639,7 +30348,7 @@ var PlayaPlayer = (() => {
         }
         return "hold";
       }
-      if ((!this.positioned || this.mode === "preview") && relative > 0n)
+      if ((!this.positioned && !this.admitRestartTarget || this.mode === "preview") && relative > 0n)
         return "hold";
       if (this.positioned && this.mode === "preview")
         return "discard";
@@ -29649,12 +30358,13 @@ var PlayaPlayer = (() => {
         return "enqueue";
       if (this.pending.size >= this.options.maxQueuedFrames)
         return "hold";
-      if (!this.options.sync.hasReference && this.options.reference === "external")
+      if (!this.options.sync.hasReference && this.options.reference === "external" && !this.establishRestartReference)
         return "hold";
       this.pending.add(proof);
       if (!this.options.sync.hasReference) {
         try {
-          this.options.sync.setVideoReference(raw);
+          this.establishRestartReference = false;
+          this.options.sync.setVideoReference(this.syncRaw(raw));
         } catch (error) {
           this.fail(error);
           return "discard";
@@ -29716,6 +30426,7 @@ var PlayaPlayer = (() => {
         return;
       }
       this.last = proof.sourceTimestamp;
+      this.admitRestartTarget = false;
       if (!this.positioned) {
         const raw = this.contexts.get(proof.context);
         try {
@@ -29914,6 +30625,7 @@ var PlayaPlayer = (() => {
     roles = /* @__PURE__ */ new Map();
     audioEpoch = {};
     audioBoundary = null;
+    restartingAudio = false;
     audioOffset = 0n;
     stopped = false;
     adopted = false;
@@ -30645,6 +31357,44 @@ var PlayaPlayer = (() => {
         this.changingPlayback = priorTransition;
       }
     }
+    restartInput(preserveClock = false) {
+      this.assertCurrent();
+      this.videoCandidate?.cancel();
+      preserveClock ||= [...this.roles.values()].some((state) => state.live && !state.inputEnding);
+      this.activeVideo?.restartInput(preserveClock);
+      const roles2 = [...this.roles.values()].filter((state) => !state.live && !state.inputEnding && !(state.track.role === "video" && this.activeVideo));
+      if (!roles2.length || !this.current() || this.frozen)
+        return;
+      const dispatcher = this.graph?.pipelines.commandDispatcher;
+      if (!this.activeVideo) {
+        if (roles2.some((state) => state.track.role === "video"))
+          this.output?.restartClock(!preserveClock);
+        else if (!preserveClock) {
+          this.graph?.pipelines.syncController.reset();
+          this.restartingAudio = true;
+        }
+      }
+      if (roles2.length === this.roles.size) {
+        const duration2 = dispatcher?.flush();
+        if (duration2 !== void 0)
+          this.options.onStallRecovered?.(duration2);
+      } else
+        for (const state of roles2)
+          dispatcher?.dispatch({ type: "reset", mediaType: state.track.role, reason: "seek" });
+      for (const state of roles2) {
+        if (!this.current() || this.frozen)
+          return;
+        const page = state.page;
+        state.page = null;
+        page?.queue.cancel();
+        if (!this.current() || this.frozen)
+          return;
+        const pipeline = this.pipeline(state.track.role);
+        pipeline?.reset();
+        state.releaseEnd = pipeline?.holdTrackEnd() ?? null;
+      }
+      this.wake();
+    }
     endInput(role) {
       if (role === "video" && this.activeVideo) {
         this.activeVideo.endInput(role);
@@ -30897,6 +31647,10 @@ var PlayaPlayer = (() => {
       const schedule = (raw, offset) => {
         if (!this.current() || this.frozen)
           return null;
+        if (this.restartingAudio) {
+          this.restartingAudio = false;
+          this.graph.pipelines.syncController.setAudioReference(raw + this.audioOffset);
+        }
         if (!this.adopted || !this.graph.pipelines.syncController.hasReference)
           return this.options.clock.now();
         const value = this.graph.pipelines.syncController.computeAudioRenderTime(raw + this.audioOffset);
@@ -31102,7 +31856,7 @@ var PlayaPlayer = (() => {
     activateAudio() {
       if (!this.adopted || !this.playing || !this.current() || this.frozen || this.output && !this.output.firstPresented && this.options.resume?.reference !== "audio")
         return;
-      if (!this.output && !this.graph.pipelines.syncController.hasReference && this.audioBoundary !== null)
+      if (!this.restartingAudio && !this.output && !this.graph.pipelines.syncController.hasReference && this.audioBoundary !== null)
         this.graph.pipelines.syncController.setAudioReference(this.audioBoundary);
       if (this.current())
         this.graph?.audioPreparation?.activate();
@@ -44091,7 +44845,7 @@ var PlayaPlayer = (() => {
       const entry = this.entryByAlias(trackAlias);
       if (!entry)
         return false;
-      if (entry.lastArrivalMs === void 0 || nowMs - entry.lastArrivalMs > this.livenessTimeoutMs) {
+      if (entry.lastArrivalMs === void 0 || this.livenessTimeoutMs > 0 && nowMs - entry.lastArrivalMs > this.livenessTimeoutMs) {
         entry.streakStartMs = nowMs;
       }
       entry.lastArrivalMs = nowMs;
@@ -44132,6 +44886,11 @@ var PlayaPlayer = (() => {
     /** Arrival stamp owned by one request, never borrowed from a same-name track. */
     lastArrivalForRequest(requestId) {
       return this.entries.get(requestId)?.lastArrivalMs;
+    }
+    /** Uninterrupted delivered-media streak, captured before a terminal retires the request. */
+    healthyForRequest(requestId) {
+      const entry = this.entries.get(requestId);
+      return entry?.lastArrivalMs !== void 0 && entry.streakStartMs !== void 0 ? entry.lastArrivalMs - entry.streakStartMs : 0;
     }
     /** Newest arrival stamp for a track name (restart-ladder probe). */
     lastArrivalForTrack(trackName, mediaType) {
@@ -44505,6 +45264,8 @@ var PlayaPlayer = (() => {
     CMAF_INIT_TIMEOUT: 4611,
     /** Catalog delivery is still pending after the diagnostic deadline; nonfatal. */
     CATALOG_WAIT_TIMEOUT: 4612,
+    /** Catalog subscription send failed, ended before arrival, or retrieval overflowed. Fatal. */
+    CATALOG_LOAD_FAILED: 4613,
     // ── Playback (0x1300) ────────────────────────────────────
     /** Seek failed — timeline lookup or REQUEST_UPDATE error. @see MSF §7 */
     SEEK_FAILED: 4864,
@@ -47277,7 +48038,7 @@ var PlayaPlayer = (() => {
       recoveryAttempted: false
     };
   }
-  function createLocSeekQuality(fromTrackName, toTrackName, reason) {
+  function createLocSeekQuality(fromTrackName, toTrackName, reason, fromNamespace, toNamespace) {
     let pending = true, resolve, reject;
     const done = new Promise((yes, no) => {
       resolve = yes;
@@ -47290,6 +48051,8 @@ var PlayaPlayer = (() => {
       fromTrackName,
       toTrackName,
       reason,
+      fromNamespace,
+      toNamespace,
       get pending() {
         return pending;
       },
@@ -50321,6 +51084,8 @@ var PlayaPlayer = (() => {
         connection: switchConn,
         generation,
         mediaSource: this.mediaSource,
+        fromNamespace: trackNamespaceFields(currentTrack, this.config.namespace),
+        toNamespace: targetNamespace,
         oldRequestId: currentVideoRequestId,
         oldTrackName: currentVideoTrackName ?? currentTrack.name,
         oldBitrate: currentTrack.bitrate,
@@ -50354,7 +51119,9 @@ var PlayaPlayer = (() => {
         type: "quality_switching",
         fromTrackName: sw.oldTrackName,
         toTrackName: trackName,
-        reason
+        reason,
+        fromNamespace: sw.fromNamespace,
+        toNamespace: sw.toNamespace
       });
       try {
         if (!this.switchIsCurrent(sw))
@@ -50497,7 +51264,9 @@ var PlayaPlayer = (() => {
         fromTrackName: source.name,
         toTrackName: target.name,
         reason,
-        error
+        error,
+        fromNamespace: trackNamespaceFields(source, this.config.namespace),
+        toNamespace: trackNamespaceFields(target, this.config.namespace)
       });
       throw error;
     }
@@ -50981,6 +51750,8 @@ var PlayaPlayer = (() => {
       this.refreshMediaSelection({ video: adopted?.identity ?? this.acceptedSelection("video") });
       this.emitQualityEvent("quality_switched", {
         type: "quality_switched",
+        fromNamespace: sw.fromNamespace,
+        toNamespace: sw.toNamespace,
         fromTrackName: sw.oldTrackName,
         toTrackName: sw.newTrackName,
         reason: sw.reason
@@ -51029,6 +51800,8 @@ var PlayaPlayer = (() => {
           type: "quality_switch_failed",
           fromTrackName: sw.oldTrackName,
           toTrackName: sw.newTrackName,
+          fromNamespace: sw.fromNamespace,
+          toNamespace: sw.toNamespace,
           reason: sw.reason,
           error: cause
         });
@@ -51056,7 +51829,9 @@ var PlayaPlayer = (() => {
           fromTrackName: sw.oldTrackName,
           toTrackName: sw.newTrackName,
           reason: sw.reason,
-          error: cause
+          error: cause,
+          fromNamespace: sw.fromNamespace,
+          toNamespace: sw.toNamespace
         });
       this.emitError(createPlayerError("degraded", "decoder", PlayerErrorCode.VIDEO_DECODE_ERROR, `Track switch to "${sw.newTrackName}" failed: ${cause.message}`, { cause, context: { newTrackName: sw.newTrackName, oldTrackName: sw.oldTrackName } }));
     }
@@ -52030,7 +52805,7 @@ var PlayaPlayer = (() => {
             this.log.info("[handover] catalog subscribe failed on the session being replaced \u2014 held: %s", err instanceof Error ? err.message : String(err));
             throw err;
           }
-          this.failCatalogPlayback(createPlayerError("fatal", "catalog", PlayerErrorCode.LOAD_FAILED, `Catalog subscription failed to send: ${err instanceof Error ? err.message : String(err)}`));
+          this.failCatalogPlayback(createPlayerError("fatal", "catalog", PlayerErrorCode.CATALOG_LOAD_FAILED, `Catalog subscription failed to send: ${err instanceof Error ? err.message : String(err)}`));
         }
         throw err;
       }
@@ -52171,6 +52946,8 @@ var PlayaPlayer = (() => {
       this.livePlaybackOwner = null;
       this.stopLiveCatchUp();
       this.playbackIntent = false;
+      if (this.pendingSeekLiveJump)
+        this.pendingSeekLiveJump.deadline = null;
       this.pendingVideoSwitch?.frame?.cancelPending();
       this.seekPosition?.setPlaying(false);
       this.activeMseSeek?.playback.setPlaying(false);
@@ -55903,7 +56680,7 @@ var PlayaPlayer = (() => {
       if (!t || t.gen !== this.bootstrapGeneration)
         return;
       if (!slots.catalogReceived) {
-        this.failCatalogPlayback(createPlayerError("fatal", "player", PlayerErrorCode.LOAD_FAILED, "catalog track ended before a catalog was received"));
+        this.failCatalogPlayback(createPlayerError("fatal", "player", PlayerErrorCode.CATALOG_LOAD_FAILED, "catalog track ended before a catalog was received"));
         return;
       }
       if (t.reason === "retriable" && this.connection) {
@@ -56482,7 +57259,7 @@ var PlayaPlayer = (() => {
      * legacy terminal, and unsubscribe exactly once. All CLEANUP runs before
      * any publication, and the slot is nulled ONLY while it still holds the
      * terminating request — re-entrant application code that installed a newer
-     * request is never disturbed. `fatalReason` surfaces LOAD_FAILED last,
+     * request is never disturbed. `fatalReason` surfaces CATALOG_LOAD_FAILED last,
      * when the caller has not already surfaced one.
      */
     terminateCatalogRetrieval(conn, terminatingReqId, fatalReason) {
@@ -56498,7 +57275,7 @@ var PlayaPlayer = (() => {
           });
       }
       if (fatalReason !== null) {
-        this.failCatalogPlayback(createPlayerError("fatal", "player", PlayerErrorCode.LOAD_FAILED, fatalReason));
+        this.failCatalogPlayback(createPlayerError("fatal", "player", PlayerErrorCode.CATALOG_LOAD_FAILED, fatalReason));
       }
     }
     pendingConnectionClose = null;
@@ -56611,14 +57388,15 @@ var PlayaPlayer = (() => {
      * 0x12). Total: unknown/future codes degrade to 'retriable' + diagnostic —
      * never silently fatal.
      */
-    normalizePublishDoneStatus(code, draftVersion) {
-      const draft = draftVersion ?? this.connection?.draftVersion ?? this.config.draftVersion ?? DEFAULT_DRAFT_VERSION;
+    normalizePublishDoneStatus(code, conn = this.connection) {
+      const draft = conn?.draftVersion ?? this.config.draftVersion ?? DEFAULT_DRAFT_VERSION;
       if (code === 0x2n)
         return "ended";
       if (code === 0x3n && !isDraft22(draft))
         return "ended";
-      if (code === 0x4n)
-        return "going-away";
+      const codes = isRequestStreamDraft(draft) ? PublishDoneCode18 : PublishDoneCode;
+      if (code === BigInt(codes.GOING_AWAY))
+        return conn?.session.state === SessionState.ESTABLISHED ? "retriable" : "going-away";
       if (code === 0x1n)
         return "fatal-track";
       if (draft === 14 && code === 0x7n)
@@ -56769,6 +57547,11 @@ var PlayaPlayer = (() => {
       this.pendingVideoSwitch?.historical?.checkCoast();
       if (this.activeMseSeek?.completion === null)
         this.activeMseSeek.playback.tick();
+      this.finishSeekLiveJump();
+      const failedSeek = this.pendingFailedSeekReturn;
+      if (failedSeek && !this.preparingLocSeek && !this.preparingMseSeek) {
+        void this.returnFailedSeekToLive(failedSeek.attempt, failedSeek.cause, failedSeek.failedReturn);
+      }
       this.preparingMseSeek?.playback.tick();
       this.preparingLocSeek?.playback.tick();
       this.activeLocSeek?.playback.tick();
@@ -58742,7 +59525,8 @@ var PlayaPlayer = (() => {
           slots.catalogBootstrapCoord?.onFetchError(fetch2.attempt, errorCode === this.invalidRangeCode(conn.draftVersion) ? "invalid-range" : "refused");
         },
         onCatalogPublishDone: (statusCode) => {
-          const reason = this.normalizePublishDoneStatus(statusCode, conn.draftVersion);
+          const codes = isRequestStreamDraft(conn.draftVersion) ? PublishDoneCode18 : PublishDoneCode;
+          const reason = statusCode === BigInt(codes.GOING_AWAY) ? "going-away" : this.normalizePublishDoneStatus(statusCode, conn);
           if (reason === "going-away") {
             this.failCandidateCatalog(conn, "replacement session is going away");
             return;
@@ -58828,6 +59612,7 @@ var PlayaPlayer = (() => {
       }
       const completedSub = msg.type === "PUBLISH_DONE" ? this.activeSubscriptions.get(BigInt(msg.requestId)) : void 0;
       const completedTrack = completedSub === void 0 ? void 0 : this.catalogTrackFor(completedSub.trackName, completedSub.namespace ?? namespaceFields(this.config.namespace), completedSub.mediaType);
+      const completedHealthyForMs = msg.type === "PUBLISH_DONE" ? this.livenessMonitor?.healthyForRequest(BigInt(msg.requestId)) : void 0;
       handleControlMessage(msg, {
         adapter: this.connection,
         sourceConnection: conn,
@@ -58857,7 +59642,27 @@ var PlayaPlayer = (() => {
         },
         onMediaTerminalDrain: (id, _sub, status, reason) => this.registerMediaTerminal(conn, id, this.activeSubscriptions.get(id), status, reason),
         onPublishDone: (_requestId, trackName, _trackAlias, statusCode, errorReason) => {
-          const tooFarBehind = isRequestStreamDraft(this.connection?.draftVersion) ? PublishDoneCode18.TOO_FAR_BEHIND : PublishDoneCode.TOO_FAR_BEHIND;
+          const tooFarBehind = isRequestStreamDraft(conn.draftVersion) ? PublishDoneCode18.TOO_FAR_BEHIND : PublishDoneCode.TOO_FAR_BEHIND;
+          const goingAway = isRequestStreamDraft(conn.draftVersion) ? PublishDoneCode18.GOING_AWAY : PublishDoneCode.GOING_AWAY;
+          if (statusCode === BigInt(goingAway) && conn.session.state === SessionState.ESTABLISHED && completedSub?.trackAlias != null && (completedSub.mediaType === "video" || completedSub.mediaType === "audio") && ![...this.initTrackRequestIds.values()].includes(_requestId) && this.state === PlayerState.PLAYING && this.mediaRecoveryOwnsConnection(conn)) {
+            const namespace = completedSub.namespace ?? namespaceFields(this.config.namespace);
+            const restart = this.livenessRestarts.get(JSON.stringify([namespace, trackName, completedSub.mediaType]));
+            if (restart?.active && !restart.cancelled && restart.connection === conn && restart.ownsOutput()) {
+              if (restart.requestId === _requestId)
+                restart.wake?.();
+              return;
+            }
+            if (!(completedSub.mediaType === "video" && this.pendingVideoSwitch) && (!restart || restart.connection !== conn || !restart.ownsOutput() || !restart.active && !restart.refusal)) {
+              const healthyForMs = completedHealthyForMs ?? (restart?.recoveredAtMs === void 0 ? 0 : performance.now() - restart.recoveredAtMs);
+              void this.handleTrackStarvation({
+                requestId: _requestId,
+                trackName,
+                trackAlias: completedSub.trackAlias,
+                mediaType: completedSub.mediaType
+              }, 0, healthyForMs, void 0, void 0, { namespace, reason: errorReason });
+              return;
+            }
+          }
           if (statusCode === BigInt(tooFarBehind)) {
             this.log.warn('PUBLISH_DONE(TOO_FAR_BEHIND) "%s": resubscribing from live edge', trackName);
             this.replaceSubscription(trackName, "too_far_behind", completedTrack);
@@ -59034,7 +59839,7 @@ var PlayaPlayer = (() => {
           const r = slots?.catalogRecovery;
           if (!r || r.reqId !== reqId)
             return false;
-          const reason = this.normalizePublishDoneStatus(statusCode);
+          const reason = this.normalizePublishDoneStatus(statusCode, conn);
           if (reason === "going-away") {
             this.failCatalogRecovery("candidate session going away");
             return true;
@@ -59043,7 +59848,7 @@ var PlayaPlayer = (() => {
           return true;
         },
         onCatalogPublishDone: (statusCode) => {
-          const reason = this.normalizePublishDoneStatus(statusCode);
+          const reason = this.normalizePublishDoneStatus(statusCode, conn);
           if (reason === "going-away") {
             if (this.connection) {
               this.catalogQuarantinedConns.add(this.connection);
@@ -59711,8 +60516,20 @@ var PlayaPlayer = (() => {
               this.selectVideoTrack({ name: newTrack.name, namespace: trackNamespaceFields(newTrack, this.config.namespace) }, "recovery", "downshift").catch((err) => {
                 this.log.warn('Stall downshift to "%s" failed: %s', newTrack.name, err);
               });
+              this._stats.recordRecoveryAction();
+              this.emitter.emit("recovery_action", {
+                type: "recovery_action",
+                action: { type: "reduce_quality", reason: "stall" }
+              });
             }
           }
+        };
+        this.mediaSource.onPlayheadRecovery = (info) => {
+          this._stats.recordRecoveryAction();
+          this.emitter.emit("recovery_action", {
+            type: "recovery_action",
+            action: { type: "playhead_recovery", ...info }
+          });
         };
         this.mediaSource.onGapJump = (info) => {
           this.retireWarmVideoSwitch();
@@ -60703,15 +61520,15 @@ var PlayaPlayer = (() => {
      * backoff; the budget resets after livenessHealthyResetMs of health.
      * Exhausted → fatal MEDIA_STARVED (the application layer reconnects).
      */
-    async handleTrackStarvation(track, starvedForMs, healthyForMs, announced, replacement) {
+    async handleTrackStarvation(track, starvedForMs, healthyForMs, announced, replacement, ended) {
       const connection = this.connection;
       if (!this.mediaRecoveryOwnsConnection(connection))
         return;
       const issued = this.activeSubscriptions.get(track.requestId);
       const watched = [...this.livenessRestarts.values()].find((restart2) => restart2.waitingForMedia && !restart2.cancelled && restart2.connection === connection && restart2.requestId === track.requestId && restart2.ownsOutput());
-      if (!issued && !announced && !replacement && !watched || issued && this.terminalMediaSubscriptions.has(issued))
+      if (!issued && !announced && !replacement && !watched && !ended || issued && this.terminalMediaSubscriptions.has(issued))
         return;
-      const namespace = [...replacement ?? announced ?? issued?.namespace ?? watched?.namespace ?? namespaceFields(this.config.namespace)];
+      const namespace = [...ended?.namespace ?? replacement ?? announced ?? issued?.namespace ?? watched?.namespace ?? namespaceFields(this.config.namespace)];
       const key = JSON.stringify([namespace, track.trackName, track.mediaType]);
       let restart = this.livenessRestarts.get(key);
       if (announced && restart?.refusal?.retryInterval === 0n && restart.refusal.errorCode !== BigInt(RequestError.DOES_NOT_EXIST))
@@ -60741,6 +61558,8 @@ var PlayaPlayer = (() => {
         };
         this.livenessRestarts.set(key, restart);
       }
+      if (ended)
+        restart.goingAwayReason = ended.reason;
       if (replacement) {
         this.livenessMonitor?.expectArrival(track, performance.now());
         return;
@@ -60796,7 +61615,7 @@ var PlayaPlayer = (() => {
           this.flushForLivenessRestart(track);
           if (!this.livenessLadderMayContinue(restart))
             return;
-          const refreshed = !announced && attempt === 1 && refusedRetries === 0 && await this.tryRefreshSubscription(track, restart);
+          const refreshed = restart.goingAwayReason === void 0 && !announced && attempt === 1 && refusedRetries === 0 && await this.tryRefreshSubscription(track, restart);
           if (!this.livenessLadderMayContinue(restart))
             return;
           if (refreshed) {
@@ -60804,12 +61623,15 @@ var PlayaPlayer = (() => {
           } else {
             await this.fullResubscribeForLiveness(track, restart);
           }
-          const timeoutMs = this.config.livenessTimeoutMs || (announced ? this.config.publisherWaitMs : 0);
+          const acceptanceTimeoutMs = this.config.connectionTimeoutMs > 0 ? this.config.connectionTimeoutMs : 1e4;
+          const timeoutMs = this.config.livenessTimeoutMs || (announced ? this.config.publisherWaitMs : restart.goingAwayReason !== void 0 ? acceptanceTimeoutMs : 0);
           if (!retrying)
             attemptDeadline = performance.now() + timeoutMs;
           retrying = false;
           if (await this.waitForTrackArrival(arrivalSinceMs, timeoutMs, restart)) {
             restart.waitingForMedia = false;
+            restart.recoveredAtMs = performance.now();
+            delete restart.goingAwayReason;
             this.log.info('Liveness: %s "%s" recovered on attempt %d', track.mediaType, track.trackName, attempt);
             return;
           }
@@ -60833,6 +61655,15 @@ var PlayaPlayer = (() => {
           }
         }
         if (this.livenessLadderMayContinue(restart)) {
+          if (restart.goingAwayReason !== void 0) {
+            restart.cancelled = true;
+            this.retireMediaSubscription(restart.requestId, connection);
+            if (connection.session.getSubscription(restart.requestId))
+              void connection.unsubscribe(varint(restart.requestId)).catch(() => {
+              });
+            this.emitter.emit("track_unsubscribed", { type: "track_unsubscribed", trackName: track.trackName, reason: restart.goingAwayReason });
+            return;
+          }
           const lastRefusal = restart.refusal;
           const detail = restart.failure ?? (this.livenessRetryRefused(restart) ? "publisher refused automatic retry" : lastRefusal ? `restart refused (code=0x${lastRefusal.errorCode.toString(16)})` : `${restart.attempts} restart attempts failed`);
           this.emitError(createPlayerError("fatal", "connection", PlayerErrorCode.MEDIA_STARVED, `Media delivery starved: ${track.mediaType} "${track.trackName}" \u2014 ${detail}`, { context: { mediaType: track.mediaType, trackName: track.trackName } }));
@@ -61354,6 +62185,8 @@ var PlayaPlayer = (() => {
       for (; ; ) {
         if (!this.livenessLadderMayContinue(restart) || !awaitingAnnouncement && restart.refusal || restart.failure)
           return false;
+        if (restart.goingAwayReason !== void 0 && this.activeSubscriptions.get(restart.requestId)?.trackAlias != null)
+          return true;
         const last = this.livenessMonitor?.lastArrivalForRequest(restart.requestId);
         if (last !== void 0 && last >= sinceMs)
           return true;
@@ -61492,7 +62325,7 @@ var PlayaPlayer = (() => {
       let sendTimer;
       try {
         await Promise.race([
-          this.replaceSubscription(track.trackName, "liveness", catalogTrack, restart),
+          this.replaceSubscription(track.trackName, restart.goingAwayReason !== void 0 ? "going_away" : "liveness", catalogTrack, restart),
           new Promise((resolve) => {
             const sendDeadline = performance.now() + retirementTimeoutMs;
             const check2 = () => {
@@ -61606,11 +62439,12 @@ var PlayaPlayer = (() => {
         const failure = err instanceof Error ? err : new Error("Subscription send failed");
         this.log.warn('Resubscribe "%s" failed: %s', trackName, failure.message);
         this.emitError(createPlayerError("degraded", "connection", PlayerErrorCode.CONNECTION_LOST, `Resubscribe after ${cause} failed: ${failure.message}`, { cause: failure, context: { trackName, mediaType, cause } }));
-        this.emitter.emit("track_unsubscribed", {
-          type: "track_unsubscribed",
-          trackName,
-          reason: `${cause} resubscribe failed: ${failure.message}`
-        });
+        if (restart?.goingAwayReason === void 0)
+          this.emitter.emit("track_unsubscribed", {
+            type: "track_unsubscribed",
+            trackName,
+            reason: `${cause} resubscribe failed: ${failure.message}`
+          });
       });
       if (cause === "too_far_behind") {
         this._stats.recordRecoveryAction();
@@ -61805,6 +62639,8 @@ var PlayaPlayer = (() => {
         settle = resolve;
       });
       const sw = {
+        fromNamespace: trackNamespaceFields(old, this.config.namespace),
+        toNamespace: targetNs,
         connection,
         generation,
         mediaSource: this.mediaSource,
@@ -61933,7 +62769,9 @@ var PlayaPlayer = (() => {
             type: "quality_switched",
             fromTrackName: old.name,
             toTrackName: target.name,
-            reason
+            reason,
+            fromNamespace: sw.fromNamespace,
+            toNamespace: sw.toNamespace
           });
       };
       const targetTrack = { role: "video", name: target.name, namespace: targetNs };
@@ -62024,7 +62862,7 @@ var PlayaPlayer = (() => {
       this.pendingVideoSwitch = sw;
       this.armVideoSwitchTimeout(sw, this.config.connectionTimeoutMs || SWITCH_STAGING_TIMEOUT_MS, true);
       try {
-        this.emitQualityEvent("quality_switching", { type: "quality_switching", fromTrackName: old.name, toTrackName: target.name, reason });
+        this.emitQualityEvent("quality_switching", { type: "quality_switching", fromTrackName: old.name, toTrackName: target.name, reason, fromNamespace: sw.fromNamespace, toNamespace: sw.toNamespace });
         if (!current())
           return;
         let init = target.packaging === "locmaf" ? this.locSeekFrameInit(target) : this.decodeResolvedInlineInitData(target);
@@ -62221,7 +63059,7 @@ var PlayaPlayer = (() => {
       validate3();
       if (this.initKey(old) === this.initKey(target))
         return;
-      const { quality, done } = createLocSeekQuality(old.name, snapshot.name, reason);
+      const { quality, done } = createLocSeekQuality(old.name, snapshot.name, reason, trackNamespaceFields(old, this.config.namespace), trackNamespaceFields(snapshot, this.config.namespace));
       quality.preparation = { previous, track: snapshot, validate: validate3 };
       try {
         this.startLocSeek(timeMs, location3, context, { admission: {}, reason: "quality", quality });
@@ -62665,6 +63503,10 @@ var PlayaPlayer = (() => {
       if (!attempt || attempt.retired)
         return;
       attempt.retired = true;
+      if (this.pendingSeekLiveJump?.attempt === attempt)
+        this.pendingSeekLiveJump = null;
+      if (this.pendingFailedSeekReturn?.attempt === attempt)
+        this.pendingFailedSeekReturn = null;
       if (this.preparingMseSeek === attempt)
         this.preparingMseSeek = null;
       if (this.activeMseSeek === attempt)
@@ -62684,6 +63526,123 @@ var PlayaPlayer = (() => {
         throw failures[0];
       if (failures.length > 1)
         throw new AggregateError(failures, "MSE seek retirement failed");
+    }
+    failedSeekReturns = /* @__PURE__ */ new WeakSet();
+    pendingFailedSeekReturn = null;
+    pendingSeekLiveJump = null;
+    finishSeekLiveJump() {
+      const pending = this.pendingSeekLiveJump;
+      if (!pending)
+        return;
+      const { attempt } = pending;
+      const output = this.ownedSeekOutput;
+      if (attempt.retired || this.activeMseSeek !== attempt || !output || this._destroyed || this.isTerminalState()) {
+        this.pendingSeekLiveJump = null;
+        return;
+      }
+      if (this.state !== PlayerState.PLAYING || this.preparingMseSeek) {
+        pending.deadline = null;
+        return;
+      }
+      const role = attempt.roles.includes("video") ? "video" : "audio";
+      const ended = attempt.ended.has(role) || [...attempt.bridges].some((owner) => owner.role === role && owner.ending) || this.timelineState?.isLive !== true;
+      if (ended || !attempt.source.seekToLiveEdge) {
+        this.pendingSeekLiveJump = null;
+        return;
+      }
+      if ([...attempt.bridges].some((owner) => !owner.input && !owner.ending))
+        return;
+      pending.deadline ??= performance.now() + this.config.connectionTimeoutMs;
+      try {
+        const positioned = attempt.source.seekToLiveEdge();
+        if (this.pendingSeekLiveJump !== pending || this.preparingMseSeek)
+          return;
+        if (positioned) {
+          this.pendingSeekLiveJump = null;
+          return;
+        }
+        if (performance.now() >= pending.deadline)
+          throw new Error("Live positioning timed out");
+      } catch (cause) {
+        if (this.pendingSeekLiveJump !== pending)
+          return;
+        this.pendingSeekLiveJump = null;
+        void this.returnFailedSeekToLive(attempt, cause instanceof Error ? cause : new Error(String(cause)), true);
+      }
+    }
+    /** Keep output and reuse its live bridge after a landed request fails.
+     * A newer seek owns intent; an adapter without live positioning keeps its picture. */
+    async returnFailedSeekToLive(attempt, cause, failedReturn = false) {
+      const reported = this.failedSeekReturns.has(attempt);
+      if (!failedReturn && reported && this.pendingFailedSeekReturn?.attempt !== attempt)
+        return;
+      this.pendingFailedSeekReturn = null;
+      if (attempt.retired)
+        return;
+      this.failedSeekReturns.add(attempt);
+      const current = () => !this._destroyed && !this.isTerminalState() && !attempt.retired && this.connection === attempt.connection && (this.activeLocSeek === attempt || this.activeMseSeek === attempt);
+      const newer = () => this.preparingLocSeek !== null || this.preparingMseSeek !== null;
+      if (failedReturn) {
+        if (current()) {
+          if (newer())
+            this.pendingFailedSeekReturn = { attempt, cause, failedReturn };
+          else
+            attempt.failReturn(cause);
+        }
+        return;
+      }
+      for (const retrieval of attempt.retrievals.values()) {
+        if (!current())
+          return;
+        retrieval.stopHistory();
+      }
+      if (!current())
+        return;
+      if (!reported) {
+        this._stats.recordSeek("failed", attempt.epoch);
+        this.emitError(createPlayerError("degraded", "player", PlayerErrorCode.SEEK_FAILED, `Historical retrieval stopped: ${cause.message}`, { cause }));
+      }
+      if (!current())
+        return;
+      const tracks = "roles" in attempt ? [...attempt.tracks.values()] : attempt.tracks;
+      const hasLive = this.timelineState?.isLive === true && tracks.filter((track) => attempt.retrievals.get(track.role)?.needsLiveReturn).every((track) => this.catalogTrackFor(track.name, track.namespace, track.role)?.isLive === true);
+      if (newer()) {
+        this.pendingFailedSeekReturn = { attempt, cause };
+        return;
+      }
+      if (!hasLive || "source" in attempt && !attempt.source.seekToLiveEdge) {
+        for (const retrieval of attempt.retrievals.values())
+          if (retrieval.needsLiveReturn)
+            retrieval.cancel();
+        return;
+      }
+      if (!current())
+        return;
+      if (newer()) {
+        this.pendingFailedSeekReturn = { attempt, cause };
+        return;
+      }
+      try {
+        await attempt.playback.restartInput();
+        if (!current())
+          return;
+        if (newer()) {
+          this.pendingFailedSeekReturn = { attempt, cause };
+          return;
+        }
+        for (const retrieval of attempt.retrievals.values()) {
+          if (!current())
+            return;
+          if (newer()) {
+            this.pendingFailedSeekReturn = { attempt, cause: new Error("Live return interrupted by a newer seek"), failedReturn: true };
+            return;
+          }
+          retrieval.returnToLive();
+        }
+      } catch (error) {
+        if (current())
+          void this.returnFailedSeekToLive(attempt, error instanceof Error ? error : new Error(String(error)), true);
+      }
     }
     failOwnedSeekOutput(attempt, output, error) {
       if (attempt.retired || this.activeMseSeek !== attempt || this.ownedSeekOutput !== output || this.mseOutputEpoch !== attempt.epoch || this.connection !== attempt.connection || this.mediaSource !== attempt.source)
@@ -62743,6 +63702,8 @@ var PlayaPlayer = (() => {
       if (!attempt || attempt.retired)
         return;
       attempt.retired = true;
+      if (this.pendingFailedSeekReturn?.attempt === attempt)
+        this.pendingFailedSeekReturn = null;
       const prior = attempt.quality?.preparation?.previous;
       attempt.quality?.settle(cause);
       if (attempt.quality)
@@ -62925,13 +63886,16 @@ var PlayaPlayer = (() => {
             type: "quality_switch_failed",
             fromTrackName: quality.fromTrackName,
             toTrackName: quality.toTrackName,
+            fromNamespace: quality.fromNamespace,
+            toNamespace: quality.toNamespace,
             reason: quality.reason,
             error: cause
           });
           return;
         }
-        this._stats.recordSeek("failed", epoch);
-        const report = createPlayerError(committed ? "fatal" : "degraded", "player", PlayerErrorCode.SEEK_FAILED, `LOC seek media preparation failed: ${cause.message}`, { cause });
+        if (!this.failedSeekReturns.has(attempt))
+          this._stats.recordSeek("failed", epoch);
+        const report = createPlayerError(committed ? "fatal" : "degraded", "player", PlayerErrorCode.SEEK_FAILED, `${this.failedSeekReturns.has(attempt) ? "Could not return to live" : "LOC seek media preparation failed"}: ${cause.message}`, { cause });
         if (committed)
           this.failCatalogPlayback(report);
         else
@@ -63064,6 +64028,8 @@ var PlayaPlayer = (() => {
               type: "quality_switched",
               fromTrackName: quality.fromTrackName,
               toTrackName: quality.toTrackName,
+              fromNamespace: quality.fromNamespace,
+              toNamespace: quality.toNamespace,
               reason: quality.reason
             });
           }
@@ -63102,6 +64068,7 @@ var PlayaPlayer = (() => {
           if (live())
             this.handlePipelineEvent(role, event);
         },
+        onStallRecovered: (duration2) => this._stats.recordStallRecovered(duration2),
         onDiscard: (input, reason) => this.discardMediaInput(input, reason),
         onPageDrained: (role, identity) => attempt.retrievals.get(role)?.onPageDrained(identity),
         onPageError: (role, identity, error) => attempt.retrievals.get(role)?.onPageError(identity, error),
@@ -63153,7 +64120,14 @@ var PlayaPlayer = (() => {
             if (!current())
               return;
             if (kind !== "live") {
-              failed(error);
+              if (attempt.positioned && kind === "page")
+                void this.returnFailedSeekToLive(attempt, error);
+              else
+                failed(error);
+              return;
+            }
+            if (this.failedSeekReturns.has(attempt)) {
+              void this.returnFailedSeekToLive(attempt, error, true);
               return;
             }
             this._stats.recordSeek("failed", epoch);
@@ -63164,6 +64138,7 @@ var PlayaPlayer = (() => {
       }
       attempt = {
         epoch,
+        failReturn: failed,
         reason: continuation?.reason ?? "seek",
         ...quality ? { quality } : {},
         tracks,
@@ -63194,6 +64169,8 @@ var PlayaPlayer = (() => {
             type: "quality_switching",
             fromTrackName: quality.fromTrackName,
             toTrackName: quality.toTrackName,
+            fromNamespace: quality.fromNamespace,
+            toNamespace: quality.toNamespace,
             reason: quality.reason
           });
         if (live()) {
@@ -63381,8 +64358,9 @@ var PlayaPlayer = (() => {
         if (!live())
           return;
         const committed = attempt.committed;
-        this._stats.recordSeek("failed", epoch);
-        const report = createPlayerError(committed ? "fatal" : "degraded", "player", PlayerErrorCode.SEEK_FAILED, `Seek media preparation failed: ${error.message}`, { cause: error });
+        if (!this.failedSeekReturns.has(attempt))
+          this._stats.recordSeek("failed", epoch);
+        const report = createPlayerError(committed ? "fatal" : "degraded", "player", PlayerErrorCode.SEEK_FAILED, `${this.failedSeekReturns.has(attempt) ? "Could not return to live" : "Seek media preparation failed"}: ${error.message}`, { cause: error });
         if (committed && adopted !== null && this.ownedSeekOutput === adopted && this.mseOutputEpoch === epoch && this.activeMseSeek === attempt) {
           this.failOwnedSeekOutput(attempt, adopted, report);
           return;
@@ -63465,17 +64443,31 @@ var PlayaPlayer = (() => {
         const retrieval = createRetrieval(track, location3, {
           beginPage: (identity) => playback.beginPage(role, identity),
           acceptPage: (identity, endOfTrack) => playback.acceptPage(role, identity, endOfTrack),
-          beginLive: (owner) => playback.beginLive(role, owner)
+          beginLive: (owner) => {
+            const input = playback.beginLive(role, owner);
+            if (this.failedSeekReturns.has(attempt) && role === (tracks.some((track2) => track2.role === "video") ? "video" : "audio")) {
+              this.pendingSeekLiveJump = { attempt, deadline: null };
+            }
+            return input;
+          }
         }, () => outputs.get(role) === retrieval && !attempt.retiringRoles.has(role), (error, kind, admitted) => {
           if (!admitted())
             return;
-          if (kind === "page") {
+          if (kind === "live" && this.failedSeekReturns.has(attempt)) {
+            void this.returnFailedSeekToLive(attempt, error, true);
+            return;
+          }
+          if (kind === "page" || kind === "output") {
             const accepted = adopted;
             const owned = accepted !== null && accepted === this.ownedSeekOutput && accepted.resource.current;
             if (!admitted())
               return;
             if (!owned || accepted !== this.ownedSeekOutput) {
               failed(error);
+              return;
+            }
+            if (attempt.positioned && kind === "page") {
+              void this.returnFailedSeekToLive(attempt, error);
               return;
             }
           } else if (kind === "planning" && !attempt.positioned) {
@@ -63576,6 +64568,7 @@ var PlayaPlayer = (() => {
       const videoSelection = this.mseSelection("video");
       attempt = {
         epoch,
+        failReturn: failed,
         connection,
         source,
         playback,
@@ -65960,346 +66953,256 @@ var PlayaPlayer = (() => {
   function readU32(data, offset) {
     return (data[offset] << 24 | data[offset + 1] << 16 | data[offset + 2] << 8 | data[offset + 3]) >>> 0;
   }
-  function writeU32(data, offset, value) {
-    data[offset] = value >>> 24 & 255;
-    data[offset + 1] = value >>> 16 & 255;
-    data[offset + 2] = value >>> 8 & 255;
-    data[offset + 3] = value & 255;
-  }
   function boxType(data, offset) {
     return String.fromCharCode(data[offset + 4], data[offset + 5], data[offset + 6], data[offset + 7]);
   }
   function boxSize(data, offset) {
     return readU32(data, offset);
   }
-  function* boundedBoxes(data, start, end) {
-    const limit = Math.min(end, data.byteLength);
-    let pos = start;
-    while (pos >= 0 && pos + 8 <= limit) {
-      const size = boxSize(data, pos);
-      if (size < 8 || pos + size > limit)
-        return;
-      yield { type: boxType(data, pos), start: pos, size, bodyStart: pos + 8, end: pos + size };
-      pos += size;
-    }
+  function cursorOver(data, truncated = "stop") {
+    return createIsoBoxReadCursor(data, { int64: readInt64AsBigInt, truncated });
   }
-  function trakHandlerType(data, trakStart, trakEnd) {
-    let pos = trakStart + 8;
-    while (pos + 8 <= trakEnd) {
-      const size = boxSize(data, pos);
-      if (size < 8)
-        break;
-      const type = boxType(data, pos);
-      if (type === "mdia") {
-        let mdiaPos = pos + 8;
-        const mdiaEnd = pos + size;
-        while (mdiaPos + 8 <= mdiaEnd) {
-          const mSize = boxSize(data, mdiaPos);
-          if (mSize < 8)
-            break;
-          if (boxType(data, mdiaPos) === "hdlr" && mdiaPos + 16 <= mdiaEnd) {
-            return String.fromCharCode(data[mdiaPos + 16], data[mdiaPos + 17], data[mdiaPos + 18], data[mdiaPos + 19]);
-          }
-          mdiaPos += mSize;
-        }
-      }
-      pos += size;
-    }
-    return null;
+  function rethrowUnlessRangeError(error) {
+    if (!(error instanceof RangeError))
+      throw error;
   }
-  function trakTrackId(data, trakStart, trakEnd) {
-    let pos = trakStart + 8;
-    while (pos + 8 <= trakEnd) {
-      const size = boxSize(data, pos);
-      if (size < 8)
-        break;
-      if (boxType(data, pos) === "tkhd") {
-        const version = data[pos + 8];
-        const trackIdOffset = version === 1 ? pos + 32 : pos + 20;
-        if (trackIdOffset + 4 <= trakEnd) {
-          return readU32(data, trackIdOffset);
-        }
-      }
-      pos += size;
-    }
-    return null;
+  function boxBytes(box) {
+    return new Uint8Array(box.view.buffer, box.view.byteOffset + box.start, box.end - box.start);
   }
-  function buildBox(type, children) {
-    const contentSize = children.reduce((sum, c) => sum + c.byteLength, 0);
-    const box = new Uint8Array(8 + contentSize);
-    writeU32(box, 0, 8 + contentSize);
-    box[4] = type.charCodeAt(0);
-    box[5] = type.charCodeAt(1);
-    box[6] = type.charCodeAt(2);
-    box[7] = type.charCodeAt(3);
-    let offset = 8;
-    for (const child of children) {
-      box.set(child, offset);
-      offset += child.byteLength;
+  function editChildBoxes(parent, edit, keepTail = false) {
+    const boxes = [];
+    let end = parent.pos;
+    for (const [type, child] of iterateChildBoxes(parent)) {
+      end = child.end;
+      const edited = edit(type, child);
+      if (edited !== null)
+        boxes.push(edited ?? { type, bytes: boxBytes(child) });
     }
-    return box;
+    if (keepTail && end < parent.end) {
+      const { view } = parent;
+      const tail = new Uint8Array(view.buffer, view.byteOffset + end, parent.end - end);
+      boxes.push(tail);
+    }
+    return boxes;
   }
-  function filterMvex(data, mvexStart, mvexEnd, keepTrackId) {
-    const children = [];
-    let pos = mvexStart + 8;
-    while (pos + 8 <= mvexEnd) {
-      const size = boxSize(data, pos);
-      if (size < 8)
-        break;
-      const type = boxType(data, pos);
-      if (type === "trex") {
-        if (pos + 16 <= mvexEnd) {
-          const trexTrackId = readU32(data, pos + 12);
-          if (trexTrackId === keepTrackId) {
-            children.push(data.slice(pos, pos + size));
-          }
-        }
-      } else {
-        children.push(data.slice(pos, pos + size));
-      }
-      pos += size;
+  function locate(cursor, reader) {
+    const { start, pos: body, end } = cursor;
+    return { box: reader(cursor), start, body, end };
+  }
+  var MAX_TRUN_SAMPLE_COUNT = 1e5;
+  function readTfdtChecked(cursor) {
+    const tfdt = readTfdt(cursor);
+    if (tfdt.version !== 0 && tfdt.version !== 1) {
+      throw new RangeError(`unsupported tfdt version ${tfdt.version}`);
     }
-    return buildBox("mvex", children);
+    return tfdt;
+  }
+  function readTrunGuarded(cursor) {
+    const trun = readTrun(cursor);
+    const sampleCount = trun.samples ? trun.samples.length : trun.sampleCount;
+    if (sampleCount > MAX_TRUN_SAMPLE_COUNT) {
+      throw new RangeError(`trun sample_count ${sampleCount} exceeds ${MAX_TRUN_SAMPLE_COUNT}`);
+    }
+    if (trun.samples)
+      return trun;
+    const samples = Array.from({ length: sampleCount }, () => ({}));
+    const { sampleCount: _count, ...fields } = trun;
+    return { ...fields, samples };
+  }
+  function readTrafs(moof, readTrunBox) {
+    const moofBody = cursorOver(moof, "throw");
+    moofBody.pos = 8;
+    return seekIsoBoxes(moofBody, ["traf"]).map((traf) => {
+      const tfhd = seekIsoBoxes(traf, ["tfhd"]).at(-1);
+      const tfdt = seekIsoBoxes(traf, ["tfdt"]).at(-1);
+      return {
+        start: traf.start,
+        end: traf.end,
+        tfhd: tfhd ? locate(tfhd, (cursor) => cursor.end - cursor.pos < 8 ? { flags: 0, defaults: {} } : readTfhdHeader(cursor)) : void 0,
+        tfdt: tfdt ? locate(tfdt, readTfdtChecked) : void 0,
+        truns: seekIsoBoxes(traf, ["trun"]).map((trun) => locate(trun, readTrunBox))
+      };
+    });
+  }
+  function readFourCc2(cursor) {
+    const code = readUint32(cursor);
+    return String.fromCharCode(code >>> 24, code >>> 16 & 255, code >>> 8 & 255, code & 255);
+  }
+  function trakHandlerType(trak) {
+    const hdlr = seekIsoBox(trak, ["mdia", "hdlr"]);
+    if (!hdlr || hdlr.end - hdlr.pos < 12)
+      return null;
+    hdlr.pos += 8;
+    return readFourCc2(hdlr);
+  }
+  function trakTrackId(trak) {
+    const tkhd = seekIsoBox(trak, ["tkhd"]);
+    if (!tkhd || tkhd.pos === tkhd.end)
+      return null;
+    const version = readUint82(tkhd);
+    const fields = 3 + (version === 1 ? 16 : 8);
+    if (tkhd.end - tkhd.pos < fields + 4)
+      return null;
+    tkhd.pos += fields;
+    return readUint32(tkhd);
+  }
+  function trexTrackId(trex) {
+    if (trex.end - trex.pos < 8)
+      return null;
+    trex.pos += 4;
+    return readUint32(trex);
   }
   function filterInitSegment(initData, keepHandler) {
-    let moovStart = -1;
-    let moovSize = 0;
-    let pos = 0;
-    while (pos + 8 <= initData.byteLength) {
-      const size = boxSize(initData, pos);
-      if (size < 8)
-        break;
-      if (boxType(initData, pos) === "moov") {
-        moovStart = pos;
-        moovSize = size;
-        break;
-      }
-      pos += size;
-    }
-    if (moovStart < 0)
+    const moov = seekIsoBox(cursorOver(initData), ["moov"]);
+    if (!moov)
       return initData;
-    const moovEnd = moovStart + moovSize;
+    const traks = seekIsoBoxes(moov, ["trak"]);
+    const kept = traks.filter((trak) => trakHandlerType(trak) === keepHandler);
     let keepTrackId = null;
-    let trakCount = 0;
-    pos = moovStart + 8;
-    while (pos + 8 <= moovEnd) {
-      const size = boxSize(initData, pos);
-      if (size < 8)
-        break;
-      if (boxType(initData, pos) === "trak") {
-        trakCount++;
-        const handler = trakHandlerType(initData, pos, pos + size);
-        if (handler === keepHandler) {
-          keepTrackId = trakTrackId(initData, pos, pos + size);
-        }
-      }
-      pos += size;
-    }
-    if (trakCount <= 1 || keepTrackId === null)
+    for (const trak of kept)
+      keepTrackId = trakTrackId(trak);
+    if (traks.length <= 1 || keepTrackId === null)
       return initData;
-    const moovChildren = [];
-    pos = moovStart + 8;
-    while (pos + 8 <= moovEnd) {
-      const size = boxSize(initData, pos);
-      if (size < 8)
-        break;
-      const type = boxType(initData, pos);
-      if (type === "trak") {
-        const handler = trakHandlerType(initData, pos, pos + size);
-        if (handler === keepHandler) {
-          moovChildren.push(initData.slice(pos, pos + size));
-        }
-      } else if (type === "mvex") {
-        moovChildren.push(filterMvex(initData, pos, pos + size, keepTrackId));
-      } else {
-        moovChildren.push(initData.slice(pos, pos + size));
-      }
-      pos += size;
-    }
-    const before3 = initData.slice(0, moovStart);
-    const after = initData.slice(moovEnd);
-    const newMoov = buildBox("moov", moovChildren);
-    const result = new Uint8Array(before3.byteLength + newMoov.byteLength + after.byteLength);
-    let offset = 0;
-    result.set(before3, offset);
-    offset += before3.byteLength;
-    result.set(newMoov, offset);
-    offset += newMoov.byteLength;
-    result.set(after, offset);
-    return result;
+    const keptStarts = new Set(kept.map((trak) => trak.start));
+    const boxes = editChildBoxes(moov, (type, child) => {
+      if (type === "trak")
+        return keptStarts.has(child.start) ? void 0 : null;
+      if (type !== "mvex")
+        return void 0;
+      return {
+        type,
+        boxes: editChildBoxes(child, (childType, trex) => childType === "trex" && trexTrackId(trex) !== keepTrackId ? null : void 0)
+      };
+    });
+    return writeIsoBoxes([
+      initData.subarray(0, moov.start),
+      { type: "moov", boxes },
+      initData.subarray(moov.end)
+    ]);
   }
   function describeBoxes(data) {
     const boxes = [];
-    let pos = 0;
-    while (pos + 8 <= data.byteLength) {
-      const size = boxSize(data, pos);
-      if (size < 8)
-        break;
-      const type = boxType(data, pos);
-      boxes.push(`${type}(${size})`);
+    for (const [type, box] of iterateChildBoxes(cursorOver(data))) {
+      boxes.push(`${type}(${box.end - box.start})`);
       if (type === "moov") {
-        let cpos = pos + 8;
-        while (cpos + 8 <= pos + size) {
-          const cs = boxSize(data, cpos);
-          if (cs < 8)
-            break;
-          boxes.push(`  ${boxType(data, cpos)}(${cs})`);
-          cpos += cs;
+        for (const [childType, child] of iterateChildBoxes(box)) {
+          boxes.push(`  ${childType}(${child.end - child.start})`);
         }
       }
-      pos += size;
     }
     return boxes.join(", ");
   }
-  function findTfdtOffset(moof) {
+  function locateTfdt(moof) {
     if (moof.byteLength < 8 || boxType(moof, 0) !== "moof")
       return null;
     const moofSize = boxSize(moof, 0);
     if (moofSize < 8 || moofSize > moof.byteLength)
       return null;
-    for (const traf of boundedBoxes(moof, 8, moofSize)) {
-      if (traf.type !== "traf")
-        continue;
-      for (const tfdt of boundedBoxes(moof, traf.bodyStart, traf.end)) {
-        if (tfdt.type !== "tfdt")
-          continue;
-        if (tfdt.size < 12)
-          return null;
-        const version = moof[tfdt.bodyStart];
-        const need2 = version === 0 ? 16 : version === 1 ? 20 : 0;
-        if (need2 === 0 || tfdt.size < need2)
-          return null;
-        return { offset: tfdt.start, version };
-      }
+    const moofBody = cursorOver(moof.subarray(0, moofSize));
+    moofBody.pos = 8;
+    try {
+      const tfdt = seekIsoBox(moofBody, ["traf", "tfdt"]);
+      return tfdt ? locate(tfdt, readTfdtChecked) : null;
+    } catch (error) {
+      rethrowUnlessRangeError(error);
+      return null;
     }
-    return null;
+  }
+  function findTfdtOffset(moof) {
+    const tfdt = locateTfdt(moof);
+    return tfdt ? { offset: tfdt.start, version: tfdt.box.version } : null;
   }
   function readBaseMediaDecodeTime(moof) {
-    const tfdt = findTfdtOffset(moof);
-    if (!tfdt)
-      return null;
-    const view = new DataView(moof.buffer, moof.byteOffset, moof.byteLength);
-    const valueOffset = tfdt.offset + 12;
-    const valueBytes = tfdt.version === 0 ? 4 : 8;
-    if (valueOffset + valueBytes > moof.byteLength)
-      return null;
-    if (tfdt.version === 0) {
-      return BigInt(view.getUint32(valueOffset));
-    } else {
-      return view.getBigUint64(valueOffset);
+    return locateTfdt(moof)?.box.baseMediaDecodeTime ?? null;
+  }
+  function hasSize32(box) {
+    return box.view.getUint32(box.start) === box.end - box.start;
+  }
+  function onlyChild(parent, type) {
+    let found = null;
+    for (const [childType, child] of iterateChildBoxes(parent)) {
+      if (!hasSize32(child))
+        return null;
+      if (childType !== type)
+        continue;
+      if (found)
+        return null;
+      found = child;
     }
+    return found;
   }
   function readFirstSamplePresentationTime(moof) {
-    let root;
-    let end = 0;
-    for (const box of boundedBoxes(moof, 0, moof.byteLength)) {
-      end = box.end;
-      if (box.type !== "moof")
-        continue;
-      if (root)
+    try {
+      const root = onlyChild(cursorOver(moof, "throw"), "moof");
+      const traf = root && onlyChild(root, "traf");
+      if (!traf)
         return null;
-      root = box;
-    }
-    if (!root || end !== moof.byteLength)
-      return null;
-    let traf;
-    end = root.bodyStart;
-    for (const box of boundedBoxes(moof, root.bodyStart, root.end)) {
-      end = box.end;
-      if (box.type !== "traf")
-        continue;
-      if (traf)
-        return null;
-      traf = box;
-    }
-    if (!traf || end !== root.end)
-      return null;
-    const view = new DataView(moof.buffer, moof.byteOffset, moof.byteLength);
-    let decodeTime = null;
-    let firstOffset;
-    let hasHeader = false, durationIsEmpty = false;
-    end = traf.bodyStart;
-    for (const box of boundedBoxes(moof, traf.bodyStart, traf.end)) {
-      end = box.end;
-      if (box.type !== "tfhd" && box.type !== "tfdt" && box.type !== "trun")
-        continue;
-      if (box.size < 12)
-        return null;
-      const version = moof[box.bodyStart];
-      const flags = readU32(moof, box.bodyStart) & 16777215;
-      if (box.type === "tfhd") {
-        const knownFlags = TFHD_FLAG_BASE_DATA_OFFSET | TFHD_FLAG_SAMPLE_DESCRIPTION_INDEX | TFHD_FLAG_DEFAULT_SAMPLE_DURATION | TFHD_FLAG_DEFAULT_SAMPLE_SIZE | TFHD_FLAG_DEFAULT_SAMPLE_FLAGS | 65536 | 131072;
-        if (hasHeader || version !== 0 || flags & ~knownFlags || box.size < 16)
+      let decodeTime = null;
+      let firstOffset;
+      let hasHeader = false;
+      for (const [type, box] of iterateChildBoxes(traf)) {
+        if (!hasSize32(box))
           return null;
-        let size = 16;
-        if (flags & TFHD_FLAG_BASE_DATA_OFFSET)
-          size += 8;
-        if (flags & TFHD_FLAG_SAMPLE_DESCRIPTION_INDEX)
-          size += 4;
-        if (flags & TFHD_FLAG_DEFAULT_SAMPLE_DURATION)
-          size += 4;
-        if (flags & TFHD_FLAG_DEFAULT_SAMPLE_SIZE)
-          size += 4;
-        if (flags & TFHD_FLAG_DEFAULT_SAMPLE_FLAGS)
-          size += 4;
-        if (box.size !== size || view.getUint32(box.start + 12) === 0)
-          return null;
-        hasHeader = true;
-        durationIsEmpty = (flags & 65536) !== 0;
-      } else if (box.type === "tfdt") {
-        if (decodeTime !== null || flags !== 0 || version > 1 || box.size !== (version === 0 ? 16 : 20))
-          return null;
-        decodeTime = version === 0 ? BigInt(view.getUint32(box.start + 12)) : view.getBigUint64(box.start + 12);
-      } else {
-        const knownFlags = TRUN_FLAG_DATA_OFFSET | TRUN_FLAG_FIRST_SAMPLE_FLAGS | TRUN_FLAG_SAMPLE_DURATION | TRUN_FLAG_SAMPLE_SIZE | TRUN_FLAG_SAMPLE_FLAGS | TRUN_FLAG_SAMPLE_CTO;
-        if (version > 1 || flags & ~knownFlags || box.size < 16 || flags & TRUN_FLAG_FIRST_SAMPLE_FLAGS && flags & TRUN_FLAG_SAMPLE_FLAGS)
-          return null;
-        const count = view.getUint32(box.start + 12);
-        let samples = box.start + 16;
-        if (flags & TRUN_FLAG_DATA_OFFSET)
-          samples += 4;
-        if (flags & TRUN_FLAG_FIRST_SAMPLE_FLAGS)
-          samples += 4;
-        let stride = 0;
-        if (flags & TRUN_FLAG_SAMPLE_DURATION)
-          stride += 4;
-        if (flags & TRUN_FLAG_SAMPLE_SIZE)
-          stride += 4;
-        if (flags & TRUN_FLAG_SAMPLE_FLAGS)
-          stride += 4;
-        if (flags & TRUN_FLAG_SAMPLE_CTO)
-          stride += 4;
-        if (samples + count * stride !== box.end)
-          return null;
-        if (count && firstOffset === void 0) {
+        if (type === "tfhd") {
+          if (hasHeader)
+            return null;
+          const { version, flags, trackId } = readTfhd(box);
+          if (version !== 0 || flags & ~TFHD_KNOWN_FLAGS || flags & TFHD_FLAG_DURATION_IS_EMPTY || trackId === 0 || box.pos !== box.end)
+            return null;
+          hasHeader = true;
+        } else if (type === "tfdt") {
+          if (decodeTime !== null)
+            return null;
+          const tfdt = readTfdt(box);
+          if (tfdt.version > 1 || tfdt.flags !== 0 || box.pos !== box.end)
+            return null;
+          decodeTime = tfdt.baseMediaDecodeTime;
+        } else if (type === "trun") {
+          const version = readUint82(box);
+          const flags = readUint24(box);
+          const count = readUint32(box);
+          if (version > 1 || flags & ~TRUN_KNOWN_FLAGS || flags & TRUN_FLAG_FIRST_SAMPLE_FLAGS && flags & TRUN_FLAG_SAMPLE_FLAGS)
+            return null;
+          if (flags & TRUN_FLAG_DATA_OFFSET)
+            box.pos += 4;
+          if (flags & TRUN_FLAG_FIRST_SAMPLE_FLAGS)
+            box.pos += 4;
+          let ctoOffset = 0;
           if (flags & TRUN_FLAG_SAMPLE_DURATION)
-            samples += 4;
+            ctoOffset += 4;
           if (flags & TRUN_FLAG_SAMPLE_SIZE)
-            samples += 4;
+            ctoOffset += 4;
           if (flags & TRUN_FLAG_SAMPLE_FLAGS)
-            samples += 4;
-          firstOffset = flags & TRUN_FLAG_SAMPLE_CTO ? BigInt(version === 1 ? view.getInt32(samples) : view.getUint32(samples)) : 0n;
+            ctoOffset += 4;
+          const stride = flags & TRUN_FLAG_SAMPLE_CTO ? ctoOffset + 4 : ctoOffset;
+          if (box.pos + count * stride !== box.end)
+            return null;
+          if (count && firstOffset === void 0) {
+            const at = box.pos + ctoOffset;
+            firstOffset = flags & TRUN_FLAG_SAMPLE_CTO ? BigInt(version === 1 ? box.view.getInt32(at) : box.view.getUint32(at)) : 0n;
+          }
         }
       }
-    }
-    if (end !== traf.end || !hasHeader || durationIsEmpty || decodeTime === null || firstOffset === void 0)
+      if (!hasHeader || decodeTime === null || firstOffset === void 0)
+        return null;
+      return decodeTime + firstOffset;
+    } catch (error) {
+      rethrowUnlessRangeError(error);
       return null;
-    return decodeTime + firstOffset;
+    }
   }
   function patchBaseMediaDecodeTime(moof, newValue) {
-    const tfdt = findTfdtOffset(moof);
+    const tfdt = locateTfdt(moof);
     if (!tfdt)
       return;
-    const max = tfdt.version === 0 ? 0xffffffffn : 0xffffffffffffffffn;
+    const version = tfdt.box.version;
+    const max = version === 0 ? 0xffffffffn : 0xffffffffffffffffn;
     if (newValue < 0n || newValue > max) {
-      throw new RangeError(`baseMediaDecodeTime ${newValue} does not fit tfdt version ${tfdt.version}`);
+      throw new RangeError(`baseMediaDecodeTime ${newValue} does not fit tfdt version ${version}`);
     }
     const view = new DataView(moof.buffer, moof.byteOffset, moof.byteLength);
-    const valueOffset = tfdt.offset + 12;
-    const valueBytes = tfdt.version === 0 ? 4 : 8;
-    if (valueOffset + valueBytes > moof.byteLength)
-      return;
-    if (tfdt.version === 0) {
+    const valueOffset = tfdt.body + 4;
+    if (version === 0) {
       view.setUint32(valueOffset, Number(newValue));
     } else {
       view.setBigUint64(valueOffset, newValue);
@@ -66316,65 +67219,42 @@ var PlayaPlayer = (() => {
   var TFHD_FLAG_DEFAULT_SAMPLE_DURATION = 8;
   var TFHD_FLAG_DEFAULT_SAMPLE_SIZE = 16;
   var TFHD_FLAG_DEFAULT_SAMPLE_FLAGS = 32;
+  var TFHD_FLAG_DURATION_IS_EMPTY = 65536;
+  var TFHD_FLAG_DEFAULT_BASE_IS_MOOF = 131072;
+  var TFHD_KNOWN_FLAGS = TFHD_FLAG_BASE_DATA_OFFSET | TFHD_FLAG_SAMPLE_DESCRIPTION_INDEX | TFHD_FLAG_DEFAULT_SAMPLE_DURATION | TFHD_FLAG_DEFAULT_SAMPLE_SIZE | TFHD_FLAG_DEFAULT_SAMPLE_FLAGS | TFHD_FLAG_DURATION_IS_EMPTY | TFHD_FLAG_DEFAULT_BASE_IS_MOOF;
   var TRUN_FLAG_DATA_OFFSET = 1;
   var TRUN_FLAG_FIRST_SAMPLE_FLAGS = 4;
   var TRUN_FLAG_SAMPLE_DURATION = 256;
   var TRUN_FLAG_SAMPLE_SIZE = 512;
   var TRUN_FLAG_SAMPLE_FLAGS = 1024;
   var TRUN_FLAG_SAMPLE_CTO = 2048;
-  function parseTfhd(box) {
-    if (box.byteLength < 16)
-      return {};
-    const view = new DataView(box.buffer, box.byteOffset, box.byteLength);
-    const flags = view.getUint8(9) << 16 | view.getUint8(10) << 8 | view.getUint8(11);
-    let pos = 16;
-    if ((flags & TFHD_FLAG_BASE_DATA_OFFSET) !== 0)
-      pos += 8;
-    if ((flags & TFHD_FLAG_SAMPLE_DESCRIPTION_INDEX) !== 0)
-      pos += 4;
-    if ((flags & TFHD_FLAG_DEFAULT_SAMPLE_DURATION) === 0)
-      return {};
-    if (pos + 4 > box.byteLength)
-      return {};
-    return { defaultSampleDuration: view.getUint32(pos) };
+  var TRUN_KNOWN_FLAGS = TRUN_FLAG_DATA_OFFSET | TRUN_FLAG_FIRST_SAMPLE_FLAGS | TRUN_FLAG_SAMPLE_DURATION | TRUN_FLAG_SAMPLE_SIZE | TRUN_FLAG_SAMPLE_FLAGS | TRUN_FLAG_SAMPLE_CTO;
+  function readTrunTotalsExact(cursor) {
+    const body = cursor.pos;
+    const totals = readTrunTotals(cursor);
+    const total = totals.totalSampleDuration;
+    if (total === void 0)
+      return { sampleCount: totals.sampleCount, totalSampleDuration: void 0 };
+    let exact = BigInt(total);
+    if (!Number.isSafeInteger(total)) {
+      const flags = cursor.view.getUint32(body) & 16777215;
+      const stride = 4 + (flags & 512 ? 4 : 0) + (flags & 1024 ? 4 : 0) + (flags & 2048 ? 4 : 0);
+      exact = 0n;
+      for (let at = cursor.pos - totals.sampleCount * stride; at < cursor.pos; at += stride) {
+        exact += BigInt(cursor.view.getUint32(at));
+      }
+    }
+    return { sampleCount: totals.sampleCount, totalSampleDuration: exact };
   }
-  function computeTrunDuration(box, tfhdDefault, trexDefault) {
-    if (box.byteLength < 16)
-      return { totalDuration: 0n, sampleCount: 0, scored: false };
-    const view = new DataView(box.buffer, box.byteOffset, box.byteLength);
-    const flags = view.getUint8(9) << 16 | view.getUint8(10) << 8 | view.getUint8(11);
-    const sampleCount = view.getUint32(12);
-    let pos = 16;
-    if ((flags & TRUN_FLAG_DATA_OFFSET) !== 0)
-      pos += 4;
-    if ((flags & TRUN_FLAG_FIRST_SAMPLE_FLAGS) !== 0)
-      pos += 4;
-    const hasPerSampleDuration = (flags & TRUN_FLAG_SAMPLE_DURATION) !== 0;
-    if (hasPerSampleDuration) {
-      const hasSize = (flags & TRUN_FLAG_SAMPLE_SIZE) !== 0;
-      const hasFlags = (flags & TRUN_FLAG_SAMPLE_FLAGS) !== 0;
-      const hasCto = (flags & TRUN_FLAG_SAMPLE_CTO) !== 0;
-      const recordSize = 4 + (hasSize ? 4 : 0) + (hasFlags ? 4 : 0) + (hasCto ? 4 : 0);
-      if (pos + sampleCount * recordSize > box.byteLength) {
-        return { totalDuration: 0n, sampleCount: 0, scored: false };
-      }
-      let total = 0n;
-      let p = pos;
-      for (let i = 0; i < sampleCount; i++) {
-        total += BigInt(view.getUint32(p));
-        p += recordSize;
-      }
-      return { totalDuration: total, sampleCount, scored: true };
+  function computeTrunDuration(trun, tfhdDefault, trexDefault) {
+    const { sampleCount, totalSampleDuration } = trun;
+    if (totalSampleDuration !== void 0) {
+      return { totalDuration: totalSampleDuration, sampleCount, scored: true };
     }
-    const fallback = tfhdDefault ?? (trexDefault && trexDefault > 0 ? trexDefault : void 0);
-    if (fallback === void 0) {
+    const fallback = tfhdDefault ?? (trexDefault !== void 0 && trexDefault > 0 ? trexDefault : void 0);
+    if (fallback === void 0)
       return { totalDuration: 0n, sampleCount, scored: false };
-    }
-    return {
-      totalDuration: BigInt(sampleCount) * BigInt(fallback),
-      sampleCount,
-      scored: true
-    };
+    return { totalDuration: BigInt(sampleCount) * BigInt(fallback), sampleCount, scored: true };
   }
   function readSegmentTimeRanges(segment, trex, onDiagnostic) {
     const ranges = [];
@@ -66398,23 +67278,14 @@ var PlayaPlayer = (() => {
       const moofStart = pos;
       const moof = segment.subarray(pos, pos + size);
       pos += size;
-      const trafs = [];
-      let innerPos = 8;
-      let malformed = false;
-      while (innerPos + 8 <= moof.byteLength) {
-        const s = boxSize(moof, innerPos);
-        if (s < 8) {
-          emit("malformed-moof", `moof at ${moofStart}: inner box size ${s} at ${innerPos}`);
-          malformed = true;
-          break;
-        }
-        if (boxType(moof, innerPos) === "traf") {
-          trafs.push(moof.subarray(innerPos, innerPos + s));
-        }
-        innerPos += s;
-      }
-      if (malformed)
+      let trafs;
+      try {
+        trafs = readTrafs(moof, readTrunTotalsExact);
+      } catch (error) {
+        rethrowUnlessRangeError(error);
+        emit("malformed-moof", `moof at ${moofStart}: ${error.message}`);
         continue;
+      }
       if (trafs.length === 0) {
         emit("no-trun", `moof at ${moofStart}: no traf`);
         continue;
@@ -66424,61 +67295,22 @@ var PlayaPlayer = (() => {
         continue;
       }
       const traf = trafs[0];
-      let tfhdBox = null;
-      let tfdtBox = null;
-      const trunBoxes = [];
-      let trafPos = 8;
-      let trafMalformed = false;
-      while (trafPos + 8 <= traf.byteLength) {
-        const s = boxSize(traf, trafPos);
-        if (s < 8) {
-          emit("malformed-moof", `traf at moof ${moofStart}: inner box size ${s} at ${trafPos}`);
-          trafMalformed = true;
-          break;
-        }
-        const t = boxType(traf, trafPos);
-        const sub = traf.subarray(trafPos, trafPos + s);
-        if (t === "tfhd")
-          tfhdBox = sub;
-        else if (t === "tfdt")
-          tfdtBox = sub;
-        else if (t === "trun")
-          trunBoxes.push(sub);
-        trafPos += s;
-      }
-      if (trafMalformed)
-        continue;
-      if (!tfdtBox) {
+      if (!traf.tfdt) {
         emit("no-tfdt", `moof at ${moofStart}: traf has no tfdt`);
         continue;
       }
-      if (trunBoxes.length === 0) {
+      if (traf.truns.length === 0) {
         emit("no-trun", `moof at ${moofStart}: traf has no trun`);
         continue;
       }
-      const tfdtView = new DataView(tfdtBox.buffer, tfdtBox.byteOffset, tfdtBox.byteLength);
-      const tfdtVersion = tfdtBox[8];
-      let bmd;
-      if (tfdtVersion === 0) {
-        if (tfdtBox.byteLength < 16) {
-          emit("malformed-moof", `moof at ${moofStart}: tfdt v0 too short`);
-          continue;
-        }
-        bmd = BigInt(tfdtView.getUint32(12));
-      } else {
-        if (tfdtBox.byteLength < 20) {
-          emit("malformed-moof", `moof at ${moofStart}: tfdt v1 too short`);
-          continue;
-        }
-        bmd = tfdtView.getBigUint64(12);
-      }
-      const tfhdInfo = tfhdBox ? parseTfhd(tfhdBox) : {};
+      const bmd = traf.tfdt.box.baseMediaDecodeTime;
+      const tfhdDefault = traf.tfhd?.box.defaults.defaultSampleDuration;
       const trexDefault = trex?.defaultSampleDuration;
       let totalDuration2 = 0n;
       let totalSamples = 0;
       let allTrunsScored = true;
-      for (const trun of trunBoxes) {
-        const r = computeTrunDuration(trun, tfhdInfo.defaultSampleDuration, trexDefault);
+      for (const trun of traf.truns) {
+        const r = computeTrunDuration(trun.box, tfhdDefault, trexDefault);
         if (!r.scored) {
           allTrunsScored = false;
           break;
@@ -66504,55 +67336,36 @@ var PlayaPlayer = (() => {
   }
   function readTrexDefaults(initSegment) {
     const result = /* @__PURE__ */ new Map();
-    for (const moov of boundedBoxes(initSegment, 0, initSegment.byteLength)) {
-      if (moov.type !== "moov")
+    for (const trexBox of seekIsoBoxes(cursorOver(initSegment), ["moov", "mvex", "trex"])) {
+      let trex;
+      try {
+        trex = readTrex(trexBox);
+      } catch (error) {
+        rethrowUnlessRangeError(error);
         continue;
-      for (const mvex of boundedBoxes(initSegment, moov.bodyStart, moov.end)) {
-        if (mvex.type !== "mvex")
-          continue;
-        for (const trex of boundedBoxes(initSegment, mvex.bodyStart, mvex.end)) {
-          if (trex.type !== "trex" || trex.size < 32)
-            continue;
-          const view = new DataView(initSegment.buffer, initSegment.byteOffset + trex.start, 32);
-          const trackId = view.getUint32(12);
-          const defaultSampleDuration = view.getUint32(20);
-          const defaultSampleSize = view.getUint32(24);
-          const defaultSampleFlags = view.getUint32(28);
-          result.set(trackId, {
-            trackId,
-            defaultSampleDuration,
-            defaultSampleSize,
-            defaultSampleFlags
-          });
-        }
       }
+      result.set(trex.trackId, {
+        trackId: trex.trackId,
+        defaultSampleDuration: trex.defaultSampleDuration,
+        defaultSampleSize: trex.defaultSampleSize,
+        defaultSampleFlags: trex.defaultSampleFlags
+      });
     }
     return result;
   }
   function readMdhdTimescale(initSegment) {
-    for (const moov of boundedBoxes(initSegment, 0, initSegment.byteLength)) {
-      if (moov.type !== "moov")
-        continue;
-      for (const trak of boundedBoxes(initSegment, moov.bodyStart, moov.end)) {
-        if (trak.type !== "trak")
-          continue;
-        for (const mdia of boundedBoxes(initSegment, trak.bodyStart, trak.end)) {
-          if (mdia.type !== "mdia")
-            continue;
-          for (const mdhd of boundedBoxes(initSegment, mdia.bodyStart, mdia.end)) {
-            if (mdhd.type !== "mdhd")
-              continue;
-            const version = initSegment[mdhd.bodyStart];
-            const minimumSize = version === 0 ? 32 : version === 1 ? 44 : 0;
-            if (minimumSize === 0 || mdhd.size < minimumSize)
-              return null;
-            const timescale = readU32(initSegment, mdhd.start + (version === 1 ? 28 : 20));
-            return timescale === 0 ? null : timescale;
-          }
-        }
-      }
+    try {
+      const mdhdBox = seekIsoBox(cursorOver(initSegment), ["moov", "trak", "mdia", "mdhd"]);
+      if (!mdhdBox)
+        return null;
+      const mdhd = readMdhd(mdhdBox);
+      if (mdhd.version !== 0 && mdhd.version !== 1)
+        return null;
+      return mdhd.timescale === 0 ? null : mdhd.timescale;
+    } catch (error) {
+      rethrowUnlessRangeError(error);
+      return null;
     }
-    return null;
   }
   function peekSegmentMetadata(segment) {
     if (segment.byteLength < 8)
@@ -66614,93 +67427,51 @@ var PlayaPlayer = (() => {
     }
     return null;
   }
-  function parseTfhdDefaults(box) {
-    if (box.byteLength < 16)
-      return {};
-    const view = new DataView(box.buffer, box.byteOffset, box.byteLength);
-    const flags = view.getUint8(9) << 16 | view.getUint8(10) << 8 | view.getUint8(11);
-    let pos = 16;
-    if ((flags & TFHD_FLAG_BASE_DATA_OFFSET) !== 0)
-      pos += 8;
-    if ((flags & TFHD_FLAG_SAMPLE_DESCRIPTION_INDEX) !== 0)
-      pos += 4;
-    const out = {};
-    if ((flags & TFHD_FLAG_DEFAULT_SAMPLE_DURATION) !== 0) {
-      if (pos + 4 > box.byteLength)
-        return out;
-      out.defaultSampleDuration = view.getUint32(pos);
-      pos += 4;
+  function readTfhdHeader(tfhd) {
+    readUint82(tfhd);
+    const flags = readUint24(tfhd);
+    const defaults = {};
+    if (tfhd.end - tfhd.pos < 4)
+      return { flags, defaults };
+    tfhd.pos += 4;
+    if (flags & TFHD_FLAG_BASE_DATA_OFFSET)
+      tfhd.pos += 8;
+    if (flags & TFHD_FLAG_SAMPLE_DESCRIPTION_INDEX)
+      tfhd.pos += 4;
+    const fits = () => tfhd.end - tfhd.pos >= 4;
+    if (flags & TFHD_FLAG_DEFAULT_SAMPLE_DURATION) {
+      if (!fits())
+        return { flags, defaults };
+      defaults.defaultSampleDuration = readUint32(tfhd);
     }
-    if ((flags & TFHD_FLAG_DEFAULT_SAMPLE_SIZE) !== 0) {
-      if (pos + 4 > box.byteLength)
-        return out;
-      out.defaultSampleSize = view.getUint32(pos);
-      pos += 4;
+    if (flags & TFHD_FLAG_DEFAULT_SAMPLE_SIZE) {
+      if (!fits())
+        return { flags, defaults };
+      defaults.defaultSampleSize = readUint32(tfhd);
     }
-    if ((flags & TFHD_FLAG_DEFAULT_SAMPLE_FLAGS) !== 0) {
-      if (pos + 4 > box.byteLength)
-        return out;
-      out.defaultSampleFlags = view.getUint32(pos);
-      pos += 4;
+    if (flags & TFHD_FLAG_DEFAULT_SAMPLE_FLAGS) {
+      if (!fits())
+        return { flags, defaults };
+      defaults.defaultSampleFlags = readUint32(tfhd);
     }
-    return out;
+    return { flags, defaults };
   }
-  function iterateTrunSamples(trun, tfhd, trex) {
-    if (trun.byteLength < 16)
-      return null;
-    const view = new DataView(trun.buffer, trun.byteOffset, trun.byteLength);
-    const version = view.getUint8(8);
-    const flags = view.getUint8(9) << 16 | view.getUint8(10) << 8 | view.getUint8(11);
-    const sampleCount = view.getUint32(12);
-    let pos = 16;
-    if ((flags & TRUN_FLAG_DATA_OFFSET) !== 0)
-      pos += 4;
-    let firstSampleFlags = 0;
-    let hasFirstSampleFlags = false;
-    if ((flags & TRUN_FLAG_FIRST_SAMPLE_FLAGS) !== 0) {
-      if (pos + 4 > trun.byteLength)
-        return null;
-      firstSampleFlags = view.getUint32(pos);
-      hasFirstSampleFlags = true;
-      pos += 4;
-    }
-    const hasPerDuration = (flags & TRUN_FLAG_SAMPLE_DURATION) !== 0;
-    const hasPerSize = (flags & TRUN_FLAG_SAMPLE_SIZE) !== 0;
-    const hasPerFlags = (flags & TRUN_FLAG_SAMPLE_FLAGS) !== 0;
-    const hasPerCto = (flags & TRUN_FLAG_SAMPLE_CTO) !== 0;
-    const recordSize = (hasPerDuration ? 4 : 0) + (hasPerSize ? 4 : 0) + (hasPerFlags ? 4 : 0) + (hasPerCto ? 4 : 0);
-    if (pos + sampleCount * recordSize > trun.byteLength)
-      return null;
-    const defaultDuration = tfhd.defaultSampleDuration ?? (trex && trex.defaultSampleDuration > 0 ? trex.defaultSampleDuration : void 0);
-    const defaultSize = tfhd.defaultSampleSize ?? (trex && trex.defaultSampleSize > 0 ? trex.defaultSampleSize : void 0);
-    const defaultFlags = tfhd.defaultSampleFlags ?? (trex && trex.defaultSampleFlags > 0 ? trex.defaultSampleFlags : void 0);
+  function resolveTrunSamples2(trun, tfhd, trex) {
+    const resolved = resolveTrunSamples(trun, tfhd, trex);
     const out = [];
     let mdatOffset = 0;
-    for (let i = 0; i < sampleCount; i++) {
-      let duration2 = defaultDuration ?? 0;
-      let size = defaultSize ?? 0;
-      let sampleFlags = defaultFlags ?? 0;
-      let ctsOffset = 0;
-      let p = pos + i * recordSize;
-      if (hasPerDuration) {
-        duration2 = view.getUint32(p);
-        p += 4;
-      }
-      if (hasPerSize) {
-        size = view.getUint32(p);
-        p += 4;
-      }
-      if (hasPerFlags) {
-        sampleFlags = view.getUint32(p);
-        p += 4;
-      }
-      if (hasPerCto) {
-        ctsOffset = version === 0 ? view.getUint32(p) : view.getInt32(p);
-        p += 4;
-      }
-      if (i === 0 && hasFirstSampleFlags)
-        sampleFlags = firstSampleFlags;
-      out.push({ index: i, mdatOffset, size, duration: duration2, ctsOffset, flags: sampleFlags });
+    for (let i = 0; i < resolved.length; i++) {
+      const sample = resolved[i];
+      const size = sample.sampleSize ?? 0;
+      const flags = i === 0 && trun.firstSampleFlags !== void 0 ? trun.firstSampleFlags : sample.sampleFlags ?? 0;
+      out.push({
+        index: i,
+        mdatOffset,
+        size,
+        duration: sample.sampleDuration ?? 0,
+        ctsOffset: sample.sampleCompositionTimeOffset,
+        flags
+      });
       mdatOffset += size;
     }
     return out;
@@ -66729,191 +67500,120 @@ var PlayaPlayer = (() => {
       return null;
     return { moofOffset, moofSize, mdatOffset, mdatSize };
   }
+  function hasHeadersOf8(view, start, end) {
+    for (let pos = start; pos + 8 <= end; ) {
+      const size = view.getUint32(pos);
+      if (size < 8)
+        return false;
+      pos += size;
+    }
+    return true;
+  }
   function locateTrafBoxes(moof) {
-    let trafOffset = -1;
-    let trafSize = 0;
-    let trafCount = 0;
-    let pos = 8;
-    while (pos + 8 <= moof.byteLength) {
-      const s = boxSize(moof, pos);
-      if (s < 8)
-        return null;
-      const t = boxType(moof, pos);
-      if (t === "traf") {
-        trafCount++;
-        if (trafOffset === -1) {
-          trafOffset = pos;
-          trafSize = s;
-        }
-      }
-      pos += s;
-    }
-    if (trafCount !== 1 || trafOffset === -1)
+    if (moof.byteLength < 8)
       return null;
-    let tfhdOffset = -1;
-    let tfhdSize = 0;
-    let trunOffset = -1;
-    let trunSize = 0;
-    let trunCount = 0;
-    pos = trafOffset + 8;
-    const trafEnd = trafOffset + trafSize;
-    while (pos + 8 <= trafEnd) {
-      const s = boxSize(moof, pos);
-      if (s < 8)
-        return null;
-      const t = boxType(moof, pos);
-      if (t === "tfhd" && tfhdOffset === -1) {
-        tfhdOffset = pos;
-        tfhdSize = s;
-      } else if (t === "trun") {
-        trunCount++;
-        if (trunOffset === -1) {
-          trunOffset = pos;
-          trunSize = s;
-        }
-      }
-      pos += s;
-    }
-    if (tfhdOffset === -1 || trunOffset === -1 || trunCount !== 1)
+    const moofBody = cursorOver(moof);
+    moofBody.pos = 8;
+    const trafs = seekIsoBoxes(moofBody, ["traf"]);
+    if (trafs.length !== 1)
       return null;
-    return { trafOffset, trafSize, tfhdOffset, tfhdSize, trunOffset, trunSize };
+    const traf = trafs[0];
+    const view = new DataView(moof.buffer, moof.byteOffset, moof.byteLength);
+    if (!hasHeadersOf8(view, 8, moof.byteLength) || !hasHeadersOf8(view, traf.start + 8, traf.end))
+      return null;
+    const tfhdBox = seekIsoBox(traf, ["tfhd"]);
+    const truns = seekIsoBoxes(traf, ["trun"]);
+    if (!tfhdBox || truns.length !== 1)
+      return null;
+    const trunBox = truns[0];
+    const { start: trunOffset, end: trunEnd } = trunBox;
+    try {
+      return {
+        trafOffset: traf.start,
+        trafSize: traf.end - traf.start,
+        tfhd: readTfhdHeader(tfhdBox),
+        trun: readTrunGuarded(trunBox),
+        trunOffset,
+        trunSize: trunEnd - trunOffset
+      };
+    } catch (error) {
+      rethrowUnlessRangeError(error);
+      return null;
+    }
   }
-  function rewriteTrun(trun, keepMask, samples, bumpLastDurationBy) {
-    const view = new DataView(trun.buffer, trun.byteOffset, trun.byteLength);
-    const inFlags = view.getUint8(9) << 16 | view.getUint8(10) << 8 | view.getUint8(11);
-    const hasDataOffset = (inFlags & TRUN_FLAG_DATA_OFFSET) !== 0;
-    const hasFirstSampleFlags = (inFlags & TRUN_FLAG_FIRST_SAMPLE_FLAGS) !== 0;
-    const inHasPerDuration = (inFlags & TRUN_FLAG_SAMPLE_DURATION) !== 0;
-    const hasPerSize = (inFlags & TRUN_FLAG_SAMPLE_SIZE) !== 0;
-    const hasPerFlags = (inFlags & TRUN_FLAG_SAMPLE_FLAGS) !== 0;
-    const hasPerCto = (inFlags & TRUN_FLAG_SAMPLE_CTO) !== 0;
-    const prelude = 16 + (hasDataOffset ? 4 : 0) + (hasFirstSampleFlags ? 4 : 0);
-    const inRecordSize = (inHasPerDuration ? 4 : 0) + (hasPerSize ? 4 : 0) + (hasPerFlags ? 4 : 0) + (hasPerCto ? 4 : 0);
-    const outFlags = inFlags | TRUN_FLAG_SAMPLE_DURATION;
-    const outRecordSize = 4 + (hasPerSize ? 4 : 0) + (hasPerFlags ? 4 : 0) + (hasPerCto ? 4 : 0);
-    let keptCount = 0;
-    let lastKeptIndex = -1;
-    for (let i = 0; i < keepMask.length; i++) {
-      if (keepMask[i]) {
-        keptCount++;
-        lastKeptIndex = i;
-      }
-    }
-    const newSize = prelude + keptCount * outRecordSize;
-    const trunDelta = newSize - trun.byteLength;
-    const out = new Uint8Array(newSize);
-    const outView = new DataView(out.buffer, out.byteOffset, out.byteLength);
-    out.set(trun.subarray(0, prelude), 0);
-    writeU32(out, 0, newSize);
-    out[9] = outFlags >> 16 & 255;
-    out[10] = outFlags >> 8 & 255;
-    out[11] = outFlags & 255;
-    writeU32(out, 12, keptCount);
-    if (hasDataOffset && trunDelta !== 0) {
-      const oldOffset = view.getInt32(16);
-      outView.setInt32(16, oldOffset + trunDelta);
-    }
-    let writePos = prelude;
-    for (let i = 0; i < keepMask.length; i++) {
-      if (!keepMask[i])
-        continue;
-      const baseDuration = samples[i].duration;
-      const duration2 = i === lastKeptIndex ? baseDuration + bumpLastDurationBy : baseDuration;
-      writeU32(out, writePos, duration2);
-      writePos += 4;
-      let srcOffset = prelude + i * inRecordSize + (inHasPerDuration ? 4 : 0);
-      const tailLen = (hasPerSize ? 4 : 0) + (hasPerFlags ? 4 : 0) + (hasPerCto ? 4 : 0);
-      out.set(trun.subarray(srcOffset, srcOffset + tailLen), writePos);
-      writePos += tailLen;
-    }
-    return out;
-  }
+  var REWRITE_CONFIG = { writers: { trun: writeTrun } };
   function rewriteFragmentDropSamples(segment, shouldDrop, trex) {
     const loc = locateMoofMdat(segment);
     if (!loc)
       return null;
-    const moof = segment.subarray(loc.moofOffset, loc.moofOffset + loc.moofSize);
-    const mdatPayload = segment.subarray(loc.mdatOffset + 8, loc.mdatOffset + loc.mdatSize);
+    const moofEnd = loc.moofOffset + loc.moofSize;
+    const mdatEnd = loc.mdatOffset + loc.mdatSize;
+    const moof = segment.subarray(loc.moofOffset, moofEnd);
+    const mdatPayload = segment.subarray(loc.mdatOffset + 8, mdatEnd);
     const traf = locateTrafBoxes(moof);
     if (!traf)
       return null;
-    const tfhdView = new DataView(moof.buffer, moof.byteOffset + traf.tfhdOffset, traf.tfhdSize);
-    const tfhdFlags = tfhdView.getUint8(9) << 16 | tfhdView.getUint8(10) << 8 | tfhdView.getUint8(11);
-    if ((tfhdFlags & TFHD_FLAG_BASE_DATA_OFFSET) !== 0)
+    if ((traf.tfhd.flags & TFHD_FLAG_BASE_DATA_OFFSET) !== 0)
       return null;
-    const tfhdBox = moof.subarray(traf.tfhdOffset, traf.tfhdOffset + traf.tfhdSize);
-    const trunBox = moof.subarray(traf.trunOffset, traf.trunOffset + traf.trunSize);
-    const tfhd = parseTfhdDefaults(tfhdBox);
-    const samples = iterateTrunSamples(trunBox, tfhd, trex);
-    if (!samples)
-      return null;
+    const samples = resolveTrunSamples2(traf.trun, traf.tfhd.defaults, trex);
     let totalSampleBytes = 0;
     for (const s of samples)
       totalSampleBytes += s.size;
     if (totalSampleBytes > mdatPayload.byteLength)
       return null;
-    const keepMask = new Array(samples.length);
-    let droppedCount = 0;
+    const keptRecords = [];
+    const keptBytes = [];
     let droppedBytes = 0;
     let droppedDuration = 0;
     for (let i = 0; i < samples.length; i++) {
       const s = samples[i];
       const bytes = mdatPayload.subarray(s.mdatOffset, s.mdatOffset + s.size);
-      const drop = shouldDrop(s, bytes);
-      keepMask[i] = !drop;
-      if (drop) {
-        droppedCount++;
+      if (shouldDrop(s, bytes)) {
         droppedBytes += s.size;
         droppedDuration += s.duration;
+      } else {
+        keptRecords.push({ ...traf.trun.samples[i], sampleDuration: s.duration });
+        keptBytes.push(bytes);
       }
     }
-    if (droppedCount === 0)
+    if (keptRecords.length === samples.length)
       return null;
-    const newTrun = rewriteTrun(trunBox, keepMask, samples, droppedDuration);
-    const trunDelta = newTrun.byteLength - trunBox.byteLength;
-    const newTrafSize = traf.trafSize + trunDelta;
-    const newTraf = new Uint8Array(newTrafSize);
-    const trunRelInTraf = traf.trunOffset - traf.trafOffset;
-    newTraf.set(moof.subarray(traf.trafOffset, traf.trafOffset + trunRelInTraf), 0);
-    newTraf.set(newTrun, trunRelInTraf);
-    const oldTrunEnd = traf.trunOffset + traf.trunSize;
-    const trafEnd = traf.trafOffset + traf.trafSize;
-    newTraf.set(moof.subarray(oldTrunEnd, trafEnd), trunRelInTraf + newTrun.byteLength);
-    writeU32(newTraf, 0, newTrafSize);
-    const newMoofSize = loc.moofSize + trunDelta;
-    const newMoof = new Uint8Array(newMoofSize);
-    const trafRelInMoof = traf.trafOffset;
-    newMoof.set(moof.subarray(0, trafRelInMoof), 0);
-    newMoof.set(newTraf, trafRelInMoof);
-    newMoof.set(moof.subarray(trafRelInMoof + traf.trafSize, loc.moofSize), trafRelInMoof + newTrafSize);
-    writeU32(newMoof, 0, newMoofSize);
-    const newMdatPayloadSize = mdatPayload.byteLength - droppedBytes;
-    const newMdat = new Uint8Array(8 + newMdatPayloadSize);
-    writeU32(newMdat, 0, 8 + newMdatPayloadSize);
-    newMdat[4] = 109;
-    newMdat[5] = 100;
-    newMdat[6] = 97;
-    newMdat[7] = 116;
-    let writePos = 8;
-    for (let i = 0; i < samples.length; i++) {
-      if (!keepMask[i])
-        continue;
-      const s = samples[i];
-      newMdat.set(mdatPayload.subarray(s.mdatOffset, s.mdatOffset + s.size), writePos);
-      writePos += s.size;
+    const lastKept = keptRecords[keptRecords.length - 1];
+    if (lastKept)
+      lastKept.sampleDuration = (lastKept.sampleDuration ?? 0) + droppedDuration >>> 0;
+    try {
+      const trun = {
+        ...traf.trun,
+        flags: traf.trun.flags | TRUN_FLAG_SAMPLE_DURATION,
+        samples: keptRecords
+      };
+      const trunDelta = writeIsoBox(trun, REWRITE_CONFIG).byteLength - traf.trunSize;
+      if (trun.dataOffset !== void 0)
+        trun.dataOffset = trun.dataOffset + trunDelta | 0;
+      const moofBody = cursorOver(moof);
+      moofBody.pos = 8;
+      const boxes = editChildBoxes(moofBody, (_type, child) => child.start !== traf.trafOffset ? void 0 : {
+        type: "traf",
+        boxes: editChildBoxes(child, (_type2, box) => box.start === traf.trunOffset ? trun : void 0, true)
+      }, true);
+      const size = segment.byteLength + trunDelta - droppedBytes;
+      const cursor = createIsoBoxWriteCursor({ capacity: size, ...REWRITE_CONFIG });
+      writeChildBoxes(cursor, [
+        segment.subarray(0, loc.moofOffset),
+        { type: "moof", boxes },
+        segment.subarray(moofEnd, loc.mdatOffset)
+      ]);
+      const mdatStart = beginIsoBox(cursor, "mdat");
+      for (const bytes of keptBytes)
+        writeBytes(cursor, bytes);
+      writeBytes(cursor, mdatPayload.subarray(totalSampleBytes));
+      endIsoBox(cursor, mdatStart);
+      writeBytes(cursor, segment.subarray(mdatEnd));
+      return cursor.pos === size ? cursor.bytes : null;
+    } catch (error) {
+      rethrowUnlessRangeError(error);
+      return null;
     }
-    const prefix = segment.subarray(0, loc.moofOffset);
-    const trailing = segment.subarray(loc.mdatOffset + loc.mdatSize);
-    const out = new Uint8Array(prefix.byteLength + newMoof.byteLength + newMdat.byteLength + trailing.byteLength);
-    let o = 0;
-    out.set(prefix, o);
-    o += prefix.byteLength;
-    out.set(newMoof, o);
-    o += newMoof.byteLength;
-    out.set(newMdat, o);
-    o += newMdat.byteLength;
-    out.set(trailing, o);
-    return out;
   }
 
   // ../browser/dist/timeline-index.js
@@ -67366,6 +68066,9 @@ var PlayaPlayer = (() => {
      * rung surfaces through the already-wired onError.
      */
     onWedge = null;
+    /** Post-action watchdog signal; owned by MoqtPlayer, unlike diagnostic onWedge.
+     * Rung 1's wide-hole `seek` stays at the same position; `nudge` moves forward. */
+    onPlayheadRecovery = null;
     /**
      * Fired after the adapter jumped the playhead across a bounded buffered
      * hole (see MseMediaSourceOptions.gapJumpMs). Wired by MoqtPlayer into
@@ -69108,6 +69811,7 @@ var PlayaPlayer = (() => {
         this.wedgeRetryTimer = null;
       }
       this.onWedge = null;
+      this.onPlayheadRecovery = null;
       this.onGapJump = null;
       this.video.removeEventListener("playing", this.handlePlaying);
       this.video.removeEventListener("waiting", this.handleWaiting);
@@ -70567,17 +71271,20 @@ var PlayaPlayer = (() => {
             this.lastGapJumpAtMs = nowMs;
           if (wideHole || target > ct) {
             this.seekForWedge(target);
+            this.reportPlayheadRecovery(1, wideHole ? "seek" : "nudge");
           }
           break;
         }
         case 2:
           v.pause();
           this.resumeElement();
+          this.reportPlayheadRecovery(2, "pulse");
           break;
         case 3: {
           const target = Math.max(ct, ct + aheadSec - this.targetAheadSec);
           if (target > ct) {
             this.seekForWedge(target);
+            this.reportPlayheadRecovery(3, "seek");
           }
           break;
         }
@@ -70597,6 +71304,12 @@ var PlayaPlayer = (() => {
       this.wedgeCoveredPosition = null;
       this.wedgeCarriedHole = null;
       this.wedgeFramelessRun = null;
+    }
+    reportPlayheadRecovery(rung, method) {
+      try {
+        this.onPlayheadRecovery?.({ rung, method });
+      } catch {
+      }
     }
     rememberCoveredVideoPosition(time) {
       const videoBuffer = this.videoBuffer, audioBuffer = this.audioBuffer, generation = this.bufferGen;
@@ -73906,14 +74619,22 @@ var PlayaPlayer = (() => {
       (t) => isTrackPackagingSupported(t) && t.codec && (t.codec.startsWith("avc1") || t.codec.startsWith("hev1") || t.codec.startsWith("hvc1") || t.codec.startsWith("av01") || t.codec.startsWith("vp09") || t.codec.startsWith("vp8"))
     );
     const sorted = selectVideoAltGroup(videoTracks, videoAltGroup).sort((a, b) => (b.bitrate ?? 0) - (a.bitrate ?? 0));
+    const ratesByLabel = /* @__PURE__ */ new Map();
+    for (const track of sorted) {
+      const label = resolutionLabel(track);
+      const rates = ratesByLabel.get(label) ?? /* @__PURE__ */ new Set();
+      rates.add(track.framerate);
+      ratesByLabel.set(label, rates);
+    }
     return sorted.map((track, index2) => ({
       index: index2,
       trackName: track.name,
-      label: resolutionLabel(track),
+      label: ratesByLabel.get(resolutionLabel(track)).size > 1 && track.framerate !== void 0 ? `${resolutionLabel(track)}${track.framerate}` : resolutionLabel(track),
       codec: track.codec ?? "unknown",
       width: track.width ?? 0,
       height: track.height ?? 0,
       bitrate: track.bitrate ?? 0,
+      ...track.framerate === void 0 ? {} : { framerate: track.framerate },
       ...menuIdentity(track, namespace)
     }));
   }
@@ -74081,10 +74802,19 @@ var PlayaPlayer = (() => {
     acceptedView = null;
     audioReferences = /* @__PURE__ */ new Map();
     audioIndexes = [];
+    qualityCalls = /* @__PURE__ */ new Set();
     _autoQuality;
     _volume;
     _muted;
     _duration;
+    _isLive;
+    catalogReady = false;
+    // Keep ready readback stable while reentrant selections commit their final value.
+    readyLiveness;
+    reportedLiveness;
+    reportedLevels = "";
+    reportedAudioTracks = "";
+    liveTracks = /* @__PURE__ */ new Map();
     _currentTime = 0;
     statsTimer = null;
     // ─── Constructor ─────────────────────────────────────────────────
@@ -74199,6 +74929,12 @@ var PlayaPlayer = (() => {
       if (this.presentationRetired) return null;
       const observation = this.engine.videoPresentation;
       return this.presentationRetired ? null : observation;
+    }
+    /** Whether the planned selection at ready, then adopted video or audio, is live. Undefined before catalog acceptance.
+     * Empty or unresolved selections retain the last known value.
+     * Retains its last value after destroy; no further livechange events are emitted. */
+    get isLive() {
+      return this.readyLiveness ?? this._isLive;
     }
     /** Stream duration in ms, or undefined for live. */
     get duration() {
@@ -74366,7 +75102,20 @@ var PlayaPlayer = (() => {
       this._autoQuality = false;
       this.engine.setAutoQuality(false);
       const level = this._levels[levelIndex];
-      await this.engine.selectVideoTrack(level.namespace === void 0 ? level.trackName : { name: level.trackName, namespace: [...level.namespace] }, "manual");
+      let settle;
+      const call = { id: level.id, done: new Promise((resolve) => {
+        settle = resolve;
+      }) };
+      this.qualityCalls.add(call);
+      try {
+        await this.engine.selectVideoTrack(level.namespace === void 0 ? level.trackName : { name: level.trackName, namespace: [...level.namespace] }, "manual");
+        settle(true);
+      } catch (error) {
+        settle(false);
+        throw error;
+      } finally {
+        this.qualityCalls.delete(call);
+      }
     }
     /** Set audio track by index. */
     setAudioTrack(index2) {
@@ -74759,6 +75508,7 @@ var PlayaPlayer = (() => {
       if (this.ownsVideo && this.videoElement) this.videoElement.hidden = !mse;
     }
     applySelection(selection, catalog, updateOutput) {
+      if (this.presentationRetired) return;
       const previous = this.adoptedSelection?.audio;
       this.adoptedSelection = selection;
       this._autoQuality = selection.autoQuality;
@@ -74783,6 +75533,7 @@ var PlayaPlayer = (() => {
           this.setRenderSelection(menu.video, menu.audio, selection.audio === null && selection.audioChoices.length > 0);
         } else if (this.webAudioRequired !== previousAudioOutput) this.applyVolumeState();
       }
+      this.updateLiveness(menu.video, menu.audio, selection);
       if (updateOutput && selection.audio !== null && this._currentAudioTrack >= 0 && (previous === void 0 || previous === null || identityKey(previous.namespaceFields, previous.name) !== identityKey(selection.audio.namespaceFields, selection.audio.name))) {
         this.emitter.emit("audiochange", { track: this._audioTracks[this._currentAudioTrack] });
       }
@@ -74793,6 +75544,53 @@ var PlayaPlayer = (() => {
         const views = programs.programs.find((item) => item.id === this.acceptedProgram)?.views;
         this.emitter.emit("viewchange", { view: views?.find((item) => item.id === this.acceptedView) ?? null });
       }
+      if (this.adoptedSelection === selection) {
+        this.emitListChanges();
+        this.emitLiveness();
+      }
+    }
+    // Ordered public contents define equality; index is derived from the position.
+    levelsKey() {
+      return JSON.stringify(this._levels.map((t) => [t.id, t.namespace, t.trackName, t.label, t.codec, t.width, t.height, t.bitrate, t.framerate]));
+    }
+    audioTracksKey() {
+      return JSON.stringify(this._audioTracks.map((t) => [t.id, t.namespace, t.trackName, t.label, t.language, t.codec]));
+    }
+    emitListChanges() {
+      if (this.presentationRetired || !this.catalogReady || this.readyLiveness !== void 0) return;
+      const levels = this.levelsKey();
+      if (levels !== this.reportedLevels) {
+        this.reportedLevels = levels;
+        this.emitter.emit("levelschange", { levels: this._levels });
+      }
+      if (this.presentationRetired) return;
+      const audioTracks = this.audioTracksKey();
+      if (audioTracks !== this.reportedAudioTracks) {
+        this.reportedAudioTracks = audioTracks;
+        this.emitter.emit("audiotrackschange", { audioTracks: this._audioTracks });
+      }
+    }
+    updateLiveness(video, audio, selection) {
+      if (this.presentationRetired) return;
+      const selected = { video, audio };
+      if (selection) {
+        const retained = /* @__PURE__ */ new Map();
+        for (const role of ["video", "audio"]) {
+          const identity = selection[role];
+          const key = identity === null ? void 0 : identityKey(identity.namespaceFields, identity.name);
+          selected[role] = key === void 0 ? void 0 : selected[role] ?? this.liveTracks.get(key);
+          if (key !== void 0 && selected[role] !== void 0) retained.set(key, selected[role]);
+        }
+        this.liveTracks = retained;
+      }
+      if (selected.video === void 0 && selected.audio === void 0) return;
+      this._isLive = selected.video?.isLive === true || selected.audio?.isLive === true;
+    }
+    emitLiveness() {
+      const isLive = this._isLive;
+      if (this.presentationRetired || !this.catalogReady || this.readyLiveness !== void 0 || isLive === void 0 || isLive === this.reportedLiveness) return;
+      this.reportedLiveness = isLive;
+      this.emitter.emit("livechange", { isLive });
     }
     programChoices() {
       if (this.latestCatalog === null || this.presentationRetired) {
@@ -74808,7 +75606,18 @@ var PlayaPlayer = (() => {
       return programMenu(model, this.adoptedSelection);
     }
     emitCatalogReady() {
-      this.emitter.emit("ready", { levels: this._levels, audioTracks: this._audioTracks, duration: this._duration });
+      if (this.presentationRetired || this._isLive === void 0) return;
+      this.reportedLevels = this.levelsKey();
+      this.reportedAudioTracks = this.audioTracksKey();
+      this.readyLiveness = this.reportedLiveness = this._isLive;
+      try {
+        this.emitter.emit("ready", { levels: this._levels, audioTracks: this._audioTracks, duration: this._duration, isLive: this._isLive });
+      } finally {
+        this.readyLiveness = void 0;
+        this.catalogReady = true;
+        this.emitListChanges();
+        this.emitLiveness();
+      }
       this.emitter.emit("levelsloaded", { levels: this._levels });
       if (this.options.autoplay ?? DEFAULTS.autoplay) this.play();
     }
@@ -74881,6 +75690,7 @@ var PlayaPlayer = (() => {
           audio: composed.audio.state === "selected" ? composed.audio.track.track : void 0
         };
         this.setRenderSelection(selected.video, selected.audio);
+        this.updateLiveness(selected.video, selected.audio);
         if (selected.video !== void 0 || selected.audio !== void 0) this.emitCatalogReady();
       });
       this.engine.on("catalog_updated", (e) => {
@@ -74926,6 +75736,25 @@ var PlayaPlayer = (() => {
           this._currentLevel = level.index;
           this.emitter.emit("qualitychange", { level, auto: this._autoQuality });
         }
+      });
+      this.engine.on("quality_switch_failed", (e) => {
+        if (this.presentationRetired || !this.catalogReady && this.readyLiveness === void 0) return;
+        if ([
+          "Switch superseded by a newer selection",
+          "Automatic quality request withdrawn before emission",
+          "Playing catalog declaration replaced",
+          "Session replaced during the video switch",
+          "Playing frame rendition cancelled by pause"
+        ].includes(e.error.message)) return;
+        if (e.toNamespace === void 0) return;
+        const id = identityKey(e.toNamespace, e.toTrackName);
+        const calls = e.reason === "manual" ? [...this.qualityCalls].filter((call) => call.id === id) : [];
+        void Promise.all(calls.map((call) => call.done)).then((accepted) => {
+          if (accepted.includes(false) || this.presentationRetired || !this.catalogReady || this.engine.state === "error" || this.engine.state === "ended") return;
+          const level = this._levels.find((level2) => level2.id === id) ?? null;
+          this.emitter.emit("qualitychangefailed", { level, auto: e.reason !== "manual", message: e.error.message });
+        }).catch(() => {
+        });
       });
       this.engine.on("duration_changed", (e) => {
         this._duration = e.durationMs;
