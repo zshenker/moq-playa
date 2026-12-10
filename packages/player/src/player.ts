@@ -11687,7 +11687,10 @@ export class MoqtPlayer {
     // that can't be estimated or the group is smaller).
     let previousEnd = 0n;
     const objectsPerGroup = Number(latest.object) / into, currentKbps = (current.bitrate ?? 0) / 1000;
-    if (previous && objectsPerGroup >= 2 && Number.isFinite(currentKbps) && currentKbps > 0) {
+    // A retry after a burst too small to judge asks for the whole group: the
+    // estimate assumes objects of equal size at the catalogued bitrate, and a
+    // low-bitrate rung with a heavy keyframe falls well short of it.
+    if (previous && !probe.wantsLarger && objectsPerGroup >= 2 && Number.isFinite(currentKbps) && currentKbps > 0) {
       const bytesPerObject = (currentKbps * 125 * (latest.durationUs / 1e6)) / objectsPerGroup;
       const targetBytes = requiredKbps * 125 * probe.options.headroom * MoqtPlayer.PROBE_BURST_TARGET_S;
       const count = Math.max(2, Math.ceil(targetBytes / bytesPerObject));
