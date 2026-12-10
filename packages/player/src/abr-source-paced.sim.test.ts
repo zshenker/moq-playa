@@ -160,8 +160,6 @@ class SourcePacedRelay {
   /** How the relay answers a standalone FETCH. */
   /** 'current-group-only': like a relay that keeps one group, an older group is refused. */
   standaloneFetchMode: 'serve' | 'refuse' | 'current-group-only' = 'serve';
-  /** Keyframe share of each group's bytes; low-bitrate encodes run far above 0.2. */
-  keyframeShare = KEYFRAME_SHARE;
   congestedUntilUs = Infinity;
   private readonly fetches: JoiningFetch[] = [];
   private readonly cancelledFetches = new Set<bigint>();
@@ -533,8 +531,6 @@ interface Scenario {
   readonly closeAtUs?: number;
   /** How the relay answers a standalone FETCH (default 'serve'). */
   readonly standaloneFetch?: 'serve' | 'refuse' | 'current-group-only';
-  /** Keyframe share of each group's bytes (default 0.2). */
-  readonly keyframeShare?: number;
   /**
    * From this time (µs) the source is gone: the relay ends the playing video
    * subscription with PUBLISH_DONE, sends nothing more, and refuses every
@@ -607,7 +603,6 @@ async function runScenario(s: Scenario): Promise<Run> {
     s.relayPriority, s.joiningFetch, s.draft, s.groupFrames, s.keyframeShare);
   relay.congestedUntilUs = s.congestedUntilUs ?? Infinity;
   relay.standaloneFetchMode = s.standaloneFetch ?? 'serve';
-  relay.keyframeShare = s.keyframeShare ?? KEYFRAME_SHARE;
   let clockUs = 0;
   let firstVideoUs: number | null = null;
   const clock = { now: () => clockUs };
