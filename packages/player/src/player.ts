@@ -11318,6 +11318,61 @@ export class MoqtPlayer {
   private readonly probePathRtt = new WeakMap<MoqtConnection, { rttUs?: number; readAtUs: number; reading: boolean }>();
   /** How often the path round-trip time is re-read for probing. */
   private static readonly PROBE_RTT_REFRESH_US = 10_000_000;
+  /**
+   * After a probe ends, the least time the delivery trend waits beyond one
+   * path round trip. A burst queued where the relay's priority no longer
+   * applies (a shaper's buffer, say) delays the live media behind it. Those
+   * late arrivals stay in the trend's windows (two of 500 ms) after the probe
+   * has settled, and the bytes still in flight after an early cancel take about
+   * a round trip to land.
+   */
+  private static readonly PROBE_TREND_DRAIN_US = 1_000_000;
+  /**
+   * The most time the trend waits beyond one round trip: on a link with little
+   * spare capacity the backlog drains slowly, so the wait lasts until the
+   * excess delivery lag is back to PROBE_TREND_SETTLED_US, up to this. Only
+   * the trend waits: the buffer and stall checks are not held.
+   */
+  private static readonly PROBE_TREND_HOLD_MAX_US = 5_000_000;
+  /** Excess delivery lag at which a probe's backlog counts as drained: the trend's own threshold. */
+  private static readonly PROBE_TREND_SETTLED_US = 300_000;
+  /** While a finished probe's burst may still lift the delivery trend. */
+  private probeTrendHold: { readonly minUntilUs: number; readonly maxUntilUs: number; readonly maxExcessUs: number;
+    last: { readonly atUs: number; readonly excessUs: number } | null } | null = null;
+  /** Spacing of the excess-lag readings compared to tell whether a probe's backlog is still growing. */
+  private static readonly PROBE_TREND_STEP_US = 250_000;
+
+  /**
+   * The rising delivery trend, unless it may still be the last probe's burst
+   * draining. The wait ends at its maximum; once past its minimum, when the
+   * excess lag is low and no longer growing (media delayed behind the burst
+   * can keep landing later and later for a while after the probe settles);
+   * and at once when the excess is more than the burst could explain: a burst
+   * holds live media back by at most the time its whole request takes on the
+   * link (an early verdict sees only part of it; the rest may already be
+   * queued).
+   */
+  private videoDeliveryLagAfterProbe(): ReturnType<MoqtPlayer['risingVideoDeliveryLag']> {
+    const hold = this.probeTrendHold;
+    if (!hold) return this.risingVideoDeliveryLag();
+    const now = this.clock.now();
+    const state = this.videoDeliveryLag;
+    let excessUs: number | null = null;
+    try { excessUs = state ? state.detector.excessLagUs(now - state.arrivalOriginUs) : null; }
+    catch (error) { if (!(error instanceof RangeError)) throw error; }
+    if (now < hold.maxUntilUs && !(excessUs !== null && excessUs > hold.maxExcessUs)) {
+      if (now < hold.minUntilUs) return null;
+      if (state) {
+        if (excessUs === null) { hold.last = null; return null; }
+        const last = hold.last;
+        if (last && now - last.atUs < MoqtPlayer.PROBE_TREND_STEP_US) return null;
+        hold.last = { atUs: now, excessUs };
+        if (!last || excessUs > MoqtPlayer.PROBE_TREND_SETTLED_US || excessUs > last.excessUs) return null;
+      }
+    }
+    this.probeTrendHold = null;
+    return this.risingVideoDeliveryLag();
+  }
 
   /** Start a background read of the session's minimum round-trip time when due. */
   private refreshProbePathRtt(connection: MoqtConnection): void {
@@ -11485,9 +11540,11 @@ export class MoqtPlayer {
       && !this.pendingVideoSwitch && !this.switchInProgress && !this.mediaSelection && !this.currentMigration && (!this.seekIsPreparing() || this.playingLocQualityAvailable());
     if (!live()) return;
     // A probe's burst can lift the delivery trend on a relay that does not
-    // fully honour its low priority; a probe that hurts live media fails on
-    // its own timeout or measures too little, so the trend waits for it.
-    const lag = this.upshiftProbe?.probing ? null : this.risingVideoDeliveryLag();
+    // fully honour its low priority, or in a queue past the relay; a probe that
+    // hurts live media fails on its own timeout or measures too little, so the
+    // trend waits for it, and for its delayed media to drain
+    // (videoDeliveryLagAfterProbe).
+    const lag = this.upshiftProbe?.probing ? null : this.videoDeliveryLagAfterProbe();
     if (!live()) return;
     // Don't trigger ABR while a switch is in flight — give the current
     // switch time to deliver data before deciding to switch again.
@@ -11610,6 +11667,7 @@ export class MoqtPlayer {
       if (isDown) {
         this.lastAbrDownshiftUs = nowUs;
         this.probeUpshiftRequestedUs = 0;
+        this.probeTrendHold = null;
         this.upshiftProbe?.abort();
         this.upshiftProbe?.resetBackoff();
       }
@@ -11738,6 +11796,11 @@ export class MoqtPlayer {
     const ns = trackNamespaceFields(current, this.config.namespace).map(field => this.enc.encode(field));
     const name = this.enc.encode(current.name);
     const targetTrack = next;
+    // The request's size, estimated from the playing rung's bitrate: it bounds
+    // how far the burst can hold live media back (videoDeliveryLagAfterProbe).
+    const requestedObjects = request.endObject === 0n ? Math.max(objectsPerGroup - 1, 0)
+      : Number(request.endObject - request.startObject);
+    const requestedBytes = (currentKbps * 125 * (latest.durationUs / 1e6)) / objectsPerGroup * requestedObjects;
     this.log.info('ABR probe: FETCH %s group %s (%s; live group %s, object %s) objects 1-%s to test for %s (%s kbps)', current.name,
       String(request.startGroup), previous ? 'previous' : 'current', String(latest.group), String(latest.object),
       request.endObject === 0n ? 'end' : String(request.endObject - 1n), next.name, `${nextKbps}+${requiredKbps - nextKbps} audio`);
@@ -11779,7 +11842,17 @@ export class MoqtPlayer {
           },
         };
       },
-      onVerdict: verdict => this.onUpshiftProbeVerdict(verdict, targetTrack, live),
+      onVerdict: verdict => {
+        const endedUs = this.clock.now() + (pathRttUs ?? 0);
+        // Unknown size or rate: only the time limits end the wait.
+        const linkKbps = verdict.estimateKbps;
+        const burstUs = linkKbps !== null && linkKbps > 0 && Number.isFinite(requestedBytes) && requestedBytes >= 0
+          ? (requestedBytes * 8 * 1000) / linkKbps : Infinity;
+        this.probeTrendHold = { minUntilUs: endedUs + MoqtPlayer.PROBE_TREND_DRAIN_US,
+          maxUntilUs: endedUs + MoqtPlayer.PROBE_TREND_HOLD_MAX_US,
+          maxExcessUs: burstUs + MoqtPlayer.PROBE_TREND_SETTLED_US, last: null };
+        this.onUpshiftProbeVerdict(verdict, targetTrack, live);
+      },
     });
   }
 

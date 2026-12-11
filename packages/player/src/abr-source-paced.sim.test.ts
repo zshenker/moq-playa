@@ -164,6 +164,15 @@ class SourcePacedRelay {
   /** The minimum round-trip time the connection statistics report, in ms; none when unset. */
   connectionMinRttMs: number | undefined = undefined;
   congestedUntilUs = Infinity;
+  /**
+   * How far ahead of the bottleneck the relay commits frames, in µs of link
+   * time: the sender's window queued in the network (a shaper's buffer, say).
+   * Priority applies only as a frame enters that queue, so a committed probe
+   * burst delays the live frames behind it. 0 sends each frame as the link frees.
+   */
+  sendAheadUs = 0;
+  /** From this time the link carries this rate instead. */
+  capacityDrop: { readonly atUs: number; readonly bps: number } | null = null;
   private readonly fetches: JoiningFetch[] = [];
   private readonly cancelledFetches = new Set<bigint>();
 
@@ -331,7 +340,7 @@ class SourcePacedRelay {
     for (;;) {
       for (let i = this.queued.length - 1; i >= 0; i--) if (stopped(this.queued[i]!)) this.queued.splice(i, 1);
       if (this.queued.length === 0) return;
-      const t = Math.max(this.serverFreeUs, Math.min(...this.queued.map(q => q.releaseUs)));
+      const t = Math.max(this.serverFreeUs - this.sendAheadUs, Math.min(...this.queued.map(q => q.releaseUs)));
       if (t > untilUs) return;
       let best = -1;
       for (let i = 0; i < this.queued.length; i++) {
@@ -341,7 +350,10 @@ class SourcePacedRelay {
         if (b === undefined || priority(q) < priority(b) || (priority(q) === priority(b) && q.releaseUs < b.releaseUs)) best = i;
       }
       const [q] = this.queued.splice(best, 1);
-      this.serverFreeUs = t + (q!.bytes * 8 * 1_000_000) / (t < this.congestedUntilUs ? this.capacityBps : 30_000_000);
+      const start = Math.max(this.serverFreeUs, q!.releaseUs);
+      const bps = this.capacityDrop && start >= this.capacityDrop.atUs ? this.capacityDrop.bps
+        : start < this.congestedUntilUs ? this.capacityBps : 30_000_000;
+      this.serverFreeUs = start + (q!.bytes * 8 * 1_000_000) / bps;
       this.inFlight.push({ ...q!, arrivalUs: Math.round(this.serverFreeUs + PATH_DELAY_US) });
     }
   }
@@ -538,6 +550,10 @@ interface Scenario {
   readonly standaloneFetch?: 'serve' | 'refuse' | 'current-group-only' | 'silent';
   /** The minimum round-trip time the connection statistics report, in ms. */
   readonly connectionMinRttMs?: number;
+  /** Link time (µs) the relay commits ahead of the bottleneck, where priority no longer applies. Default 0. */
+  readonly sendAheadUs?: number;
+  /** From this time (µs) the link carries this rate instead. */
+  readonly capacityDrop?: { readonly atUs: number; readonly bps: number };
   /**
    * From this time (µs) the source is gone: the relay ends the playing video
    * subscription with PUBLISH_DONE, sends nothing more, and refuses every
@@ -612,6 +628,8 @@ async function runScenario(s: Scenario): Promise<Run> {
   relay.congestedUntilUs = s.congestedUntilUs ?? Infinity;
   relay.standaloneFetchMode = s.standaloneFetch ?? 'serve';
   relay.connectionMinRttMs = s.connectionMinRttMs;
+  relay.sendAheadUs = s.sendAheadUs ?? 0;
+  relay.capacityDrop = s.capacityDrop ?? null;
   let clockUs = 0;
   let firstVideoUs: number | null = null;
   const clock = { now: () => clockUs };
@@ -1119,6 +1137,48 @@ describe('ABR under source-paced live delivery', () => {
       const run = await runScenario({ packaging: 'loc', capacityBps: 2_500_000, durationUs: SECONDS(60), relayPriority: false });
       expect(run.switches).toEqual([]);
       expect(run.stallsAtUs).toEqual([]);
+    });
+
+    // On a path where the relay's priority stops at a queue in the network (a
+    // shaper's buffer), a probe's burst delays the live media queued behind
+    // it, and the delivery trend still reads that after the probe settles.
+    // Without the post-probe wait, each held probe here was followed about a
+    // second later by a trend downshift, and the next probe climbed back: a
+    // v1500 / v800 cycle every ~25 s, as on a 2 Mbps, 650 ms lab path.
+    it.each([
+      ['1.9 Mbps, 650 ms', 1_900_000, 650],
+      ['2.1 Mbps, 650 ms', 2_100_000, 650],
+      ['2.1 Mbps, no round-trip statistics', 2_100_000, undefined],
+    ] as const)('a held probe behind a network queue costs no rung (%s)', async (_name, capacityBps, connectionMinRttMs) => {
+      const run = await runScenario({ packaging: 'loc', capacityBps, durationUs: SECONDS(90), sendAheadUs: 600_000,
+        ...(connectionMinRttMs !== undefined ? { connectionMinRttMs } : {}) });
+      expect(run.probes.length).toBeGreaterThan(1);
+      expect(run.probes.every(p => !p.upshift)).toBe(true);
+      expect(downs(run)).toEqual([]);
+      // Known limitation: the first probe, a few seconds in, can still stall a
+      // thin startup buffer once (the wait covers the trend, not the buffer).
+      expect(run.stallsAtUs.filter(at => at > SECONDS(10))).toEqual([]);
+    });
+
+    // The wait must not hide real congestion for long. A drop just after a
+    // held probe is at first indistinguishable from the burst draining, so the
+    // downshift can come later than without the probe, but within the wait's
+    // limit (one round trip plus five seconds), and with no more stalls.
+    it('a real drop just after a held probe still downshifts within the wait', async () => {
+      const scenario = { packaging: 'loc', capacityBps: 2_100_000, durationUs: SECONDS(60), sendAheadUs: 600_000,
+        connectionMinRttMs: 650, capacityDrop: { atUs: SECONDS(36), bps: 900_000 } } as const;
+      const probed = await runScenario(scenario);
+      const unprobed = await runScenario({ ...scenario, playerConfig: { abrUpshiftProbe: false } });
+      const heldAt = probed.probes.find(p => p.atUs > SECONDS(30))?.atUs;
+      expect(heldAt).toBeGreaterThan(SECONDS(35));
+      expect(heldAt).toBeLessThan(SECONDS(36));
+      expect(downs(unprobed).length).toBeGreaterThan(0);
+      const firstDown = downs(probed).find(sw => sw.atUs > SECONDS(36));
+      expect(firstDown).toBeDefined();
+      // Decided by the end of the wait; the switch itself then takes ~2.5 s here.
+      expect(firstDown!.atUs).toBeLessThan(heldAt! + 650_000 + SECONDS(5) + SECONDS(3));
+      const after = (run: typeof probed) => run.stallsAtUs.filter(at => at > SECONDS(36)).length;
+      expect(after(probed)).toBeLessThanOrEqual(after(unprobed));
     });
 
     // Known limitation: the probe relies on the relay sending it below live
