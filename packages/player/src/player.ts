@@ -3226,7 +3226,7 @@ export class MoqtPlayer {
     } else if (!(this.pendingVideoSwitch && mediaType === 'video' && this.isVideoSwitchAlias(BigInt(obj.trackAlias), 'new'))) {
       const floor = sourceKey === undefined ? this.mediaSource?.getCommittedGroupFloor?.(mediaType, trackName)
         : this.mediaSource?.getCommittedGroupFloor?.(mediaType, trackName, sourceKey);
-      if (floor !== undefined && groupId < floor) { this.discardMediaInput(input, 'stale group'); return; }
+      if (floor !== undefined && groupId < floor) { console.warn(`[player] stale discard (early): ${mediaType} track="${trackName}" group=${groupId} object=${obj.objectId} floor=${floor}`); this.discardMediaInput(input, 'stale group'); return; }
     }
     // Frame reader owns bounded parsing and its own per-carrier input frontier.
     if (this.locmafFramePath) {
@@ -3298,7 +3298,7 @@ export class MoqtPlayer {
     if (this.mediaSource && 'getCommittedGroupFloor' in this.mediaSource) {
       const floor = sourceKey === undefined ? this.mediaSource.getCommittedGroupFloor?.(mediaType, trackName)
         : this.mediaSource.getCommittedGroupFloor?.(mediaType, trackName, sourceKey);
-      if (floor !== undefined && groupId < floor) { this.discardMediaInput(input, 'stale group'); return; }
+      if (floor !== undefined && groupId < floor) { console.warn(`[player] stale discard (early): ${mediaType} track="${trackName}" group=${groupId} object=${obj.objectId} floor=${floor}`); this.discardMediaInput(input, 'stale group'); return; }
     }
 
     if (this.cmafAssembler) this.recordDeliveredObject(obj);
@@ -5506,7 +5506,7 @@ export class MoqtPlayer {
       if (this.mediaSource && 'getCommittedGroupFloor' in this.mediaSource) {
         const floor = sourceKey === undefined ? this.mediaSource.getCommittedGroupFloor?.(mediaType, trackName)
           : this.mediaSource.getCommittedGroupFloor?.(mediaType, trackName, sourceKey);
-        if (floor !== undefined && groupId < floor) { this.discardMediaInput(input, 'stale group'); return; }
+        if (floor !== undefined && groupId < floor) { console.warn(`[player] stale discard (early): ${mediaType} track="${trackName}" group=${groupId} object=${obj.objectId} floor=${floor}`); this.discardMediaInput(input, 'stale group'); return; }
       }
 
       // Feed through assembler: pairs moof+mdat per group, patches tfdt, emits segments.

@@ -1865,6 +1865,9 @@ export class MseMediaSource implements MediaSourceLike {
     if (this.destroyed || generation !== this.bufferGen || !queue.includes(entry) || this.changingType[mediaType]) return true;
     const deadline = entry.waitStartedAt + (receiving
       ? Math.max(this.reorderWindowMs, MseMediaSource.RECEIVING_GROUP_WAIT_MS) : this.reorderWindowMs);
+    if (receiving && mediaType === 'audio' && entry.waitUntil === undefined) {
+      console.warn(`[MSE] audio hold behind open older group: group=${entry.groupId} track="${entry.trackName}" end=${end} start=${ranges[0]!.startTime}`);
+    }
     if (entry.waitUntil !== deadline) this.clearAppendGap(mediaType);
     entry.waitUntil = deadline;
     if (now >= entry.waitUntil) { entry.skipsGap = true; return false; }
