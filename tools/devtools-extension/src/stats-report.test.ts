@@ -181,6 +181,22 @@ it('shows display interruption counts and durations in seconds', () => {
   }
 });
 
+it('lists the native video frame total as a count beside dropped frames', () => {
+  const source = new ProtocolSource(() => {});
+  const vm = apply(source, [{ id: 'video', type: 'video-playout', timestamp: 1, framesDropped: 3, totalVideoFrames: 100 }]);
+  expect(vm.stats[0]?.fields).toContainEqual({ field: 'framesDropped', value: '3', unit: 'count' });
+  expect(vm.stats[0]?.fields).toContainEqual({ field: 'totalVideoFrames', value: '100', unit: 'count' });
+  expect(source.build().stats[0]?.fields.some(f => f.field === 'dropRatio')).toBe(false);
+});
+
+it('lists the startup join as a label without a unit', () => {
+  const vm = apply(new ProtocolSource(() => {}), [{ id: 'playback', type: 'playback', timestamp: 1, state: 'playing',
+    firstFrameRenderedMs: 420, startupJoin: 'current-group' }]);
+  expect(vm.stats[0]?.fields).toContainEqual({ field: 'startupJoin', value: 'current-group', unit: '' });
+  expect(vm.stats[0]?.fields).toContainEqual({ field: 'firstFrameRenderedMs', value: '420', unit: 'ms' });
+  expect(vm.sparks.some(spark => spark.name.includes('startup'))).toBe(false);
+});
+
 it('orders publisher entries and charts session sends and publication backlog', () => {
   const source = new ProtocolSource(() => {});
   const report: Report['entries'] = [

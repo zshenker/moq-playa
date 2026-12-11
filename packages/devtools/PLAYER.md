@@ -123,9 +123,20 @@ Exports use the existing sequential qlog format and schema URIs. Sanitized
 facts appear as `[devtools_observation:v1]` loglevel messages, with a metadata
 baseline and declared encoding. Object/control observations use dense
 retention; metrics/state use sparse retention, so object traffic does not
-evict the low-rate state window. Retention and truncation are disclosed by
-the recorder. Query strings, userinfo, tokens, init bytes and media payloads
+evict the low-rate state window. A recording has no age window or event
+count: it keeps everything from its start until a lane's byte budget fills,
+then evicts that lane's oldest events. Retention and truncation are disclosed
+by the recorder. Query strings, userinfo, tokens, init bytes and media payloads
 are not copied into facts or recording data.
+
+A recording writes a metric fact when its value or availability changes, not
+on every sample. Every current metric is also written when the recording
+starts, every five seconds, and when it stops; the first and last sets repeat
+the latest sampled values. The `trace_capabilities` declaration states this as
+`metric_encoding: "on-change"` with `metric_keyframe_ms`. A reader holds each
+metric's last recorded value until its next record. A recording without
+`metric_encoding` holds every sample and reads the same way. The panel still
+receives every sample.
 
 The baseline contains session, request and track state, not earlier media
 receipts. An output observed during recording may refer to an input received
@@ -279,6 +290,8 @@ change the SDK's legacy statistics or playback policy.
 | Session receive bitrate | Successive `payloadBytesReceived` deltas divided by report timestamp deltas, in bps; the definition gives the actual interval. No first sample, reset or gap above 2.5 s; observed idle is zero |
 | Video decode submissions and rendered frames | `video-playout.framesDecoded` (commands) and `framesRendered` (renderer callbacks), count |
 | Frames dropped | `video-playout.framesDropped`, count when available |
+| Native frame total | `video-playout.totalVideoFrames`, count on the media-element path only: the element's total frames, drops included. No ratio is reported |
+| Startup join | `playback.startupJoin`, a label committed at the first frame: the group decoding started from, relative to the accepted Largest Group. `current-group` (that group, from warm-start history), `next-group-fallback` (a later group although history was requested) or `next-group`; absent until then and when undecided. Measured when the object is admitted for decoding; it does not prove the first frame shown came from that group |
 | AV skew | `playback.avSkewMs`, ms |
 | Video buffer depth | `playback.videoBufferDepth`, seconds; frame paths approximate Group/GOP depth |
 | Capture timestamp age and encode-to-presentation | Report fields under their own names and units; neither proves end-to-end latency |

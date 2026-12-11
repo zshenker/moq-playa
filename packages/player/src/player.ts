@@ -1,6 +1,7 @@
+import { LivePosition } from './live-position.js';
 import { failedConnections } from './connection-failure.js';
 import { MsfPayloadQueue, MsfPayloadSource } from './msf-payload.js';
-import { parseLocHeaders, locWireProfileForDraft } from '@openmoq/loc';
+import { parseLocHeaders, locWireProfileForDraft, toVideoChunkInit } from '@openmoq/loc';
 import type { MediaSeekResource, MediaSeekSample } from './interfaces.js';
 import { nativeTimeUs, nativeRangeMayReachBoundary } from './presentation-placement.js';
 import { PlaybackPosition } from './playback-position.js';
@@ -48,7 +49,7 @@ import { getSubgroupIdMode, SubgroupIdMode } from '@openmoq/transport';
 import { PlaybackPipeline, SyncController, DeliveryLagDetector, isKeyframePayload } from '@openmoq/playback';
 import { BufferBasedController } from '@openmoq/playback';
 import type { ClockSource, DecoderCommand, PlaybackEvent, RecoveryAction, RecoveryController, DecoderFeedback, PlaybackInputObserver, AudioTimingSource, VideoTimingSource, PlaybackSample } from '@openmoq/playback';
-import type { AltGroup, CatalogState, CatalogTrack, ResolvedTrackNamespace } from '@openmoq/msf';
+import type { AltGroup, CatalogState, CatalogTrack, MediaTimelineEntry, ResolvedTrackNamespace } from '@openmoq/msf';
 import type { SelectionIntent, TrackIdentity } from './catalog-selection.js';
 import { buildCatalogSelection, resolveSelection } from './catalog-selection.js';
 import { composeSelection } from './selection-composition.js';
@@ -124,6 +125,7 @@ interface WarmMediaRoute {
 }
 
 interface WarmMediaOwner {
+  join?: () => Promise<void>;
   readonly connection: MoqtConnection;
   readonly requestId: bigint;
   readonly subscription: { trackAlias: bigint | null; subscriberPriority?: number; mediaType: string; namespace?: readonly string[] };
@@ -139,7 +141,7 @@ interface MediaFetchInfo {
   readonly requestId: bigint;
   readonly connection: MoqtConnection;
   readonly trackName: string;
-  readonly mediaType: 'video' | 'audio';
+  readonly mediaType: 'video' | 'audio' | 'mediatimeline';
   readonly subscriptionRequestId: bigint | null;
   trackAlias: bigint | null;
   readonly warmStart?: boolean;
@@ -162,7 +164,7 @@ import { CommandDispatcher, type DispatcherOutputObserver } from './command-disp
 import { LiveCatchUp, type PlaybackRateOutput } from './live-catch-up.js';
 import { LocRateOutput } from './loc-rate-output.js';
 import { StatsAccumulator } from './stats.js';
-import type { PlayerStats, VideoEncodeObservation, VideoPresentationObservation } from './stats.js';
+import type { PlayerStats, TTFFBreakdown, VideoEncodeObservation, VideoPresentationObservation } from './stats.js';
 import type { CmafAssemblerLike, CmafSourceReceipt } from './interfaces.js';
 import { buildConnectUrl, buildSetupOptions, buildSubscribeOptions, invalidGoawayUriReason } from './player-connect.js';
 import { computePlaybackDelayUs,
@@ -182,6 +184,7 @@ import {
 import { wireConnectionCallbacks } from './player-wiring.js';
 import {
   createTimelineState,
+  pickTimeline,
   findEncodeAnchor,
   mergeTimelineEntries,
   findSeekTarget,
@@ -792,6 +795,8 @@ type SeekRoleConsumer = Pick<SeekRoleCandidate, 'beginPage' | 'acceptPage' | 'be
 type SeekRoleFailure = ConstructorParameters<typeof SeekRoleRetrieval>[0]['onFailure'];
 
 interface MseSeekAttempt {
+  readonly timelineRecord: TimelineRecord;
+  readonly roleTimelines: ReadonlyMap<SeekRole, TimelineRecord>;
   readonly failReturn: (error: Error) => void;
   readonly epoch: object;
   readonly connection: MoqtConnection;
@@ -816,6 +821,17 @@ interface MseSeekAttempt {
 }
 
 
+interface TimelineRecord {
+  // Payload cancellation clears metadata without discarding request ownership.
+  state: TimelineState | null;
+  source: { connection: MoqtConnection; trackName: string; namespace: readonly string[];
+    wireFormat: CatalogManager['wireFormat']; join?: () => void } | null;
+  requestId: bigint | null;
+  payloadFailure: string | null;
+}
+/** One role's timeline as a seek is admitted with it; the state keeps the coverage read then. */
+type SeekIndex = { readonly record: TimelineRecord; readonly source: NonNullable<TimelineRecord['source']>; readonly timeline: TimelineState };
+
 interface LocSeekAttempt {
   readonly failReturn: (error: Error) => void;
   readonly epoch: object;
@@ -825,7 +841,8 @@ interface LocSeekAttempt {
   readonly preparingRetrievals: Set<SeekRoleRetrieval>;
   initialDispatcher: CommandDispatcher | null;
   readonly connection: MoqtConnection;
-  readonly timelineSource: object;
+  readonly timelineRecord: TimelineRecord;
+  readonly roleTimelines: ReadonlyMap<SeekRole, TimelineRecord>;
   readonly playback: LocSeekPlayback;
   readonly retrievals: Map<'video' | 'audio', SeekRoleRetrieval>;
   readonly bridges: Set<SeekRoleBridgeOwner>;
@@ -1087,6 +1104,7 @@ export class MoqtPlayer {
   private framesDropped = 0;
   private hasMeasuredNativeVideoDrops = false;
   private frameDenominator = 0;
+  private totalVideoFrames: number | undefined;
   // Weak keys prevent restored owners being counted twice without retaining retired outputs.
   private sampleFrameCounts(part: (Pick<VideoRendererLike, 'lateFramesDiscarded'>
     & Partial<Pick<PlaybackPipeline, 'objectsDiscardedBeforeDecodeByReason' | 'staleObjectsDiscardedFromSkippedGroups' | 'keyframesSubmitted'>>
@@ -1103,8 +1121,11 @@ export class MoqtPlayer {
           ['treated as a replay', 'stale group', 'track superseded', 'decoder reset'].includes(reason) ? sum : sum + count, 0);
       const denominator = nativeDrops !== undefined || nativeTotal !== undefined ? nativeTotal ?? 0 : drops - lateDrops;
       const previous = this.sampledFrameCounts.get(part) ?? [0, 0];
+      const added = Math.max(0, denominator - previous[1]);
       this.framesDropped += Math.max(0, drops - previous[0]);
-      this.frameDenominator += Math.max(0, denominator - previous[1]);
+      this.frameDenominator += added;
+      // A measured native total is this part's whole denominator.
+      if (nativeTotal !== undefined) this.totalVideoFrames = (this.totalVideoFrames ?? 0) + added;
       this.sampledFrameCounts.set(part, [Math.max(drops, previous[0]), Math.max(denominator, previous[1])]);
     } catch { /* Optional counters cannot interrupt playback or stats reads. */ }
   }
@@ -1787,10 +1808,31 @@ export class MoqtPlayer {
   /** One initial retrieval and its completed/abandoned fence per issued owner. */
   private readonly warmMediaOwners = new Map<object, WarmMediaOwner>();
 
-  private recordDeliveredObject(obj: { kind: MoqtObject['kind']; trackAlias: bigint; groupId: bigint; objectId: bigint }, pipeline?: PlaybackPipeline): void {
+  /** The original live startup subscription whose join the stats report: the playback inputs it registered under,
+   * its accepted Largest Group, and the Group of the first independent Object playback admitted from it.
+   * Provisional until the first frame takes it. Unset only before that subscription registers, so no later
+   * subscription can hold or revive it. */
+  private startupJoin?: { readonly subscription: object; readonly requestId: bigint; readonly history: boolean;
+    readonly inputs: object | undefined; largest?: bigint | null; first?: bigint } | null;
+
+  /** The Group decoding started from, if that subscription is still active and playback was not reset since it registered. */
+  private takeStartupJoin(): NonNullable<TTFFBreakdown['startupJoin']> | null {
+    const join = this.startupJoin;
+    this.startupJoin = null;
+    if (!join || join.first === undefined || join.inputs !== this.subscriptionManager?.mediaInputGeneration
+        || this.activeSubscriptions.get(join.requestId) !== join.subscription) return null;
+    if (!join.history || join.largest === null) return 'next-group';
+    // Live delivery starts after Largest, so only history can supply an independent Object in its Group.
+    return join.largest === undefined ? null : join.first <= join.largest ? 'current-group' : 'next-group-fallback';
+  }
+
+  /** `independent`: decoding can start at this Object. The media-element gates admit video only from a sync Object (LOCMAF by its sync flag, CMAF by group position). */
+  private recordDeliveredObject(obj: { kind: MoqtObject['kind']; trackAlias: bigint; groupId: bigint; objectId: bigint }, pipeline?: PlaybackPipeline, independent = true): void {
     if (obj.kind !== 'data') return;
     const sub = this.deliverySubscriptions.get(BigInt(obj.trackAlias));
     if (!sub) return;
+    const join = this.startupJoin;
+    if (independent && join?.subscription === sub && join.first === undefined) join.first = BigInt(obj.groupId);
     if (pipeline) this.pipelineSubscriptions.set(pipeline, sub);
     const previous = this.deliveredLocations.get(sub);
     const location = { group: BigInt(obj.groupId), object: BigInt(obj.objectId) };
@@ -1820,13 +1862,19 @@ export class MoqtPlayer {
     }
   }
 
-  private armWarmMediaOwner(connection: MoqtConnection, requestId: bigint, prefixStart?: { group: bigint; object: bigint }): WarmMediaOwner | null {
+  private armWarmMediaOwner(connection: MoqtConnection, requestId: bigint, prefixStart?: { group: bigint; object: bigint }, deferHead = false): WarmMediaOwner | null {
     const subscription = this.activeSubscriptions.get(requestId);
     if (!subscription) return null;
     const owner: WarmMediaOwner = { connection, requestId, subscription, registration: null, head: null, prefixFetch: null,
       ...(prefixStart ? { prefixStart: { ...prefixStart } } : {}) };
     if (subscription.trackAlias !== null) owner.registration = this.subscriptionManager?.captureRoute(subscription.trackAlias) ?? null;
     this.warmMediaOwners.set(subscription, owner);
+    if (!deferHead) this.startWarmMediaOwner(owner);
+    return owner;
+  }
+
+  private startWarmMediaOwner(owner: WarmMediaOwner): void {
+    const { prefixStart } = owner;
     const head = new WarmStartHead<WarmMediaRoute>({
       clock: this.clock,
       ...(prefixStart ? { prefixStart, maxObjects: 400,
@@ -1861,7 +1909,6 @@ export class MoqtPlayer {
     });
     owner.head = head;
     if (!this.warmMediaOwnerCurrent(owner)) head.retire();
-    return owner;
   }
 
   /** Retire only the bounded history request; its live subscription stays usable. */
@@ -2417,17 +2464,42 @@ export class MoqtPlayer {
    */
   private readonly droppedFetchStreams = new Set<bigint>();
 
-  /**
-   * Media timeline state — populated when catalog contains a mediatimeline track.
-   * Enables seek() via PTS→location lookup.
-   * @see draft-ietf-moq-msf-00 §7 (Media Timeline track)
-   */
-  private timelineState: TimelineState | null = null;
+  private readonly timelines = new Map<string, TimelineRecord>();
+  private roleTimeline: { video: TimelineRecord | null; audio: TimelineRecord | null } = { video: null, audio: null };
 
-  /**
-   * Request ID of the timeline subscription (to exclude from seek REQUEST_UPDATE).
-   */
-  private timelineRequestId: bigint | null = null;
+  private primaryTimeline(): TimelineRecord | null {
+    return this.roleTimeline.video ?? this.roleTimeline.audio;
+  }
+
+  private timelineFor(name: string, namespace: readonly string[]): TimelineRecord | null {
+    const catalog = this._catalogState;
+    const track = catalog && pickTimeline(catalog, name, namespace, namespaceFields(this.config.namespace),
+      candidate => this.catalogTrackAllowed(candidate, catalog));
+    const record = track ? this.timelines.get(this.initKey(track)) : undefined;
+    // A request GOAWAY clears the request, not the entries already loaded on this connection.
+    return record?.state && record.source?.connection === this.connection ? record : null;
+  }
+
+  private ownsTimeline(record: TimelineRecord | null | undefined): boolean {
+    const source = record?.source;
+    return !!source && source.connection === this.connection
+      && this.timelines.get(identityKey(source.namespace, source.trackName)) === record;
+  }
+
+  private timelineForRequest(requestId: bigint): TimelineRecord | null {
+    for (const record of this.timelines.values()) {
+      if (record.requestId === requestId) return record;
+    }
+    return null;
+  }
+
+  private timelineForAlias(alias: bigint): TimelineRecord | null {
+    for (const record of this.timelines.values()) {
+      const subscription = record.requestId === null ? undefined : this.activeSubscriptions.get(record.requestId);
+      if (subscription?.trackAlias === alias) return record;
+    }
+    return null;
+  }
 
   /** TextEncoder for namespace/name byte encoding. */
   private readonly enc = new TextEncoder();
@@ -2559,6 +2631,17 @@ export class MoqtPlayer {
 
   /** Accepted/adopted output identities, independent of startup selectors. */
   get selection(): MediaSelectionSnapshot { return this._selection; }
+
+  /** Whether the current session uses a declared timeline covering its selected/adopted
+   * video track. Does not require entries or a mapped position; covers video today. */
+  get hasApplicableMediaTimeline(): boolean {
+    const video = this._selection.video, source = this.roleTimeline.video?.source;
+    const declared = source && this._catalogState?.tracks.find(track => track.packaging === 'mediatimeline'
+      && track.name === source.trackName && sameNamespaceFields(trackNamespaceFields(track, this.config.namespace), source.namespace));
+    return !this._destroyed && !this.config.disableVideo && !!video && !!declared
+      && source?.connection === this.connection && this.trackDependsOn(declared, video.name, video.namespaceFields)
+      && this.timelineFor(video.name, video.namespaceFields) !== null;
+  }
 
   /** Canonical raw reference; audio is preferred while it is established. */
   get mediaTimelineReference(): MediaTimelineReference | null {
@@ -2770,7 +2853,8 @@ export class MoqtPlayer {
     this.livenessMonitor?.clear();
     this.deliverySubscriptions.clear(); this.receivingMediaOwners.clear();
     this.initTrackRequestIds.clear(); this.initSegmentByTrack.clear();
-    this.timelineState = null; this.timelineSource = null;
+    for (const record of this.timelines.values()) { record.state = null; record.source = null; }
+    this.livePosition = new LivePosition();
     this.installedDecoderConfigurations.clear(); this.preparedDecoderConfigurations.clear(); this.decoderConfigurationCommands.clear();
     const dispatcher = this.commandDispatcher, assembler = this.cmafAssembler, source = this.mediaSource;
     // Invalidate old asynchronous retypes before destroying their resources.
@@ -2849,8 +2933,9 @@ export class MoqtPlayer {
       videoAlternatives: eligibleVideos.map(track => ({ name: track.name, namespaceFields: trackNamespaceFields(track, this.config.namespace) })),
       audioChoices: this.config.disableAudio ? [] : available?.audio.flatMap(set => set.tracks).sort((a, b) => a.catalogIndex - b.catalogIndex).map(item => item.id) ?? [],
       autoQuality: this.qualityController?.isAutoQuality ?? this.config.autoQuality !== false });
-    if (!force && JSON.stringify(previous) === JSON.stringify(next)) return;
+    if (!force && JSON.stringify(previous) === JSON.stringify(next)) { this.subscribeTimelinesAfterChange(); return; }
     this._selection = copyMediaSelection({ ...next, revision: previous.revision + 1 });
+    this.subscribeTimelinesAfterChange();
     // Readback is authoritative before callbacks; listener failures cannot undo adoption.
     try {
       this.emitter.emitIsolated('selection_changed', { type: 'selection_changed', selection: this._selection,
@@ -2984,7 +3069,8 @@ export class MoqtPlayer {
    * @see draft-ietf-moq-msf-00 §7 (Media Timeline for live DVR extent)
    */
   get duration(): number | undefined {
-    return this.timelineState ? getTimelineDuration(this.timelineState) : undefined;
+    const timeline = this.primaryTimeline()?.state;
+    return timeline ? getTimelineDuration(timeline) : undefined;
   }
 
   /**
@@ -3540,7 +3626,9 @@ export class MoqtPlayer {
       this.discardMediaInput(input, 'track superseded'); return;
     }
     const pipeline = mediaType === 'video' ? this.videoPipeline : this.audioPipeline;
-    if (pipeline) this.recordDeliveredObject(frame, pipeline);
+    if (pipeline) this.recordDeliveredObject(frame, pipeline,
+      mediaType !== 'video' || this.independentFrameEntry({ obj: frame, headers, ...(samples ? { samples } : {}) }));
+    if (this.roleTimeline.video?.state && pipeline && mediaType === 'video' && frame.kind === 'data') this.noteLiveFrame(_trackName, frame, headers, samples);
     if (!pipeline) this.discardMediaInput(input, 'not attached');
     else if (samples && frame.kind === 'data') pipeline.pushSampleObject(frame, samples, input, {
       ...(delivery?.backfill ? { backfill: true } : {}), allowIndependentGap: samples[0]?.chunk.type === 'key',
@@ -4460,6 +4548,7 @@ export class MoqtPlayer {
     for (const entry of keyframeIdx > 0 ? staged.slice(0, keyframeIdx) : []) this.discardMediaInput(entry.input, 'awaiting keyframe');
     for (const { obj: stagedObj, headers: stagedHeaders, samples, input } of toFlush) {
       if (this.videoPipeline) this.recordDeliveredObject(stagedObj, this.videoPipeline);
+      if (this.roleTimeline.video?.state && stagedObj.kind === 'data') this.noteLiveFrame(sw.newTrackName, stagedObj, stagedHeaders, samples);
       if (!this.videoPipeline) this.discardMediaInput(input, 'not attached');
       else if (samples && stagedObj.kind === 'data') this.videoPipeline.pushSampleObject(stagedObj, samples, input, { allowIndependentGap: samples[0]?.chunk.type === 'key' });
       else if (input) this.videoPipeline.pushObject(stagedObj, stagedHeaders, input);
@@ -4893,8 +4982,9 @@ export class MoqtPlayer {
     if (this.keyedCmafIdentity && sourceKey === undefined) {
       this.discardMediaInput(input, 'route retired'); return;
     }
+    const reportPosition = mediaType === 'video' && (this.roleTimeline.video?.state ?? null) !== null;
     const collectTimeline = mediaType === 'audio' ? this.collectAudioTimeline : this.collectVideoTimeline;
-    if (!collectTimeline && lagOwner === undefined && encode === undefined) {
+    if (!collectTimeline && !reportPosition && lagOwner === undefined && encode === undefined) {
       if (objectId !== undefined) assembler?.push(mediaType, trackName, groupId, payload, input, undefined, sourceKey, objectId);
       else if (sourceKey !== undefined) assembler?.push(mediaType, trackName, groupId, payload, input, undefined, sourceKey);
       else if (input === undefined) assembler?.push(mediaType, trackName, groupId, payload);
@@ -4904,8 +4994,8 @@ export class MoqtPlayer {
     const conn = this.connection;
     const source = this.mediaSource;
     const selected = this._selection[mediaType];
-    const owned = [...this.activeSubscriptions.values()].find(sub => sub.mediaType === mediaType && sub.trackAlias !== null
-      && sub.trackName === selected?.name && sameNamespaceFields(sub.namespace ?? namespaceFields(this.config.namespace), selected.namespaceFields));
+    const owned = collectTimeline ? [...this.activeSubscriptions.values()].find(sub => sub.mediaType === mediaType && sub.trackAlias !== null
+      && sub.trackName === selected?.name && sameNamespaceFields(sub.namespace ?? namespaceFields(this.config.namespace), selected.namespaceFields)) : undefined;
     const route = owned?.trackAlias === null || owned?.trackAlias === undefined ? null : this.subscriptionManager?.captureRoute(owned.trackAlias);
     const receipt = objectId !== undefined ? assembler?.push(mediaType, trackName, groupId, payload, input, true, sourceKey, objectId)
       : sourceKey === undefined ? assembler?.push(mediaType, trackName, groupId, payload, input, true)
@@ -4914,6 +5004,10 @@ export class MoqtPlayer {
         && this.cmafAssembler === assembler && route?.() && [...this.activeSubscriptions.values()].includes(owned!)
         && (sourceKey === undefined || selected !== null && sourceKey === identityKey(selected.namespaceFields, selected.name))) {
       this.noteMediaTimeline(mediaType, receipt.sourcePresentationTimeUs, 'media-time');
+    }
+    if (reportPosition && assembler && source && !this.cmafHoldingForAttach
+        && this.cmafAssembler === assembler && this.mediaSource === source) {
+      try { this.livePosition.appended(assembler, source, receipt); } catch { /* Reporting cannot fail delivery. */ }
     }
     if (lagOwner) this.recordCmafDeliveryReceipt(lagOwner, receipt);
     if (encode && assembler && source) this.noteVideoPresentationCandidate(encode, receipt, assembler, source);
@@ -5014,6 +5108,7 @@ export class MoqtPlayer {
         frame: this.usedFramePlayback, videoFrame: this.usedVideoFramePlayback,
         mediaElement: this.usedMediaElementPlayback, videoDrops: this.usedVideoFramePlayback || this.hasMeasuredNativeVideoDrops },
       ...(this.keyframesSubmitted !== undefined ? { keyframesSubmitted: this.keyframesSubmitted } : {}),
+      ...(this.totalVideoFrames !== undefined ? { totalVideoFrames: this.totalVideoFrames } : {}),
       ...(pipelineJitter.length ? { pipelineJitter } : {}),
       ...(Object.keys(this.videoPlayout).length ? { videoPlayout: { ...this.videoPlayout } } : {}),
       ...(Object.keys(this.audioPlayout).length ? { audioPlayout: { ...this.audioPlayout } } : {}),
@@ -5269,13 +5364,14 @@ export class MoqtPlayer {
           this.discardMediaInput(input, deliveryState === PlayerState.PAUSED ? 'paused' : 'route retired'); return;
         }
       }
-      if (pipeline) this.recordDeliveredObject(obj, pipeline);
+      if (pipeline) this.recordDeliveredObject(obj, pipeline, mediaType !== 'video' || this.independentFrameEntry({ obj, headers }));
       if (pipeline && (mediaType === 'video' || mediaType === 'audio') && obj.kind === 'data'
           && !delivery?.backfill && !delivery?.fetched && headers.captureTimestamp !== undefined) {
         const record = this.livePlaybackRecord(), previous = record?.newest.get(mediaType);
         if (record && (previous === undefined || headers.captureTimestamp > previous)) record.newest.set(mediaType, headers.captureTimestamp);
       }
       if (mediaType === 'audio' && !delivery?.backfill && !delivery?.fetched) this.liveAudioObjects.add(obj);
+      if (this.roleTimeline.video?.state && pipeline && mediaType === 'video' && obj.kind === 'data') this.noteLiveFrame(trackName, obj, headers);
       if (!pipeline) this.discardMediaInput(input, 'not attached');
       else if (delivery?.backfill) pipeline.pushObject(obj, headers, input, { backfill: true });
       else if (input) pipeline.pushObject(obj, headers, input);
@@ -5435,28 +5531,32 @@ export class MoqtPlayer {
     this.subscriptionManager.onTimelineObject = (trackName, obj) => {
       if (this.prepareTimelineObject(trackName, obj, this.subscriptionManager!.onTimelineObject!)) return;
       if (obj.kind !== 'data' || !obj.payload) return;
-      if (!this.timelineState) return;
-      const source = this.timelineSource;
-      const subscription = this.timelineRequestId === null ? undefined : this.activeSubscriptions.get(this.timelineRequestId);
+      const record = this.timelineForAlias(BigInt(obj.trackAlias));
+      if (!record?.state) return;
+      const source = record.source;
+      const subscription = record.requestId === null ? undefined : this.activeSubscriptions.get(record.requestId);
       if (!source || source.connection !== this.connection || source.trackName !== trackName
           || !subscription || subscription.trackAlias === null || subscription.trackAlias !== BigInt(obj.trackAlias)
           || subscription.namespace === undefined || !sameNamespaceFields(subscription.namespace, source.namespace)) return;
 
-      const timeline = this.timelineState;
+      const timeline = record.state;
       const prevEntryCount = timeline.entries.length;
       const entries = parseMediaTimeline(obj.payload);
       for (const attempt of [this.preparingLocSeek, this.activeLocSeek]) {
-        if (attempt?.connection === source.connection && attempt.timelineSource === source) attempt.playback.observeTimeline(entries);
+        if (attempt?.connection !== source.connection) continue;
+        // The update dates only the roles this record serves in the attempt.
+        const roles = [...attempt.roleTimelines].flatMap(([role, served]) => served === record ? [role] : []);
+        if (roles.length) attempt.playback.observeTimeline(entries, roles);
       }
       // A failed mapping may retire playback and synchronously invoke public
       // hooks. Do not publish metadata into a replacement source or lifetime.
-      if (this._destroyed || this.isTerminalState() || this.timelineSource !== source || this.timelineState !== timeline
-          || this.connection !== source.connection || this.activeSubscriptions.get(this.timelineRequestId!) !== subscription) return;
+      if (this._destroyed || this.isTerminalState() || !this.ownsTimeline(record) || record.source !== source || record.state !== timeline
+          || this.connection !== source.connection || this.activeSubscriptions.get(record.requestId!) !== subscription) return;
       const merged = mergeTimelineEntries(timeline, entries);
-      this.timelineState = merged;
+      record.state = merged;
       const current = () => !this._destroyed && !this.isTerminalState()
-        && this.timelineSource === source && this.timelineState === merged && this.connection === source.connection
-        && this.timelineRequestId !== null && this.activeSubscriptions.get(this.timelineRequestId) === subscription;
+        && (this.ownsTimeline(record) && record.source === source) && record.state === merged && this.connection === source.connection
+        && record.requestId !== null && this.activeSubscriptions.get(record.requestId) === subscription;
       for (const attempt of [this.preparingMseSeek, this.activeMseSeek]) {
         if (!current()) return;
         attempt?.pump();
@@ -5475,7 +5575,7 @@ export class MoqtPlayer {
         this.emitter.emit('timeline_loaded', {
           type: 'timeline_loaded',
           trackName,
-          entryCount: this.timelineState.entries.length,
+          entryCount: merged.entries.length,
           ...(duration !== undefined ? { duration } : {}),
         });
       } else {
@@ -5483,11 +5583,14 @@ export class MoqtPlayer {
         this.emitter.emit('timeline_updated', {
           type: 'timeline_updated',
           trackName,
-          entryCount: this.timelineState.entries.length,
+          entryCount: merged.entries.length,
           ...(duration !== undefined ? { duration } : {}),
         });
       }
-      if (duration !== undefined && (prevEntryCount === 0 || duration !== getTimelineDuration(timeline)) && current()) {
+      // A duration already announced for a binding or catalog change is not repeated.
+      if (duration !== undefined && (prevEntryCount === 0 ? duration !== this.lastTimelineDuration : duration !== getTimelineDuration(timeline))
+          && current() && this.primaryTimeline() === record) {
+        this.lastTimelineDuration = duration;
         this.emitter.emit('duration_changed', { type: 'duration_changed', durationMs: duration });
       }
     };
@@ -5775,6 +5878,10 @@ export class MoqtPlayer {
               trackName: track.name, mediaType, trackAlias: null,
             });
             this.pendingMediaSubs.set(reqIdBigInt, { trackName: track.name, mediaType });
+            if (this.startupJoin === undefined && (mediaType === 'video' || !wantVideo)) {
+              this.startupJoin = knownTrackOptions.subscriptionFilter?.type !== 'NextGroupStart' ? null : { subscription: this.activeSubscriptions.get(reqIdBigInt)!,
+                requestId: reqIdBigInt, history: false, inputs: this.subscriptionManager?.mediaInputGeneration };
+            }
             // Authorization may delay this registration until after the catalog
             // arrives. Adopt the registered view before ABR can use its ladder.
             if (mediaType === 'video' && this.catalogSlots.catalogReceived && this._catalogState) {
@@ -5954,7 +6061,7 @@ export class MoqtPlayer {
     if (activeQuality) activeQuality.preparation = null;
     const locActive = this.activeLocSeek, locPreparing = this.preparingLocSeek;
     const locHistory = fromState === PlayerState.PAUSED && (locActive !== null || locPreparing !== null);
-    const locResumeMs = locHistory && locPreparing === null ? this.playbackPositionMs : null;
+    const locResumeMs = locHistory && locPreparing === null ? this.seekPlaybackPositionMs : null;
     const locConnection = this.connection, locSelection = this._selection;
 
     // Playback intent is the player's to declare. The media source may buffer
@@ -6050,7 +6157,7 @@ export class MoqtPlayer {
       }
     } else preparingLoc?.playback.setPlaying(false);
     const pausedLoc = this.activeLocSeek;
-    try { pausedLoc?.playback.setPlaying(false, this.playbackPositionMs); } catch (error) { failures.push(error); }
+    try { pausedLoc?.playback.setPlaying(false, this.seekPlaybackPositionMs); } catch (error) { failures.push(error); }
     for (const owner of pausedLoc?.retrievals.values() ?? []) {
       try { owner.cancel(); } catch (error) { failures.push(error); }
     }
@@ -6133,17 +6240,19 @@ export class MoqtPlayer {
 
     const context = this.getSeekContext();
     if ('error' in context) throw new Error(context.error);
-    const { timeline, mediaSubscriptions } = context;
+    const { mediaSubscriptions } = context;
 
-    // §7: Look up the MOQT location for the target PTS
-    const target = findSeekTarget(timeline, timeMs);
-    if (!target) {
+    // §7: Look up each role's MOQT location for the target PTS; `seeked` reports the primary's
+    const targets = this.seekTargets(context, timeMs), primary = targets?.get('video') ?? targets?.get('audio');
+    if (!targets || !primary) {
       throw new RangeError(`Seek target ${timeMs}ms is before the first timeline sample`);
     }
-
-    this.assertTimelineWindow({ groupId: BigInt(target.groupId), objectId: BigInt(target.objectId) });
+    const target = { groupId: primary.location[0], objectId: primary.location[1] };
+    for (const [role, { location }] of targets) {
+      this.assertTimelineWindow({ groupId: BigInt(location[0]), objectId: BigInt(location[1]) }, undefined, context.roles.get(role)!.record.state);
+    }
     if (this.mediaSource && this.cmafAssembler && this.cmafInitialized) {
-      this.startMseSeek(timeMs, target, context);
+      this.startMseSeek(timeMs, target, targets, context);
       return;
     }
     const selectedTracks = (['video', 'audio'] as const).flatMap(role => {
@@ -6152,7 +6261,7 @@ export class MoqtPlayer {
     });
     if (selectedTracks.length && selectedTracks.every(track => track?.packaging === 'loc'
         || track?.packaging === 'locmaf' && this.locmafFramePath)) {
-      this.startLocSeek(timeMs, target, context);
+      this.startLocSeek(timeMs, targets, context);
       return;
     }
 
@@ -6177,27 +6286,28 @@ export class MoqtPlayer {
     // §9.11.1: "it might still receive Objects outside the new range if the
     // publisher sent them before the update was processed."
     // Pass target groupId so pipelines reject stale in-flight objects.
-    const targetGroupBigInt = BigInt(target.groupId);
+    const targetGroup = (role: SeekRole) => BigInt((targets.get(role) ?? primary).location[0]);
     for (const sub of this.activeSubscriptions.values()) {
       if (sub.trackAlias !== null) this.subscriptionManager?.setMinimumMediaLocation(sub.trackAlias, undefined);
     }
     this.subscriptionManager?.resetMediaConsumer();
     for (const decoder of this.locmafDecoders.values()) decoder.reset();
     this.clearLocmafFrameReaders();
-    this.videoPipeline?.reset(targetGroupBigInt);
-    this.audioPipeline?.reset(targetGroupBigInt);
+    this.videoPipeline?.reset(targetGroup('video'));
+    this.audioPipeline?.reset(targetGroup('audio'));
     this.resetMediaClock();
     this.commandDispatcher?.flush();
 
     // §9.2.2.5: Send REQUEST_UPDATE with AbsoluteStart filter for each
     // active MEDIA subscription (not timeline subscription).
     if (this.connection) {
-      for (const [requestId] of mediaSubscriptions) {
+      for (const [requestId, , role] of mediaSubscriptions) {
+        const [groupId, objectId] = (targets.get(role) ?? primary).location;
         this.connection.requestUpdate(varint(requestId), {
           subscriptionFilter: {
             type: 'AbsoluteStart',
-            startGroup: varint(BigInt(target.groupId)),
-            startObject: varint(BigInt(target.objectId)),
+            startGroup: varint(BigInt(groupId)),
+            startObject: varint(BigInt(objectId)),
           },
         }).catch((err: unknown) => {
           const cause = err instanceof Error ? err : new Error(String(err));
@@ -6206,7 +6316,7 @@ export class MoqtPlayer {
           this.emitError(createPlayerError(
             'degraded', 'connection', PlayerErrorCode.SEEK_FAILED,
             `Seek REQUEST_UPDATE failed: ${cause.message}`,
-            { cause, context: { requestId, timeMs, groupId: target.groupId } },
+            { cause, context: { requestId, timeMs, groupId } },
           ));
         });
       }
@@ -9366,7 +9476,6 @@ export class MoqtPlayer {
   private readonly preparedCatalogs = new WeakSet<MoqtObject>();
   private readonly preparingCatalogFetches = new Set<bigint>();
   private readonly poisonedCatalogs = new WeakSet<CatalogSlots>();
-  private timelinePayloadFailure: string | null = null;
 
   private msfSource(conn: MoqtConnection): MsfPayloadSource {
     let source = this.msfSources.get(conn);
@@ -9378,7 +9487,8 @@ export class MoqtPlayer {
           && !(conn === this.connection && this.activeSubscriptions.has(id))
           : slots.bootstrapFetch?.reqId !== id && slots.catalogRecovery?.fetch?.reqId !== id
           && !(conn === this.connection && this.pendingCatalogFetches.has(id))) return;
-        if (subscription && conn === this.connection && this.activeSubscriptions.get(id)?.mediaType === 'mediatimeline') this.timelineState = null;
+        const record = this.timelineForRequest(id);
+        if (subscription && conn === this.connection && this.activeSubscriptions.get(id)?.mediaType === 'mediatimeline' && record) record.state = null;
         void (subscription ? conn.unsubscribe(varint(id)) : conn.fetchCancel(varint(id))).catch(() => {});
       }, this.config.connectionTimeoutMs);
       this.msfSources.set(conn, source);
@@ -9395,11 +9505,12 @@ export class MoqtPlayer {
     const conn = this.msfObjects.get(obj.payload) ?? this.connection;
     const subscription = [...this.activeSubscriptions.values()].find(s => s.trackAlias === BigInt(obj.trackAlias));
     if (!conn || !subscription) return true;
+    const record = this.timelineForAlias(BigInt(obj.trackAlias));
     this.msfQueue(subscription).run(() => this.readMsfObject(obj, false), payload => {
       this.msfSource(conn).copy(obj.payload, payload); this.msfObjects.set(payload, conn);
       const prepared = { ...obj, payload }; this.preparedCatalogs.add(prepared); receive(trackName, prepared);
     }, error => {
-      if (subscription.mediaType === 'mediatimeline') this.timelinePayloadFailure = error.message;
+      if (subscription.mediaType === 'mediatimeline' && record) record.payloadFailure = error.message;
       this.log.warn('Timeline "%s": %s', trackName, error.message);
     }, () => !this._destroyed && !this.isTerminalState() && this.connection === conn
       && [...this.activeSubscriptions.values()].includes(subscription));
@@ -10655,7 +10766,7 @@ export class MoqtPlayer {
       catch (err) { if (!failed) { failed = true; cause = err; } }
     };
     if (error.source === 'connection') {
-      this.timelineSource = null;
+      for (const record of this.timelines.values()) record.source = null;
       attempt(() => this.retireMseSeek(this.preparingMseSeek)); attempt(() => this.retireMseSeek(this.activeMseSeek));
       attempt(() => this.retireLocSeek(this.preparingLocSeek)); attempt(() => this.retireLocSeek(this.activeLocSeek));
       if (this.connection) { attempt(() => this.retireInitWaiters(this.connection!)); attempt(() => this.purgePendingForConnection(this.connection!)); }
@@ -11615,7 +11726,7 @@ export class MoqtPlayer {
         this.connection = null;
       }
       this.activeSubscriptions.clear();
-      this.timelineSource = null;
+      for (const record of this.timelines.values()) record.source = null;
       if (this.stateMachine.state !== PlayerState.ENDED) {
         this.transitionState(PlayerState.ENDED);
       }
@@ -11714,6 +11825,9 @@ export class MoqtPlayer {
   private applyState(to: PlayerStateValue): PlayerStateValue {
     const from = this.stateMachine.state;
     this.stateMachine.transition(to);
+    if (from === PlayerState.PLAYING && to !== from) {
+      try { this.readLivePosition(); } catch { /* Reporting cannot interrupt a transition. */ }
+    }
     return from;
   }
 
@@ -12107,7 +12221,9 @@ export class MoqtPlayer {
         if (this._destroyed && !failedConnections.has(conn)) return;
         if (conn === this.connection) { this.pendingConnectionClose?.resolve(); this.pendingConnectionClose = null; }
         // Withdraw timeline authority before cancellation invokes application code.
-        if (this.timelineSource?.connection === conn) this.timelineSource = null;
+        for (const record of this.timelines.values()) {
+          if (record.source?.connection === conn) record.source = null;
+        }
         let seekCleanupFailed = false;
         const retire = (run: () => void) => {
           try { run(); } catch { seekCleanupFailed = true; }
@@ -13167,9 +13283,8 @@ export class MoqtPlayer {
       // The PARSED catalog is left intact — tracks, codecs and selection stay
       // valid; only the dead route and its retrieval machinery go.
     }
-    if (this.timelineRequestId === requestId) {
-      this.timelineRequestId = null;
-    }
+    const timeline = this.timelineForRequest(requestId);
+    if (timeline) timeline.requestId = null;
     this.emitter.emit('request_goaway', {
       type: 'request_goaway',
       requestId,
@@ -13404,6 +13519,12 @@ export class MoqtPlayer {
       this.retireMediaSubscription(BigInt(msg.requestId), conn);
       return;
     }
+    const timeline = msg.type === 'REQUEST_ERROR' ? this.timelineForRequest(BigInt(msg.requestId)) : null;
+    if (msg.type === 'REQUEST_ERROR' && timeline && this.pendingMediaSubs.has(BigInt(msg.requestId))) {
+      const source = timeline.source; timeline.source = null;
+      if (source) this.removeTimeline(identityKey(source.namespace, source.trackName), timeline);
+      if (this._destroyed || this.connection !== conn || this.isTerminalState()) return;
+    }
     const completedSub = msg.type === 'PUBLISH_DONE'
       ? this.activeSubscriptions.get(BigInt(msg.requestId)) : undefined;
     const completedTrack = completedSub === undefined ? undefined : this.catalogTrackFor(
@@ -13499,9 +13620,12 @@ export class MoqtPlayer {
         this.reconsiderMseTrackEnds();
         this._mediaSubsOk++;
         const subscription = this.activeSubscriptions.get(requestId);
+        if (subscription && this.startupJoin?.subscription === subscription) this.startupJoin.largest = largest && largest.group;
         const owner = subscription && this.warmMediaOwners.get(subscription);
         if (owner?.connection === conn && subscription?.trackAlias !== null && subscription?.trackAlias !== undefined) {
           owner.registration = this.subscriptionManager?.captureRoute(subscription.trackAlias) ?? null;
+          // d14 starts its bounded prefix window at acceptance, not SUBSCRIBE emission.
+          if (!owner.head) this.startWarmMediaOwner(owner);
           owner.head?.acceptLargest(largest);
           if (owner.prefixStart && !isDraft22(conn.draftVersion) && largest
               && largest.group >= owner.prefixStart.group) this.requestWarmRange(owner, _trackName);
@@ -13764,6 +13888,10 @@ export class MoqtPlayer {
       onMediaAliasBound: (requestId, alias) => {
         const sub = this.activeSubscriptions.get(requestId);
         if (sub) this.deliverySubscriptions.set(alias, sub);
+        if (conn.draftVersion === 14 && sub) void this.warmMediaOwners.get(sub)?.join?.();
+        // d14 §9.16.2 permits joining only after SUBSCRIBE_OK.
+        const timeline = this.timelineForRequest(requestId);
+        if (conn.draftVersion === 14 && timeline?.source?.connection === conn) timeline.source.join?.();
         // The current session has bound this alias, so it is no longer a
         // retired session's route — whatever that session still sends on it
         // belongs to nobody.
@@ -14167,7 +14295,7 @@ export class MoqtPlayer {
       onAttached: () => this.handleCmafMediaSourceAttached(),
       onFirstFrame: () => {
         if (!ownsCommands()) return;
-        this._stats.recordFirstFrameRendered();
+        this._stats.recordFirstFrameRendered(this.takeStartupJoin());
         this.fulfillCmafBootstrapDeadline('cmaf_first_frame');
         this.log.info('First frame rendered');
         this.emitter.emit('first_frame', { type: 'first_frame' });
@@ -14359,6 +14487,13 @@ export class MoqtPlayer {
       },
       onFrameRendered: (_captureTimestampUs, _actualRenderUs) => {
         if (!ownsCommands()) return;
+        if (this.roleTimeline.video?.state && this.stateMachine.state === PlayerState.PLAYING) {
+          try {
+            // The renderer has committed its presentation record before this callback.
+            // Retain each mapped draw even when no application reads the clock.
+            if (owningDispatcher && owningDispatcher === this.videoCommandDispatcher()) this.readLivePosition();
+          } catch { /* Reporting cannot interrupt render statistics or recovery. */ }
+        }
         this._stats.recordFrameRendered();
         if (this.videoRecoveryActive) {
           // Pipeline reset(minFreshGroup) rejects stale in-flight objects,
@@ -14630,6 +14765,7 @@ export class MoqtPlayer {
     this.cmafHoldingForAttach = false;
     this.retireVideoMeasurement();
     this.cmafAssembler?.reset();
+    this.livePosition.resetElement();
     for (const mt of ['video', 'audio'] as const) {
       const bytes = this.runningInitBytes(mt);
       if (bytes) this.cmafAssembler?.setInitSegment?.(mt, bytes);
@@ -14956,6 +15092,7 @@ export class MoqtPlayer {
     const live = (): boolean => current() && !this._destroyed && !this.isTerminalState()
       && this.subscriptionManager !== null && this.connection === conn && this.bootstrapGeneration === gen && this.catalogPlaybackEpoch === epoch;
     if (!conn || !live()) return;
+    this.timelineConnection = null;
     if (!recovery) {
       this._mediaSubsExpected = 0;
       this._mediaSubsOk = 0;
@@ -15092,7 +15229,13 @@ export class MoqtPlayer {
           void this.handleTrackStarvation({ requestId: reqIdBigInt, trackAlias: mediaType === 'video' ? -1n : -2n,
             trackName: name, mediaType }, 0, 0, undefined, nsFields);
         }
-        if (warmStart) warmOwner = this.armWarmMediaOwner(connAtSubscribe, reqIdBigInt);
+        if (warmStart) warmOwner = this.armWarmMediaOwner(connAtSubscribe, reqIdBigInt, undefined, conn.draftVersion === 14);
+        // Only the original startup subscription can decide the reported join: video, or audio when no video
+        // is selected. A catalog replacement or any later subscription never creates or replaces the record.
+        if (this.startupJoin === undefined && !recovery && (mediaType === 'video' || !selected.video)) {
+          this.startupJoin = !warmStart && mediaOptions.subscriptionFilter?.type !== 'NextGroupStart' ? null
+            : { subscription, requestId: reqIdBigInt, history: warmStart, inputs: this.subscriptionManager?.mediaInputGeneration };
+        }
         if (!live() || this.activeSubscriptions.get(reqIdBigInt) !== subscription) throw new Error('Media subscription retired before emission');
         if (warmFill) this.registerMediaFetch(reqIdBigInt, {
           trackName: name, mediaType, subscriptionRequestId: reqIdBigInt, trackAlias: null, warmStart: true,
@@ -15129,13 +15272,20 @@ export class MoqtPlayer {
         // The fill stream carries the SUBSCRIBE's Request ID: route it under
         // that ID like a warm-start joining FETCH (parked until the alias binds).
         this.log.info('[warm-start] fill requested on subscribe %s for %s "%s"', reqIdBigInt, mediaType, name);
-      } else if (warmStart) {
-        // §9.16.2 / §10.12.2: a Joining Fetch may reference a PENDING
-        // subscription, so this is issued immediately after SUBSCRIBE without
-        // awaiting SUBSCRIBE_OK. Registering the fetch under the LIVE track's
+      }
+      let joined = false;
+      const join = async (): Promise<void> => {
+        // d16 §9.16.2 / d18 §10.12.2 allow a pending subscription;
+        // d14 waits for acceptance and retains this exact subscription owner.
+        // Registering the fetch under the LIVE track's
         // alias routes its objects through the same pipeline as live delivery
         // (onDataStream → fetchStreamAliases → onObject remap). Failure here
         // is never fatal — playback continues live-only from the next group.
+        if (conn.draftVersion === 14) {
+          if (joined || !live() || !warmOwner || !this.warmMediaOwnerCurrent(warmOwner)
+              || warmOwner.subscription.trackAlias === null) return;
+          joined = true;
+        }
         try {
           const connAtCall = conn;
           // Pre-send ownership: register inside `onRequestId` (invoked by the
@@ -15190,6 +15340,12 @@ export class MoqtPlayer {
           this.log.warn('[warm-start] joining FETCH failed for "%s" — continuing live-only: %s',
             name, err instanceof Error ? err.message : String(err));
         }
+      };
+      if (warmStart && !warmFill) {
+        if (conn.draftVersion === 14) {
+          const owner = warmOwner as WarmMediaOwner | null; // Assigned by pre-send registration.
+          if (owner) { owner.join = join; void join(); }
+        } else await join();
       }
 
       if (!live()) return;
@@ -15203,46 +15359,16 @@ export class MoqtPlayer {
     }));
     if (!live()) return;
 
-    // ── Auto-subscribe to mediatimeline track (§7.2) ──────────────
-    // §7: A mediatimeline track provides PTS→location mapping for seek.
-    // §7.2: MUST have depends, mimeType "application/json".
+    this.timelineConnection = conn;
+    this.timelines.clear();
+    await this.reconcileTimelines(true);
+    if (!live()) return;
+
     const selectedIdentities = new Set([selected.video, selected.audio]
       .filter((track): track is CatalogTrack => track !== undefined).map(track => this.initKey(track)));
     const dependsOnSelected = (track: CatalogTrack): boolean => this.catalogTrackAllowed(track, catalog) && (catalog.msfDraft === 'draft-02'
       ? resolveTrackDependencies(track, catalog.tracks, catalog).some(t => selectedIdentities.has(this.initKey(t)))
       : track.depends?.some(name => selectedIdentities.has(this.initKey(track, name as string))) === true);
-    const timelineTrack = catalog.tracks.find(
-      (t: CatalogTrack) => t.packaging === 'mediatimeline' && dependsOnSelected(t),
-    );
-    if (timelineTrack && this.connection && this.subscriptionManager) {
-      this.timelinePayloadFailure = null;
-      this.timelineState = createTimelineState(timelineTrack, catalog, namespaceFields(this.config.namespace));
-      this.timelineSource = null;
-      const timelineConnection = this.connection;
-      const timelineWireFormat = this.catalogSlots.catalogManager?.wireFormat ?? (catalog.msfDraft === 'draft-02' ? 'msf-02' : null);
-      let registration: NonNullable<MoqtPlayer['timelineSource']> | null = null;
-
-      const nsBytes = trackNamespaceFields(timelineTrack, this.config.namespace).map(field => this.enc.encode(field));
-      const nameBytes = this.enc.encode(timelineTrack.name);
-      // §9.10 + pre-send ownership: registration (incl. pendingMediaSubs for
-      // the SUBSCRIBE_OK alias remap) happens inside onRequestId.
-      const reqIdBigInt = await this.subscribeAuxTrackOwned(nsBytes, nameBytes, subscribeOptions, {
-        trackName: timelineTrack.name, mediaType: 'mediatimeline', packaging: 'mediatimeline',
-      }, (id) => {
-        const issued = this.activeSubscriptions.get(id);
-        if (issued?.namespace === undefined) throw new Error('Timeline request has no issued namespace');
-        this.timelineRequestId = id;
-        registration = { connection: timelineConnection, trackName: issued.trackName, namespace: [...issued.namespace],
-          wireFormat: timelineWireFormat };
-        this.timelineSource = registration;
-      }, (id) => {
-        if (this.timelineRequestId === id && this.timelineSource === registration) {
-          this.timelineRequestId = null; this.timelineSource = null;
-        }
-      });
-      this.log.info('Subscribe mediatimeline "%s" requestId=%s', timelineTrack.name, reqIdBigInt);
-    }
-
     // ── Auto-subscribe to init tracks (CMSF §3.1) ──────────────
     // Init tracks deliver ftyp+moov initialization segments for CMAF-packaged media.
     // @see draft-ietf-moq-catalogformat-01 §3.2.16 (initTrack field)
@@ -15332,6 +15458,174 @@ export class MoqtPlayer {
       this.log.info('Subscribe LOCMAF event-only track "%s" (role=%s) requestId=%s',
         evtTrack.name, evtTrack.role ?? '(none)', reqIdBigInt);
     }
+  }
+
+  private timelineConnection: MoqtConnection | null = null;
+  private lastTimelineDuration: number | undefined;
+
+  private async reconcileTimelines(initial = false): Promise<void> {
+    const connection = this.connection, catalog = this._catalogState;
+    if (!connection || !catalog || !this.subscriptionManager || this._destroyed || this.isTerminalState()
+        || this.currentMigration?.adopting || this.timelineConnection !== connection
+        || (!initial && this.catalogReselection !== null)) return;
+    const previousVideo = this.roleTimeline.video, previousPrimary = this.primaryTimeline(), previousDuration = this.duration;
+    const wanted = new Map<string, CatalogTrack>();
+    const pick = (name: string, namespace: readonly string[]) => {
+      const track = pickTimeline(catalog, name, namespace, namespaceFields(this.config.namespace),
+        candidate => this.catalogTrackAllowed(candidate, catalog));
+      if (!track) return null;
+      const key = this.initKey(track); wanted.set(key, track); return key;
+    };
+    for (const [key, record] of this.timelines) {
+      const track = catalog.tracks.find(track => track.packaging === 'mediatimeline' && this.initKey(track) === key
+        && this.catalogTrackAllowed(track, catalog));
+      // A cancelled payload has no usable state; catalog metadata cannot revive it.
+      if (record.state) record.state = track
+        ? { ...createTimelineState(track, catalog, namespaceFields(this.config.namespace)), entries: record.state.entries }
+        : { ...record.state, depends: [], coverage: [] };
+    }
+    const roles = { video: null, audio: null } as Record<'video' | 'audio', string | null>;
+    for (const role of ['video', 'audio'] as const) {
+      if (role === 'video' ? this.config.disableVideo : this.config.disableAudio) continue;
+      const adopted = this._selection[role];
+      const planned = role === 'video' ? this.qualityController?.currentVideoTrack : this.qualityController?.currentAudioTrack;
+      const identity = adopted ?? (planned ? { name: planned.name, namespaceFields: trackNamespaceFields(planned, this.config.namespace) } : null);
+      if (identity) roles[role] = pick(identity.name, identity.namespaceFields);
+    }
+    const initIds = new Set(this.initTrackRequestIds.values());
+    for (const [id, sub] of this.activeSubscriptions) {
+      if (!initIds.has(id) && (sub.mediaType === 'video' || sub.mediaType === 'audio') && sub.namespace) pick(sub.trackName, sub.namespace);
+    }
+    const reserved: Array<[string, CatalogTrack, TimelineRecord]> = [];
+    for (const [key, track] of wanted) {
+      if (this.timelines.has(key)) continue;
+      const record = { state: createTimelineState(track, catalog, namespaceFields(this.config.namespace)),
+        source: null, requestId: null, payloadFailure: null };
+      this.timelines.set(key, record); reserved.push([key, track, record]);
+    }
+    // Reserve every key before binding roles or invoking any reentrant observer.
+    this.roleTimeline = { video: roles.video === null ? null : this.timelines.get(roles.video)!,
+      audio: roles.audio === null ? null : this.timelines.get(roles.audio)! };
+    const retained = new Set([this.preparingLocSeek, this.activeLocSeek, this.preparingMseSeek, this.activeMseSeek]
+      .flatMap(attempt => attempt && !attempt.retired ? [...(attempt.roleTimelines?.values() ?? [])] : []));
+    for (const [key, record] of this.timelines) {
+      if (wanted.has(key) || retained.has(record)) continue;
+      this.timelines.delete(key);
+      if (record.requestId !== null) {
+        this.retireMediaSubscription(record.requestId, connection);
+        void connection.unsubscribe(varint(record.requestId)).catch(() => {});
+      }
+    }
+    // A rebuilt set keeps the first-payload announcement; later changes announce here.
+    if (initial) this.lastTimelineDuration = undefined;
+    this.publishTimelineBindings(previousVideo, !initial && (this.duration !== previousDuration || this.primaryLoadedSince(previousPrimary)));
+    await Promise.all(reserved.map(async ([key, track, record]) => {
+      const current = () => !this._destroyed && !this.isTerminalState() && this.connection === connection
+        && this.timelines.get(key) === record;
+      if (!current()) return;
+      try { await this.subscribeTimeline(track, catalog, key, record, current); }
+      catch (error) {
+        if (current()) this.removeTimeline(key, record);
+        if (initial) throw error;
+        this.log.warn('Timeline subscription unavailable: %s', String(error));
+      }
+    }));
+  }
+
+  private publishTimelineBindings(previousVideo: TimelineRecord | null, durationChanged: boolean): void {
+    if (previousVideo !== this.roleTimeline.video) this.livePosition = new LivePosition();
+    const duration = this.duration;
+    if (durationChanged && duration !== undefined && duration !== this.lastTimelineDuration) {
+      this.lastTimelineDuration = duration;
+      // Reserved records still subscribe after an observer fails.
+      try { this.emitter.emitIsolated('duration_changed', { type: 'duration_changed', durationMs: duration }); }
+      catch (error) { try { this.log.warn('Duration observer failed: %s', String(error)); } catch { /* observer failure */ } }
+    }
+  }
+
+  private removeTimeline(key: string, record: TimelineRecord): void {
+    if (this.timelines.get(key) !== record) return;
+    const previousVideo = this.roleTimeline.video, previousPrimary = this.primaryTimeline(), previousDuration = this.duration;
+    this.timelines.delete(key);
+    if (this.roleTimeline.video === record) this.roleTimeline.video = null;
+    if (this.roleTimeline.audio === record) this.roleTimeline.audio = null;
+    this.publishTimelineBindings(previousVideo, this.duration !== previousDuration || this.primaryLoadedSince(previousPrimary));
+  }
+
+  /** A newly bound primary that already holds entries has no first payload left to announce its duration. */
+  private primaryLoadedSince(previous: TimelineRecord | null): boolean {
+    const primary = this.primaryTimeline();
+    return primary !== previous && !!primary?.state?.entries.length;
+  }
+
+  private subscribeTimelinesAfterChange(): void {
+    void this.reconcileTimelines().catch(error => this.log.warn('Timeline reconciliation failed: %s', String(error)));
+  }
+
+  private async subscribeTimeline(timelineTrack: CatalogTrack, catalog: CatalogState, key: string,
+    record: TimelineRecord, owns: () => boolean): Promise<void> {
+    const timelineConnection = this.connection!;
+    const timelineWireFormat = this.catalogSlots.catalogManager?.wireFormat ?? (catalog.msfDraft === 'draft-02' ? 'msf-02' : null);
+    let registration: NonNullable<TimelineRecord['source']> | null = null;
+    const joinTimeline = () => registration?.join?.();
+
+    const nsBytes = trackNamespaceFields(timelineTrack, this.config.namespace).map(field => this.enc.encode(field));
+    const nameBytes = this.enc.encode(timelineTrack.name);
+    // §9.10 + pre-send ownership: registration (incl. pendingMediaSubs for
+    // the SUBSCRIBE_OK alias remap) happens inside onRequestId.
+    const timelineFill = isDraft22(timelineConnection.draftVersion);
+    const timelineOptions = { ...buildSubscribeOptions(this.config), subscriptionFilter: { type: 'LargestObject' as const },
+      ...(timelineFill ? { fill: CURRENT_GROUP_FILL } : {}) };
+    const reqIdBigInt = await this.subscribeAuxTrackOwned(nsBytes, nameBytes, timelineOptions, {
+      trackName: timelineTrack.name, mediaType: 'mediatimeline', packaging: 'mediatimeline',
+    }, (id) => {
+      if (!owns()) throw new Error('Timeline subscription retired before registration');
+      const issued = this.activeSubscriptions.get(id);
+      if (issued?.namespace === undefined) throw new Error('Timeline request has no issued namespace');
+      record.requestId = id;
+      registration = { connection: timelineConnection, trackName: issued.trackName, namespace: [...issued.namespace],
+        wireFormat: timelineWireFormat };
+      record.source = registration;
+      const source = registration;
+      const current = () => !this._destroyed && !this.isTerminalState() && this.connection === timelineConnection
+        && this.timelines.get(key) === record && record.requestId === id && record.source === source && this.activeSubscriptions.get(id) === issued;
+      const fetchInfo = { trackName: issued.trackName, mediaType: 'mediatimeline' as const,
+        subscriptionRequestId: id, trackAlias: null };
+      if (timelineFill) this.registerMediaFetch(id, fetchInfo, timelineConnection);
+      let joined = false;
+      source.join = () => {
+        if (timelineFill || joined || !current()) return;
+        joined = true;
+        // d16 §9.16.2 / d18 §10.12.2: current Group head, in ascending order.
+        let fetchId: bigint | null = null;
+        void timelineConnection.joiningFetch({
+          joiningFetchType: 'relative', joiningRequestId: id, joiningStart: 0n, groupOrder: 'ascending',
+          onRequestId: requestId => {
+            if (!current()) throw new Error('Timeline subscription retired before FETCH emission');
+            fetchId = requestId;
+            this.registerMediaFetch(requestId, fetchInfo, timelineConnection);
+          },
+        }).catch(error => {
+          if (fetchId !== null && this.connection === timelineConnection) this.quarantineFetchRequest(fetchId);
+          this.log.warn('Timeline history unavailable for "%s", continuing live-only: %s', issued.trackName, String(error));
+        });
+      };
+    }, (id) => {
+      if (this.timelines.get(key) === record && record.requestId === id && record.source === registration) {
+        record.requestId = null; record.source = null;
+      }
+    });
+    if (!owns()) {
+      if (reqIdBigInt !== undefined) {
+        this.retireMediaSubscription(reqIdBigInt, timelineConnection);
+        void timelineConnection.unsubscribe(varint(reqIdBigInt)).catch(() => {});
+      }
+      return;
+    }
+    if (reqIdBigInt === undefined) { this.removeTimeline(key, record); return; }
+    // d16/d18 permit joining Pending subscriptions; SUBSCRIBE has now been emitted.
+    if (timelineConnection.draftVersion !== 14) joinTimeline();
+    this.log.info('Subscribe mediatimeline "%s" requestId=%s', timelineTrack.name, reqIdBigInt);
   }
 
   /**
@@ -15545,7 +15839,7 @@ export class MoqtPlayer {
     if (!this.connection || this.connection.session.state === SessionState.CLOSED) return;
 
     const matching = [...this.activeSubscriptions.entries()]
-      .filter(([requestId, sub]) => sub.mediaType === mediaType && requestId !== this.timelineRequestId
+      .filter(([requestId, sub]) => sub.mediaType === mediaType && this.timelineForRequest(requestId) === null
         && !this.terminalMediaSubscriptions.has(sub));
 
     for (const [requestId, sub] of matching) {
@@ -15638,7 +15932,7 @@ export class MoqtPlayer {
       if (this.terminalMediaSubscriptions.has(sub)) continue;
       if (sub.mediaType !== 'video' && sub.mediaType !== 'audio') continue;
       if (sub.trackAlias === null) continue;
-      if (requestId === this.catalogSlots.catalogRequestId || requestId === this.timelineRequestId) continue;
+      if (requestId === this.catalogSlots.catalogRequestId || this.timelineForRequest(requestId) !== null) continue;
       if (initRequestIds.has(requestId)) continue;
       out.push({
         requestId,
@@ -16034,11 +16328,12 @@ export class MoqtPlayer {
   /** Reuse the original selected receipt boundary; never date transformed/replayed input. */
   private captureVideoEncodeObservation(owner: NonNullable<MoqtPlayer['videoPayloadMeasurement']>['owner'],
     location: { groupId: bigint; objectId: bigint }): NonNullable<MoqtPlayer['videoEncodeRecord']> | undefined {
-    const selected = this._selection.video, source = this.timelineSource, timeline = this.timelineState;
-    const request = this.timelineRequestId, catalog = this._catalogState;
+    const record = this.roleTimeline.video;
+    const selected = this._selection.video, source = record?.source, timeline = record?.state;
+    const request = record?.requestId, catalog = this._catalogState;
     const configuration = this.installedCmafInit.get('video');
     const epoch = this.mseOutputEpoch;
-    if (owner.kind !== 'ordinary' || !selected || !source || !timeline || request === null || !catalog
+    if (owner.kind !== 'ordinary' || !selected || !source || !timeline || request == null || !catalog
         || !configuration || configuration.source !== owner.source || !owner.output || !owner.assembler
         || source.connection !== owner.connection || !timeline.isLive
         || (source.wireFormat !== 'msf-00' && source.wireFormat !== 'msf-01' && source.wireFormat !== 'msf-02')) return;
@@ -16062,7 +16357,7 @@ export class MoqtPlayer {
       return video?.isLive === true && video.packaging === 'cmaf' && tracks?.length === 1
         && tracks[0]!.name === source.trackName && tracks[0]!.isLive;
     };
-    const current = () => this.timelineSource === source && this.timelineRequestId === request
+    const current = () => (this.ownsTimeline(record) && record?.source === source) && record?.requestId === request
       && this.activeSubscriptions.get(request) === subscription && !this.terminalMediaSubscriptions.has(subscription)
       && applicableNow() && this.installedCmafInit.get('video') === configuration
       && this.mseOutputEpoch === epoch && !this.retypingMedia.has('video')
@@ -16072,7 +16367,7 @@ export class MoqtPlayer {
     const receivedWallclockMs = Date.now();
     const encodeToReceiptMs = receivedWallclockMs - entry.wallclockTime;
     if (!Number.isFinite(receivedWallclockMs) || !Number.isFinite(encodeToReceiptMs)
-        || this.timelineState !== timeline || !current()) return;
+        || (!this.ownsTimeline(record) || record?.state !== timeline) || !current()) return;
     const observation: VideoEncodeObservation = Object.freeze({
       source: Object.freeze({ name: selected.name, namespaceFields: Object.freeze([...selected.namespaceFields]) }),
       timeline: Object.freeze({ name: source.trackName, namespaceFields: Object.freeze([...source.namespace]) }),
@@ -16082,7 +16377,7 @@ export class MoqtPlayer {
     });
     // State replacement during the second (monotonic) clock also cancels capture.
     // Once committed, ordinary incremental timeline updates do not refresh it.
-    return { observation, current, captured: () => this.timelineState === timeline };
+    return { observation, current, captured: () => (this.ownsTimeline(record) && record?.state === timeline) };
   }
 
   private readVideoEncodeObservation(): VideoEncodeObservation | null {
@@ -16699,20 +16994,49 @@ export class MoqtPlayer {
   private readonly seekFillStreams = new WeakMap<MoqtConnection, Map<bigint, SeekLiveBridge>>();
 
 
-  /** Declaring identity captured from the timeline's issued auxiliary request. */
-  private timelineSource: { connection: MoqtConnection; trackName: string; namespace: readonly string[];
-    wireFormat: CatalogManager['wireFormat'] } | null = null;
 
 
-  /**
-   * Content position owned by a seek; null before admission. Holds the target
-   * until output is observed, then follows that output without extrapolation.
-   * LOC uses its indexed sample and source-time deltas under a unit-rate
-   * mapping, checked against later observed anchors. Its quantized MSF anchor
-   * limits precision to about 1 ms; original capture phase is not inferred.
-   */
-  get playbackPositionMs(): number | null {
+  private noteLiveFrame(track: string, object: Extract<MoqtObject, { kind: 'data' }>, headers?: LocHeaders,
+    samples?: readonly PlaybackSample[]): void {
+    if (!this.roleTimeline.video?.state || !this.connection) return;
+    const identity = this.subscriptionManager?.getSourceKey(object.trackAlias) ?? track;
+    const record = (chunk: PlaybackSample['chunk'], indexed: boolean) => {
+      if (chunk.sourceTimestamp && Number.isSafeInteger(chunk.timestamp)) this.livePosition.frame(this.connection!, identity,
+        object.groupId, object.objectId, BigInt(chunk.timestamp), chunk.sourceTimestamp, indexed);
+    };
+    // Decoder input and renderer frame timestamps stay in source microseconds;
+    // scheduling offsets change renderTimeUs, never the encoded timestamp.
+    if (samples) samples.forEach((sample, index) => record(sample.chunk, index === 0));
+    else record(toVideoChunkInit(object.payload, headers ?? {}), true);
+  }
+
+  private livePosition = new LivePosition();
+
+  private get seekPlaybackPositionMs(): number | null {
     return this.seekPosition?.read(this.stateMachine.state === PlayerState.PLAYING) ?? null;
+  }
+
+  /** Media timeline position when mapped, otherwise null for facade playback-time fallback.
+   * Seek admission holds its target until output establishes a position.
+   * Live frame mapping uses the same indexed source delta, with about 1 ms
+   * index precision. No scheduler, recovery decision or statistic reads this state. */
+  get playbackPositionMs(): number | null {
+    const sought = this.seekPlaybackPositionMs;
+    if (sought != null) return sought;
+    if (!this.roleTimeline.video?.state?.entries.length) return null;
+    if (this.stateMachine.state !== PlayerState.PLAYING && this.livePosition.position !== null) return this.livePosition.position;
+    return this.readLivePosition();
+  }
+
+  private readLivePosition(): number | null {
+    const video = this._selection.video, record = this.roleTimeline.video, source = record?.source;
+    // Entries outlive their subscription; once its connection closes the record no longer dates output.
+    if (!record?.state?.entries.length || !video || !source
+        || !timelineCovers(record.state, video.name, video.namespaceFields)
+        || (source.wireFormat !== 'msf-02' && !sameNamespaceFields(source.namespace, video.namespaceFields))) return null;
+    if (this.mediaSource) return this.livePosition.element(this.mediaSource);
+    return this.livePosition.presented(this.videoPresentation?.frameTimestampUs ?? null,
+      record.state.entries, record.source?.wireFormat === 'msf-00' ? 'nearest' : 'floor');
   }
 
 
@@ -16767,7 +17091,8 @@ export class MoqtPlayer {
     abrAction: 'downshift' | 'upshift' | undefined, automaticAllowed: () => boolean): Promise<void> {
     const attempt = this.activeLocSeek, output = attempt?.output, selection = this._selection;
     const connection = this.connection, manager = this.subscriptionManager, sync = this.syncController;
-    const source = this.timelineSource, generation = this.bootstrapGeneration;
+    const record = this.roleTimeline.video;
+    const source = record?.source, generation = this.bootstrapGeneration;
     if (!attempt || !output || attempt.retired || !attempt.positioned || !connection || !manager || !sync
         || this.preparingLocSeek || this.currentMigration || this.mediaSelection || this.pendingVideoSwitch
         || this.switchInProgress || this.pendingRetypes.size || this.state !== PlayerState.PLAYING
@@ -16796,8 +17121,10 @@ export class MoqtPlayer {
     if (this.initKey(old) === this.initKey(declared)) return;
     this.assertQualitySpacing(old, declared, reason);
     const target = structuredClone(declared), targetNs = [...trackNamespaceFields(target, this.config.namespace)];
-    const timeline = this.timelineState;
-    const common = () => source !== null && this.timelineSource === source && this.timelineState !== null
+    const timeline = record?.state;
+    // Timeline updates reach every video actor through the record the seek was admitted with, so the switch stays on it.
+    const common = () => source != null && (this.ownsTimeline(record) && record?.source === source) && (record?.state ?? null) !== null
+      && record === attempt.roleTimelines.get('video')
       && this.timelineCoversTrack(oldTrack.name, oldTrack.namespace) && this.timelineCoversTrack(target.name, targetNs)
       && (source.wireFormat === 'msf-00' || source.wireFormat === 'msf-01' || source.wireFormat === 'msf-02');
     const selectionCurrent = () => (['video', 'audio'] as const).every(role => {
@@ -16808,15 +17135,17 @@ export class MoqtPlayer {
     const baseCurrent = () => !this._destroyed && !this.isTerminalState() && this.activeLocSeek === attempt && !attempt.retired
       && attempt.output === output && this.connection === connection && this.bootstrapGeneration === generation
       && this.subscriptionManager === manager && this.commandDispatcher === output.pipelines.commandDispatcher
-      && this.syncController === sync && this.timelineSource === source;
-    const observed = this.playbackPositionMs, frontier = attempt.playback.videoCutFrontier();
-    if (!timeline || !common() || !baseCurrent() || observed === null || !frontier || frontier.owner !== oldOwner) {
+      && this.syncController === sync && (this.ownsTimeline(record) && record?.source === source);
+    const observed = this.seekPlaybackPositionMs, frontier = attempt.playback.videoCutFrontier();
+    if (!record || !source || !timeline || !common() || !baseCurrent() || observed === null || !frontier || frontier.owner !== oldOwner) {
       throw new Error('Playing frame rendition has no current common indexed frontier');
     }
+    // The switch keeps the seek's video record and the coverage read now; a later binding change does not redirect it.
+    const index: SeekIndex = { record, source, timeline };
     const plan = selectFrameQualityCut({ draftVersion: connection.draftVersion, trackName: target.name, namespace: trackNamespaceFields(target, this.config.namespace), timeline,
       afterContentMs: Math.max(observed, frontier.positionMs) });
     if (plan.kind !== 'candidate') throw new Error(`No declared future frame boundary: ${plan.reason}`);
-    this.assertTimelineWindow(plan.location, target);
+    this.assertTimelineWindow(plan.location, target, timeline);
     if (!baseCurrent() || !selectionCurrent() || attempt.playback.videoRoleOwner() !== oldOwner) throw new Error('Playing frame rendition was superseded');
     if (!automaticAllowed()) return;
     if (reason === 'manual') this.qualityController?.lockManual();
@@ -16887,7 +17216,7 @@ export class MoqtPlayer {
     const profile = ['packaging', 'codec', 'width', 'height', 'altGroup', 'renderGroup', 'locmafVersion', 'initData', 'initRef', 'initTrack'] as const;
     const validate = (): CatalogTrack => {
       const actual = this.catalogTrackFor(target.name, targetNs, 'video');
-      const indexed = this.timelineState?.entries.some(entry => entry.mediaPts === plan.indexedPts
+      const indexed = record?.state?.entries.some(entry => entry.mediaPts === plan.indexedPts
         && BigInt(entry.location[0]) === plan.location.groupId && BigInt(entry.location[1]) === plan.location.objectId);
       const nowMs = performance.now();
       if (!Number.isFinite(nowMs) || sw.deadlineMs === undefined || nowMs >= sw.deadlineMs
@@ -17001,7 +17330,7 @@ export class MoqtPlayer {
             ...(target.packaging === 'locmaf' && init ? { frameInit: init } : {}) };
           candidate = attempt.playback.prepareVideoRole({ expectedOwner: oldOwner, track, location: plan.location,
             mediaPts: plan.indexedPts, cutMs: plan.indexedPts,
-            getTimelineEntries: () => this.timelineSource === source ? this.timelineState?.entries ?? null : null,
+            getTimelineEntries: () => (this.ownsTimeline(record) && record?.source === source) ? record?.state?.entries ?? null : null,
             isCurrent: current, onReady: commit,
             onPresented: () => { presented = true; finish(); },
             onGraphCreated: () => { this.refreshLocFrameResources(attempt); this.bindLocDiagnostics(this.mediaDiagnosticRuntime); },
@@ -17023,9 +17352,9 @@ export class MoqtPlayer {
           retrieval = new SeekRoleRetrieval({ connection, track: targetTrack, location: plan.location,
             timeoutMs: this.config.connectionTimeoutMs!, maxObjects: 512, maxBytes: 8 * 1024 * 1024,
             isCurrent: () => current() && (phase !== 'adopted' || retained.current),
-            getTimeline: () => this.timelineSource === source ? this.timelineState : null,
-            validateLocation: location => this.assertTimelineWindow(location, target),
-            boundRange: (start, end) => this.boundTimelineRange(start, end, target),
+            getTimeline: () => this.seekTimeline(index),
+            validateLocation: location => this.assertTimelineWindow(location, target, record.state),
+            boundRange: (start, end) => this.boundTimelineRange(start, end, target, record.state),
             getPreparingGroup: () => retained.preparingGroup(), canProbeLive: () => phase === 'adopted', admitHead: () => current(),
             beforeSubscribe: () => this.hooks.beforeSubscribe.run({ trackName: target.name, namespace: targetNs, mediaType: 'video' }) !== null,
             beginPage: identity => retained.beginPage(identity), acceptPage: (identity, end, receipt) => retained.acceptPage(identity, end, receipt),
@@ -17050,7 +17379,8 @@ export class MoqtPlayer {
 
   private async selectPausedLocVideoTrack(reference: string | TrackRefConfig, reason: string): Promise<void> {
     const previous = this.activeLocSeek, output = previous?.output, selection = this._selection;
-    const connection = this.connection, dispatcher = this.videoCommandDispatcher(), source = this.timelineSource;
+    const record = this.roleTimeline.video;
+    const connection = this.connection, dispatcher = this.videoCommandDispatcher(), source = record?.source;
     if (this._destroyed || this.isTerminalState() || this.preparingLocSeek || !previous?.positioned || !output
         || previous.retired || this.currentMigration || this.mediaSelection || this.pendingVideoSwitch
         || this.switchInProgress || this.pendingRetypes.size) throw new Error('Cannot switch track: frame output is busy');
@@ -17083,13 +17413,12 @@ export class MoqtPlayer {
         || seed.format.width !== old.width || seed.format.height !== old.height) {
       throw new Error('Frame quality requires the same decoder configuration and output shape');
     }
-    const timeMs = this.playbackPositionMs;
+    const timeMs = this.seekPlaybackPositionMs;
     if (timeMs === null || previous.playback.readPositionMs() !== timeMs) throw new Error('Paused frame position is unavailable');
     const context = this.getSeekContext();
     if ('error' in context) throw new Error(context.error);
-    const location = findSeekTarget(context.timeline, timeMs);
-    const entry = location && context.timeline.entries.find(item => item.location[0] === location.groupId && item.location[1] === location.objectId);
-    if (!location || !entry) throw new Error('Owned frame index position is unavailable');
+    const targets = this.seekTargets(context, timeMs), entry = targets?.get('video');
+    if (!targets || !entry) throw new Error('Owned frame index position is unavailable');
     const snapshot = structuredClone(target), init = this.locSeekFrameInit(snapshot)?.slice();
     const description = init && codecDescriptionFromInit(init);
     if (target.packaging === 'locmaf' && (!description || !MoqtPlayer.sameBytes(description, seed.requested))) {
@@ -17105,15 +17434,15 @@ export class MoqtPlayer {
           || this.currentMigration || this.mediaSelection || this.pendingVideoSwitch || this.switchInProgress || this.pendingRetypes.size) {
         throw new Error('Frame quality admission was superseded');
       }
-      const timeline = this.timelineState;
+      const timeline = record?.state;
       const declaring = source && this.catalogTrackFor(source.trackName, source.namespace);
       const targetNs = trackNamespaceFields(snapshot, this.config.namespace);
-      if (!source || this.timelineSource !== source || source !== previous.timelineSource || context.source !== source
+      if (!source || (!this.ownsTimeline(record) || record?.source !== source) || record !== previous.timelineRecord || context.source !== source
           || source.connection !== connection || !timeline || timeline.trackName !== source.trackName
           || !this.timelineCoversTrack(old.name, owned.namespace) || !this.timelineCoversTrack(snapshot.name, targetNs)
           || declaring?.packaging !== 'mediatimeline' || !this.trackDependsOn(declaring, old.name, owned.namespace) || !this.trackDependsOn(declaring, snapshot.name, targetNs)
           || !timeline.entries.some(item => item.mediaPts === entry.mediaPts
-            && item.location[0] === location.groupId && item.location[1] === location.objectId)) {
+            && item.location[0] === entry.location[0] && item.location[1] === entry.location[1])) {
         throw new Error('Frame quality requires a common media timeline with a current owned index');
       }
       const current = this.catalogTrackFor(snapshot.name, targetNs, 'video');
@@ -17129,7 +17458,7 @@ export class MoqtPlayer {
     const { quality, done } = createLocSeekQuality(old.name, snapshot.name, reason,
       trackNamespaceFields(old, this.config.namespace), trackNamespaceFields(snapshot, this.config.namespace));
     quality.preparation = { previous, track: snapshot, validate };
-    try { this.startLocSeek(timeMs, location, context, { admission: {}, reason: 'quality', quality }); }
+    try { this.startLocSeek(timeMs, targets, context, { admission: {}, reason: 'quality', quality }); }
     catch (error) {
       quality.settle(error instanceof Error ? error : new Error('Frame quality admission failed', { cause: error }));
       quality.preparation = null;
@@ -17149,7 +17478,8 @@ export class MoqtPlayer {
     sw: NonNullable<MoqtPlayer['pendingVideoSwitch']>, attempt: MseSeekAttempt,
   ): Promise<void> {
     const output = this.ownedSeekOutput, old = attempt.tracks.get('video'), previous = attempt.retrievals.get('video');
-    const timelineSource = this.timelineSource, timeline = this.timelineState, target = sw.targetTrack;
+    const record = this.roleTimeline.video;
+    const timelineSource = record?.source, timeline = record?.state, target = sw.targetTrack;
     const namespace = trackNamespaceFields(target, this.config.namespace);
     const current = () => !this._destroyed && !this.isTerminalState() && !attempt.retired
       && this.activeMseSeek === attempt && this.ownedSeekOutput === output
@@ -17158,7 +17488,8 @@ export class MoqtPlayer {
     if (!output || !old || !previous || !current() || !this.switchIsCurrent(sw)
         || !this.usesMse(target.packaging) || !sw.initData || !target.codec
         || !attempt.source.holdQueuedAppends) throw new Error('Historical video output is not ready for rendition preparation');
-    if (!timelineSource || !timeline || timelineSource.connection !== attempt.connection
+    // The retrieval pages by the record the seek was admitted with, so the cut is planned and committed on that record alone.
+    if (!timelineSource || !timeline || record !== attempt.roleTimelines.get('video') || timelineSource.connection !== attempt.connection
         || !this.timelineCoversTrack(old.name, old.namespace) || !this.timelineCoversTrack(target.name, namespace)
         || (timelineSource.wireFormat !== 'msf-00' && timelineSource.wireFormat !== 'msf-01' && timelineSource.wireFormat !== 'msf-02')) {
       throw new Error('Historical video renditions need a common media timeline');
@@ -17182,7 +17513,7 @@ export class MoqtPlayer {
       timestampRounding: rounding, placement: nativeAnchor,
       headSeconds: sample.currentTime, afterSubmittedGroup: submitted.highestSubmittedGroup });
     if (plan.kind !== 'candidate') throw new Error(`No safe indexed rendition boundary: ${plan.reason}`);
-    this.assertTimelineWindow(plan.location, target);
+    this.assertTimelineWindow(plan.location, target, timeline);
     const indexUs = BigInt(plan.indexedPts) * 1000n;
     const placement = placePresentationAnchor(reference, indexUs, indexUs, offset, offset);
     if (!placement || !current() || !this.switchIsCurrent(sw)) throw new Error('Historical video placement changed');
@@ -17332,7 +17663,7 @@ export class MoqtPlayer {
       const frontier = acquiredCut.frontier, floor = frontier?.maxSubmittedEndUs;
       const head = actual ? nativeTimeUs(actual.currentTime) : null;
       const offsetUs = nativeTimeUs(nativeOffset), interval = proof?.coverage.length === 1 ? proof.coverage[0] : undefined;
-      const indexed = this.timelineState?.entries.some(entry => entry.mediaPts === plan.indexedPts
+      const indexed = record?.state?.entries.some(entry => entry.mediaPts === plan.indexedPts
         && BigInt(entry.location[0]) === plan.location.groupId && BigInt(entry.location[1]) === plan.location.objectId);
       const declared = this.catalogTrackFor(track.name, track.namespace, 'video');
       if (!admitted() || !actual || actual.epoch !== attempt.epoch || actual.resource !== resource.resource
@@ -17346,7 +17677,7 @@ export class MoqtPlayer {
           || proof.placement.sourceTimeUs !== placement.sourceTimeUs
           || !equal(proof.placement.rebasedTimeUs, placement.rebasedTimeUs) || !equal(proof.nativeOffsetUs, offsetUs)
           || !Object.is(nativeOffset, offset) || map?.token !== reference.token
-          || this.timelineSource !== timelineSource || !indexed || !declared
+          || record !== this.roleTimeline.video || (!this.ownsTimeline(record) || record?.source !== timelineSource) || !indexed || !declared
           || declared.codec !== target.codec || mediaTrackPackaging(declared.packaging) !== sw.newTrackPackaging
           || !this.qualityController?.eligibleLadder(this.activeVideoSet()).includes(declared)
           || !equal(interval.startUs, floor) || !before(interval.startUs, interval.endUs)
@@ -17401,7 +17732,8 @@ export class MoqtPlayer {
 
 
   /** MSF-02 §7 and §5.2.45: check each retrieval Location against its group's time. */
-  private assertTimelineWindow(location: { groupId: bigint; objectId: bigint }, extra?: CatalogTrack): void {
+  private assertTimelineWindow(location: { groupId: bigint; objectId: bigint }, extra?: CatalogTrack,
+    timeline = this.primaryTimeline()?.state): void {
     if (this._catalogState?.msfDraft !== 'draft-02') return;
     const tracks = [extra, ...(['video', 'audio'] as const).map(role => {
       const selected = this._selection[role];
@@ -17409,7 +17741,7 @@ export class MoqtPlayer {
     })];
     const windows = tracks.flatMap(t => t?.accessibleWindowTime === undefined ? [] : [t.accessibleWindowTime]);
     if (!windows.length) return;
-    const entries = this.timelineState?.entries ?? [], window = Math.min(...windows);
+    const entries = timeline?.entries ?? [], window = Math.min(...windows);
     const group = entries.filter(entry => BigInt(entry.location[0]) === location.groupId)
       .sort((a, b) => a.location[1] - b.location[1]);
     // Unindexed groups inherit the admitted seek/cut; indexed groups own their time.
@@ -17425,18 +17757,18 @@ export class MoqtPlayer {
 
   /** MSF-02 §7: a historical range cannot cross a known-expired group. */
   private boundTimelineRange(start: { groupId: bigint; objectId: bigint },
-      end: { groupId: bigint; objectId?: bigint } | undefined, extra?: CatalogTrack): typeof end {
-    this.assertTimelineWindow(start, extra);
+      end: { groupId: bigint; objectId?: bigint } | undefined, extra?: CatalogTrack, timeline = this.primaryTimeline()?.state): typeof end {
+    this.assertTimelineWindow(start, extra, timeline);
     if (this._catalogState?.msfDraft !== 'draft-02') return end;
-    const entries = [...(this.timelineState?.entries ?? [])].sort((a, b) => a.location[0] - b.location[0] || a.location[1] - b.location[1]);
+    const entries = [...(timeline?.entries ?? [])].sort((a, b) => a.location[0] - b.location[0] || a.location[1] - b.location[1]);
     for (const entry of entries) {
       const location = { groupId: BigInt(entry.location[0]), objectId: BigInt(entry.location[1]) };
       if (location.groupId < start.groupId || (location.groupId === start.groupId && location.objectId <= start.objectId)) continue;
       if (end && location.groupId > end.groupId) break;
       try {
-        if (location.groupId > start.groupId) this.assertTimelineWindow({ groupId: location.groupId, objectId: 0n }, extra);
+        if (location.groupId > start.groupId) this.assertTimelineWindow({ groupId: location.groupId, objectId: 0n }, extra, timeline);
         if (end && location.groupId === end.groupId && end.objectId && location.objectId >= end.objectId) break;
-        this.assertTimelineWindow(location, extra);
+        this.assertTimelineWindow(location, extra, timeline);
       }
       catch (error) {
         if (!(error instanceof RangeError) || location.groupId === start.groupId) throw error;
@@ -17455,32 +17787,38 @@ export class MoqtPlayer {
   }
 
   private timelineCoversTrack(name: string, namespace: readonly string[]): boolean {
-    const timeline = this.timelineState, source = this.timelineSource;
-    return !!timeline && !!source && timelineCovers(timeline, name, namespace)
-      && (source.wireFormat === 'msf-02' || sameNamespaceFields(source.namespace, namespace));
+    return this.timelineFor(name, namespace) === this.primaryTimeline() && this.primaryTimeline() !== null;
   }
 
   /** Shared availability policy; cached metadata alone does not admit a seek. */
   private getSeekContext() {
-    const timeline = this.timelineState;
-    if (!timeline || timeline.entries.length === 0) {
-      return { error: this.timelinePayloadFailure ?? 'Cannot seek: no media timeline loaded' };
+    const primary = this.primaryTimeline(), timeline = primary?.state;
+    if (!primary || !timeline || timeline.entries.length === 0) {
+      return { error: primary?.payloadFailure ?? 'Cannot seek: no media timeline loaded' };
     }
-    const source = this.timelineSource;
+    const source = primary.source;
     // Library safety policy: a replacement connection must revalidate the
     // cached timeline's declaring context before using it to move media.
     if (!source || source.connection !== this.connection || source.trackName !== timeline.trackName) {
       return { error: 'Cannot seek: media timeline declaring identity is unavailable' };
     }
     const initIds = new Set(this.initTrackRequestIds.values());
-    const mediaSubscriptions = [...this.activeSubscriptions].filter(([id, sub]) =>
-      (sub.mediaType === 'video' || sub.mediaType === 'audio') && !initIds.has(id));
+    const mediaSubscriptions = [...this.activeSubscriptions].flatMap(([id, sub]) =>
+      (sub.mediaType === 'video' || sub.mediaType === 'audio') && !initIds.has(id) ? [[id, sub, sub.mediaType] as const] : []);
     // MSF-02 §7.2 expands dependencies to identities; older drafts scope names locally.
     // Validate issued identities, including pending media requests; an
     // auxiliary init's placeholder media type does not make it seekable.
-    const coverageError = (role: string, name: string, namespace: readonly string[] | undefined): string | null =>
-      namespace === undefined || !this.timelineCoversTrack(name, namespace)
-        ? `Cannot seek: ${role} track "${name}" is not covered by the media timeline` : null;
+    // Each role seeks through the loaded record picked for its own track. A track
+    // no longer declared still moves with the primary's one index.
+    const roles = new Map<SeekRole, SeekIndex>([[this.roleTimeline.video === primary ? 'video' : 'audio', { record: primary, source, timeline }]]);
+    const coverageError = (role: SeekRole, name: string, namespace: readonly string[] | undefined): string | null => {
+      const record = namespace && this.catalogTrackFor(name, namespace) ? this.roleTimeline[role] : primary;
+      if (namespace === undefined || !record?.state?.entries.length || !record.source || this.timelineFor(name, namespace) !== record) {
+        return `Cannot seek: ${role} track "${name}" is not covered by the media timeline`;
+      }
+      roles.set(role, { record, source: record.source, timeline: record.state });
+      return null;
+    };
     // Adopted outputs survive finite subscription completion. Their coverage
     // requirement does not disappear when their request leaves the live map.
     for (const role of ['video', 'audio'] as const) {
@@ -17488,13 +17826,30 @@ export class MoqtPlayer {
       const error = selected && coverageError(role, selected.name, selected.namespaceFields);
       if (error) return { error };
     }
-    for (const [, sub] of mediaSubscriptions) {
-      const error = coverageError(sub.mediaType, sub.trackName, sub.namespace);
+    for (const [, sub, role] of mediaSubscriptions) {
+      const error = coverageError(role, sub.trackName, sub.namespace);
       if (error) return { error };
     }
-    return { timeline, mediaSubscriptions, source };
+    return { timeline, mediaSubscriptions, source, record: primary, roles };
   }
 
+  /** MSF-02 §7.1: every role's entry at or before the time, each in its own timeline. */
+  private seekTargets(context: { roles: ReadonlyMap<SeekRole, SeekIndex> }, timeMs: number): Map<SeekRole, MediaTimelineEntry> | null {
+    const targets = new Map<SeekRole, MediaTimelineEntry>();
+    for (const [role, { timeline }] of context.roles) {
+      const target = findSeekTarget(timeline, timeMs);
+      const entry = target && timeline.entries.find(item => item.location[0] === target.groupId && item.location[1] === target.objectId);
+      if (!entry) return null;
+      targets.set(role, entry);
+    }
+    return targets;
+  }
+
+  private seekTimeline(context: SeekIndex): TimelineState | null {
+    const state = context.record.state;
+    return this.ownsTimeline(context.record) && context.record.source === context.source && state
+      ? { ...context.timeline, entries: state.entries, isLive: state.isLive, trackDuration: state.trackDuration } : null;
+  }
 
   private seekRequestsFor(conn: MoqtConnection): SeekFetchRequests[] {
     const owners: SeekFetchRequests[] = [];
@@ -17559,6 +17914,7 @@ export class MoqtPlayer {
     // Retrieval owns its waits and requests. Adopted native output and its
     // assembler belong to the player, including after FETCH reaches FIN.
     retire(() => attempt.playback.cancel());
+    this.subscribeTimelinesAfterChange();
     if (failures.length === 1) throw failures[0];
     if (failures.length > 1) throw new AggregateError(failures, 'MSE seek retirement failed');
   }
@@ -17580,7 +17936,7 @@ export class MoqtPlayer {
     if (this.state !== PlayerState.PLAYING || this.preparingMseSeek) { pending.deadline = null; return; }
     const role = attempt.roles.includes('video') ? 'video' : 'audio';
     const ended = attempt.ended.has(role) || [...attempt.bridges].some(owner => owner.role === role && owner.ending)
-      || this.timelineState?.isLive !== true;
+      || attempt.roleTimelines.get(role)?.state?.isLive !== true;
     if (ended || !attempt.source.seekToLiveEdge) { this.pendingSeekLiveJump = null; return; }
     // Prefix work retains the bridge's native-work barrier, outside its peer wait.
     if ([...attempt.bridges].some(owner => !owner.input && !owner.ending)) return;
@@ -17628,8 +17984,9 @@ export class MoqtPlayer {
     }
     if (!current()) return;
     const tracks = 'roles' in attempt ? [...attempt.tracks.values()] : attempt.tracks;
-    const hasLive = this.timelineState?.isLive === true && tracks.filter(track => attempt.retrievals.get(track.role)?.needsLiveReturn).every(track =>
-      this.catalogTrackFor(track.name, track.namespace, track.role)?.isLive === true);
+    const needing = tracks.filter(track => attempt.retrievals.get(track.role)?.needsLiveReturn);
+    const hasLive = (needing.length ? needing : tracks).every(track => attempt.roleTimelines.get(track.role)?.state?.isLive === true)
+      && needing.every(track => this.catalogTrackFor(track.name, track.namespace, track.role)?.isLive === true);
     if (newer()) { this.pendingFailedSeekReturn = { attempt, cause }; return; }
     if (!hasLive || 'source' in attempt && !attempt.source.seekToLiveEdge) {
       for (const retrieval of attempt.retrievals.values()) if (retrieval.needsLiveReturn) retrieval.cancel();
@@ -17721,6 +18078,7 @@ export class MoqtPlayer {
     // Native cleanup owns outstanding terminal observations. Prune only after
     // it has had a chance to report them through the previous binding.
     this.bindLocDiagnostics(this.mediaDiagnosticRuntime);
+    this.subscribeTimelinesAfterChange();
     if (failures.length === 1) throw failures[0];
     if (failures.length > 1) throw new AggregateError(failures, 'LOC seek retirement failed');
   }
@@ -17737,10 +18095,10 @@ export class MoqtPlayer {
     try {
       const context = this.getSeekContext();
       if ('error' in context) throw new Error(context.error);
-      const target = findSeekTarget(context.timeline, timeMs);
-      if (!target) throw new RangeError('Resume position precedes the available media timeline');
+      const targets = this.seekTargets(context, timeMs);
+      if (!targets) throw new RangeError('Resume position precedes the available media timeline');
       const resume = this.activeLocSeek?.playback.resumePoint ?? undefined;
-      this.startLocSeek(timeMs, target, context, { admission, reason: 'resume', ...(resume ? { resume } : {}) });
+      this.startLocSeek(timeMs, targets, context, { admission, reason: 'resume', ...(resume ? { resume } : {}) });
     } catch (error) {
       if (!ownsFailure() || this.state !== PlayerState.PLAYING || this.playbackIntent !== true) return;
       let cause = error instanceof Error ? error : new Error('LOC resume failed', { cause: error });
@@ -17753,7 +18111,7 @@ export class MoqtPlayer {
   }
 
 
-  private startLocSeek(timeMs: number, target: { groupId: number; objectId: number },
+  private startLocSeek(timeMs: number, targets: ReadonlyMap<SeekRole, MediaTimelineEntry>,
     context: Extract<ReturnType<MoqtPlayer['getSeekContext']>, { timeline: TimelineState }>,
     continuation?: LocSeekOperation): void {
     const connection = this.connection!, selection = this._selection;
@@ -17791,9 +18149,15 @@ export class MoqtPlayer {
     }
     const wireFormat = context.source.wireFormat;
     if (wireFormat !== 'msf-00' && wireFormat !== 'msf-01' && wireFormat !== 'msf-02') throw new Error('Cannot seek: media timeline representation is unavailable');
-    const entry = context.timeline.entries.find(item => item.location[0] === target.groupId && item.location[1] === target.objectId);
-    if (!entry) throw new Error('Cannot seek: indexed media timestamp is unavailable');
-    this.assertTimelineWindow({ groupId: BigInt(entry.location[0]), objectId: BigInt(entry.location[1]) });
+    // Each role starts at its own entry and is dated only by its own record.
+    const indexes = new Map(tracks.map(({ role }) => {
+      const index = context.roles.get(role), entry = targets.get(role);
+      if (!index || !entry) throw new Error('Cannot seek: indexed media timestamp is unavailable');
+      const location = { groupId: BigInt(entry.location[0]), objectId: BigInt(entry.location[1]) };
+      this.assertTimelineWindow(location, undefined, index.record.state);
+      const owned = () => this.ownsTimeline(index.record) && index.record.source === index.source;
+      return [role, { ...index, location, mediaPts: entry.mediaPts, owned, getTimelineEntries: () => owned() ? index.record.state?.entries ?? null : null }] as const;
+    }));
     const epoch = continuation?.admission ?? {};
     this.locSeekAdmission = epoch;
     const activeQuality = this.activeLocSeek?.quality;
@@ -17816,7 +18180,6 @@ export class MoqtPlayer {
     if (this.currentMigration || this.mediaSelection || this.pendingVideoSwitch || this.switchInProgress || this.pendingRetypes.size) {
       throw new Error('Cannot seek while another media change is preparing');
     }
-    const location = { groupId: BigInt(target.groupId), objectId: BigInt(target.objectId) };
     let attempt!: LocSeekAttempt;
     const live = () => !this._destroyed && !this.isTerminalState() && !attempt.retired && this.connection === connection
       && (!quality || attempt.positioned || quality.pending)
@@ -17870,8 +18233,7 @@ export class MoqtPlayer {
         this.refreshLocFrameResources(attempt);
         this.bindLocDiagnostics(this.mediaDiagnosticRuntime);
       },
-      getTimelineEntries: () => this.timelineSource === context.source ? this.timelineState?.entries ?? null : null,
-      location, mediaPts: entry.mediaPts, targetMs: timeMs, timestampRounding: wireFormat === 'msf-00' ? 'nearest' : 'floor',
+      index: indexes, targetMs: timeMs, timestampRounding: wireFormat === 'msf-00' ? 'nearest' : 'floor',
       ...(resume ? { resume } : {}),
       ...(quality ? { requiredPositionMs: timeMs } : {}),
       playing: this.playbackIntent === true, isCurrent: live,
@@ -17966,18 +18328,19 @@ export class MoqtPlayer {
     const retrievals = new Map<'video' | 'audio', SeekRoleRetrieval>();
     for (const track of tracks) {
       let firstPage = true;
+      const index = indexes.get(track.role)!;
       const alias = context.mediaSubscriptions.find(([, sub]) => sub.mediaType === track.role && sub.trackName === track.name
         && sub.namespace !== undefined && sameNamespaceFields(sub.namespace, track.namespace))?.[1].trackAlias;
-      const retrieval = new SeekRoleRetrieval({ connection, track, location, timeoutMs: this.config.connectionTimeoutMs!,
+      const retrieval = new SeekRoleRetrieval({ connection, track, location: index.location, timeoutMs: this.config.connectionTimeoutMs!,
       maxObjects: 512, maxBytes: 8 * 1024 * 1024, isCurrent: live,
-      getTimeline: () => this.timelineSource === context.source ? this.timelineState : null,
-      validateLocation: location => this.assertTimelineWindow(location, this.catalogTrackFor(track.name, track.namespace)),
-        boundRange: (start, end) => this.boundTimelineRange(start, end, this.catalogTrackFor(track.name, track.namespace)),
+      getTimeline: () => this.seekTimeline(index),
+      validateLocation: location => this.assertTimelineWindow(location, this.catalogTrackFor(track.name, track.namespace), index.record.state),
+        boundRange: (start, end) => this.boundTimelineRange(start, end, this.catalogTrackFor(track.name, track.namespace), index.record.state),
       // A finite index's last entry is a start anchor, not its final Object.
       // Let the shared service take its initial published snapshot; subsequent
       // requests retain the consumer's complete-group preparation boundary.
-      getPreparingGroup: () => firstPage && !context.timeline.isLive ? null : playback.preparingGroup(track.role),
-      canProbeLive: () => attempt.output !== null, admitHead: () => this.timelineSource === context.source,
+      getPreparingGroup: () => firstPage && !index.timeline.isLive ? null : playback.preparingGroup(track.role),
+      canProbeLive: () => attempt.output !== null, admitHead: index.owned,
       beforeSubscribe: () => this.hooks.beforeSubscribe.run({ trackName: track.name, namespace: track.namespace, mediaType: track.role }) !== null,
       beginPage: identity => { const receiver = playback.beginPage(track.role, identity); firstPage = false; return receiver; }, acceptPage: (identity, end, receipt) => playback.acceptPage(track.role, identity, end, receipt),
       beginLive: (owner, properties) => playback.beginLive(track.role, owner, properties),
@@ -18005,7 +18368,7 @@ export class MoqtPlayer {
       retrievals.set(track.role, retrieval);
     }
     attempt = { epoch, failReturn: failed, reason: continuation?.reason ?? 'seek', ...(quality ? { quality } : {}), tracks, initialDispatcher: oldDispatcher,
-      connection, timelineSource: context.source,
+      connection, timelineRecord: context.record, roleTimelines: new Map(tracks.map(track => [track.role, indexes.get(track.role)!.record])),
       playback, retrievals, preparingRetrievals: new Set(), bridges: new Set(), output: null, videoOutput: null, positioned: false, retired: false };
     oldDispatcher = null;
     this.retireLocSeek(this.preparingLocSeek); this.preparingLocSeek = attempt;
@@ -18103,7 +18466,7 @@ export class MoqtPlayer {
   }
 
 
-  private startMseSeek(timeMs: number, target: { groupId: number; objectId: number },
+  private startMseSeek(timeMs: number, target: { groupId: number; objectId: number }, targets: ReadonlyMap<SeekRole, MediaTimelineEntry>,
     context: Extract<ReturnType<MoqtPlayer['getSeekContext']>, { timeline: TimelineState }>): void {
     const connection = this.connection!, source = this.mediaSource!, oldAssembler = this.cmafAssembler!;
     const previousPreparation = this.preparingMseSeek, previousRetrieval = this.activeMseSeek;
@@ -18117,9 +18480,12 @@ export class MoqtPlayer {
     if (wireFormat !== 'msf-00' && wireFormat !== 'msf-01' && wireFormat !== 'msf-02') {
       throw new Error('Cannot seek: media timeline catalog representation is unavailable');
     }
-    const entry = context.timeline.entries.find(item => item.location[0] === target.groupId && item.location[1] === target.objectId);
-    if (!entry) throw new Error('Cannot seek: indexed media timestamp is unavailable');
-    this.assertTimelineWindow({ groupId: BigInt(entry.location[0]), objectId: BigInt(entry.location[1]) });
+    // Each role starts at its own entry and is checked only against its own record.
+    const indexes = new Map([...targets].map(([role, entry]) => {
+      const index = context.roles.get(role)!, location = { groupId: BigInt(entry.location[0]), objectId: BigInt(entry.location[1]) };
+      this.assertTimelineWindow(location, undefined, index.record.state);
+      return [role, { ...index, location, mediaPts: entry.mediaPts }] as const;
+    }));
     const tracks: SeekTrack[] = [];
     const aliases = new Map<'video' | 'audio', bigint>();
     for (const role of ['video', 'audio'] as const) {
@@ -18127,6 +18493,7 @@ export class MoqtPlayer {
       const track = this.subscribedTrack(role) ?? (selected
         ? this.catalogTrackFor(selected.name, selected.namespaceFields, role) : undefined);
       if (!track) continue;
+      if (!indexes.has(role)) throw new Error('Cannot seek: indexed media timestamp is unavailable');
       const init = this.runningInitBytes(role);
       if (!this.usesMse(track.packaging) || !init || !track.codec) throw new Error(`Cannot seek: ${role} media initialization is unavailable`);
       const namespace = [...trackNamespaceFields(track, this.config.namespace)];
@@ -18153,7 +18520,7 @@ export class MoqtPlayer {
         || this.preparingMseSeek !== previousPreparation || this.activeMseSeek !== previousRetrieval
         || this._selection !== selection || this.currentMigration || this.mediaSelection || this.pendingVideoSwitch
         || this.switchInProgress || this.pendingRetypes.size) throw new Error('Seek admission was superseded');
-    const epoch = {}, location = { groupId: BigInt(target.groupId), objectId: BigInt(target.objectId) };
+    const epoch = {};
     let attempt!: MseSeekAttempt;
     let adopted: MseSeekAdoption | null = null;
     const live = (): boolean => !this._destroyed && !this.isTerminalState() && !attempt.retired && this.connection === connection
@@ -18198,20 +18565,16 @@ export class MoqtPlayer {
       this.consumeSeekObject(track, object, captured, current, deliver,
         tracks.some(selected => selected.sourceKey === track.sourceKey) ? aliases.get(track.role) : undefined);
     const createRetrieval: MseSeekAttempt['createRetrieval'] = (track, location, consumer, admitted, onFailure, getPreparingGroup) => {
-      const role = track.role;
+      const role = track.role, index = indexes.get(role)!;
       const current = () => live() && admitted();
       const retrieval = new SeekRoleRetrieval({ connection, track, location,
         timeoutMs: this.config.connectionTimeoutMs!, maxObjects: 512, maxBytes: 8 * 1024 * 1024,
         isCurrent: current,
-        getTimeline: () => {
-          const timeline = this.timelineState;
-          return this.timelineSource === context.source && timeline && timeline.trackName === context.source.trackName
-            && this.timelineCoversTrack(track.name, track.namespace) ? timeline : null;
-        },
-        validateLocation: location => this.assertTimelineWindow(location, this.catalogTrackFor(track.name, track.namespace)),
-        boundRange: (start, end) => this.boundTimelineRange(start, end, this.catalogTrackFor(track.name, track.namespace)),
+        getTimeline: () => this.seekTimeline(index),
+        validateLocation: location => this.assertTimelineWindow(location, this.catalogTrackFor(track.name, track.namespace), index.record.state),
+        boundRange: (start, end) => this.boundTimelineRange(start, end, this.catalogTrackFor(track.name, track.namespace), index.record.state),
         canProbeLive: () => adopted !== null,
-        admitHead: () => this.timelineSource === context.source,
+        admitHead: () => (this.ownsTimeline(index.record) && index.record.source === index.source),
         beforeSubscribe: () => this.hooks.beforeSubscribe.run({ trackName: track.name, mediaType: role, namespace: track.namespace }) !== null,
         beginPage: identity => consumer.beginPage(identity),
         acceptPage: (identity, endOfTrack, receipt) => receipt
@@ -18231,7 +18594,7 @@ export class MoqtPlayer {
     };
     for (const track of tracks) {
       const role = track.role;
-      const retrieval = createRetrieval(track, location, {
+      const retrieval = createRetrieval(track, indexes.get(role)!.location, {
         beginPage: identity => playback.beginPage(role, identity),
         acceptPage: (identity, endOfTrack) => playback.acceptPage(role, identity, endOfTrack),
         beginLive: owner => {
@@ -18273,7 +18636,7 @@ export class MoqtPlayer {
       && adopted.resource.current && this.cmafAssembler === adopted.assembler, false);
     const playback = new MseSeekPlayback({ epoch, source, liveAssembler: oldAssembler,
       captureLiveTiming: (role, owner, object) => this.captureSeekCmafTiming(role, owner, object),
-      createAssembler: this.config.createCmafAssembler, tracks, location, mediaPts: entry.mediaPts,
+      createAssembler: this.config.createCmafAssembler, tracks, index: indexes,
       timestampRounding: wireFormat === 'msf-00' ? 'nearest' : 'floor', targetMs: timeMs,
       maxObjects: 512, maxBytes: 8 * 1024 * 1024, preparationTimeoutMs: this.config.connectionTimeoutMs!,
       playing: this.playbackIntent === true, isCurrent: live,
@@ -18326,7 +18689,7 @@ export class MoqtPlayer {
       onError: failed,
     });
     const videoSelection = this.mseSelection('video');
-    attempt = { epoch, failReturn: failed, connection, source, playback, retrievals: outputs, tracks: new Map(tracks.map(track => [track.role, track])),
+    attempt = { epoch, failReturn: failed, connection, timelineRecord: context.record, roleTimelines: new Map(tracks.map(track => [track.role, indexes.get(track.role)!.record])), source, playback, retrievals: outputs, tracks: new Map(tracks.map(track => [track.role, track])),
       preparingRetrievals: new Set(), retiringRoles: new Set(),
       createRetrieval, bridges: new Set(), roles: tracks.map(track => track.role),
       videoSelection: videoSelection?.key === tracks.find(track => track.role === 'video')?.sourceKey ? videoSelection : null,
@@ -18397,7 +18760,7 @@ export class MoqtPlayer {
 
   /** Renderer lifecycle for both initial and adopted frame output. */
   private handleFirstFrameRendered(): void {
-    this._stats.recordFirstFrameRendered();
+    this._stats.recordFirstFrameRendered(this.takeStartupJoin());
     this.fulfillCmafBootstrapDeadline('cmaf_first_frame');
     this.log.info('First frame rendered');
     this.emitter.emitReported('first_frame', { type: 'first_frame' });

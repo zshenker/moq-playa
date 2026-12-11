@@ -1,8 +1,9 @@
-/** Initial warm-prefix admission over real draft-18 requests and data streams. */
+/** Initial warm-prefix admission over real requests and data streams. */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { MoqtObject, ObjectDatagram } from '@openmoq/transport';
 import type { MoqtConnection as PlayerConnection } from '@openmoq/webtransport';
-import { encodeObjectDatagram18, encodeSubgroupObject18, encodeFetchHeader, encodeFetchObject, encodeFetchEndOfRange, locationEncodingLength, writeLocation, ObjectStatus, varint } from '@openmoq/transport';
+import { createControlCodec, encodeObjectDatagram18, encodeSubgroupObject18, encodeFetchHeader, encodeFetchObject, encodeFetchEndOfRange, locationEncodingLength, writeLocation, ObjectStatus, varint } from '@openmoq/transport';
+import { encodeLocHeaders, locWireProfileForDraft } from '@openmoq/loc';
 import { connectedPair } from '../../webtransport/src/testkit/pair.js';
 import { createLoopback, flush } from '../../webtransport/src/testkit/loopback.js';
 import { MoqtConnection } from '../../webtransport/src/adapter.js';
@@ -10,8 +11,9 @@ import { buildChunk, buildInit, SYNC_FLAGS, videoInit } from '../../locmaf/test-
 import { MoqtPlayer } from './player.js';
 import type { MoqtPlayerConfig } from './config.js';
 import type { SubscriptionManager } from './subscription-manager.js';
-import type { MediaSourceLike, AudioDecoderLike } from './interfaces.js';
+import type { MediaSourceLike, AudioDecoderLike, VideoDecoderLike, VideoRendererLike } from './interfaces.js';
 import { WarmStartHead } from './warm-start-head.js';
+import { createStatsSource } from './media-diagnostics.js';
 
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -20,12 +22,17 @@ afterEach(async () => {
 });
 const bytes = (id: number) => Uint8Array.of(0x00, id, 0xff, 0x80);
 
-async function fixture(options: { draft?: 16 | 18 | 22 | 23; warm?: boolean; audio?: boolean; audioOnly?: boolean; transform?: MoqtPlayerConfig['objectTransform'] } = {}) {
+async function fixture(options: { draft?: 14 | 16 | 18 | 22 | 23; warm?: boolean; audio?: boolean; audioOnly?: boolean; frames?: boolean; historyWithoutKeyframe?: boolean; transform?: MoqtPlayerConfig['objectTransform'] } = {}) {
   const draft = options.draft ?? 18;
   const pair = await connectedPair(draft);
   const { client, server } = pair;
   const requests: Array<{ id: bigint; namespace: string[]; name: string }> = [];
   const fetches: bigint[] = [];
+  const wire: Array<{ type: string; bytes: string }> = [];
+  const codec = createControlCodec(draft);
+  server.onMessage = message => {
+    if (message.type === 'SUBSCRIBE' || message.type === 'FETCH') wire.push({ type: message.type, bytes: Buffer.from(codec.encode(message)).toString('hex') });
+  };
   server.onSubscribe = (id, ns, name) => { requests.push({ id, namespace: ns.map(f => new TextDecoder().decode(f)), name: new TextDecoder().decode(name) }); };
   server.onFetch = id => { fetches.push(id); };
   let nowUs = 0;
@@ -33,12 +40,19 @@ async function fixture(options: { draft?: 16 | 18 | 22 | 23; warm?: boolean; aud
   const warn = vi.fn();
   const decoder: AudioDecoderLike = { configure() {}, decode: decodeAudio, flush: flushAudio,
     reset() {}, destroy() {}, queueDepth: 0, onData: null, onError: null };
+  // Modeled video output: each submitted chunk yields one frame, and the renderer presents a frame when it is enqueued.
+  const frames: Uint8Array[] = [];
+  const videoDecoder: VideoDecoderLike = { configure() {}, flush: async () => {}, reset() {}, destroy() {}, queueDepth: 0, onFrame: null, onError: null,
+    decode: (chunk, time, input) => { videoDecoder.onFrame?.({ timestamp: chunk.timestamp, data: chunk.data, close() {} }, time, null, input); } };
+  const renderer: VideoRendererLike = { flush() {}, destroy() {}, onFirstFrame: null, onFrameRendered: null, onStall: null,
+    enqueue: frame => { frames.push((frame as { data: Uint8Array }).data); if (frames.length === 1) renderer.onFirstFrame?.(); } };
   const player = new MoqtPlayer({
     url: 'https://unused.example/moq', namespace: ['catalog'], connection: client as unknown as PlayerConnection,
     createTransport: async () => ({}) as never, draftVersion: draft,
     ...(options.audioOnly ? { disableVideo: true, createAudioDecoder: () => decoder,
       logLevel: 'warn' as const, logger: { warn, error() {}, info() {}, debug() {} } } : {}),
     warmStartCurrentGroup: options.warm ?? true, clock: { now: () => nowUs },
+    ...(options.frames ? { createVideoDecoder: () => videoDecoder, createRenderer: () => renderer } : {}),
     ...(options.transform ? { objectTransform: options.transform } : {}),
     catalog: { tracks: [
       ...(!options.audioOnly ? [{ name: 'shared', namespace: 'camera/main', packaging: 'loc' as const, isLive: true, role: 'video',
@@ -69,13 +83,19 @@ async function fixture(options: { draft?: 16 | 18 | 22 | 23; warm?: boolean; aud
     const encoded = location && new Uint8Array(locationEncodingLength(location));
     if (location && encoded) writeLocation(location, encoded, 0);
     await server.acceptSubscribe(requests[index]!.id, alias, {
-      parameters: new Map(largest ? [[0x09n, [draft === 16 ? encoded : largest]]] : []) as never,
+      parameters: new Map(largest ? [[0x09n, [draft < 18 ? encoded : largest]]] : []) as never,
     });
     await flush(256);
   };
+  // Frame-producing runs carry the LOC timing and keyframe marking a decoder path needs.
+  const headers = (group: bigint, object: bigint) => options.frames ? encodeLocHeaders({
+    captureTimestamp: group * 1_000_000n + object * 20_000n,
+    videoFrameMarking: { startOfFrame: true, endOfFrame: true, independent: object === 0n && !(options.historyWithoutKeyframe && group === 9n), discardable: false, baseLayerSync: false, temporalId: 0 },
+  }, { wireProfile: locWireProfileForDraft(draft) }) : undefined;
   const live = async (object: bigint, payload = bytes(Number(object)), group = 9n, alias = 70n) => {
-    const stream = await server.openSubgroup(alias, group, object, { publisherPriority: 128 });
-    await server.sendObject(stream, object, payload); await server.closeSubgroup(stream); await flush(256);
+    const extensions = headers(group, object);
+    const stream = await server.openSubgroup(alias, group, object, { publisherPriority: 128, ...(extensions ? { hasExtensions: true } : {}) });
+    await server.sendObject(stream, object, payload, extensions); await server.closeSubgroup(stream); await flush(256);
   };
   const status = async (code: bigint, group = 9n, object = 0n, holdBody = false) => {
     if (holdBody) {
@@ -106,13 +126,13 @@ async function fixture(options: { draft?: 16 | 18 | 22 | 23; warm?: boolean; aud
     const request = draft >= 22 ? requests[0]!.id : fetches[index]!;
     expect(request).toBeDefined();
     if (draft < 22) await server.acceptFetch(request, { endLocation });
-    if (draft === 16) {
-      // The serving convenience API is draft-18+; use the actual draft-16
-      // encoders on its real uni stream without changing received objects.
+    if (draft < 18) {
+      // The serving convenience API is draft-18+; send legacy wire bytes
+      // on its real uni stream without changing received objects.
       const writer = (await pair.b.createUnidirectionalStream()).getWriter();
       await writer.write(encodeFetchHeader({ requestId: varint(request) }));
       return { async send(object: bigint, payload = bytes(Number(object)), group = 9n) {
-        await writer.write(encodeFetchObject({ flags: varint(0x1c), groupId: varint(group), subgroupId: varint(0n),
+        await writer.write(draft === 14 ? Uint8Array.from([Number(group), 0, Number(object), 128, 0, payload.length, ...payload]) : encodeFetchObject({ flags: varint(0x1c), groupId: varint(group), subgroupId: varint(0n),
           objectId: varint(object), publisherPriority: 128, isDatagram: false, extensions: undefined, payload }));
         await flush(256);
       }, async nonExistent(object: bigint, group = 9n) {
@@ -122,18 +142,81 @@ async function fixture(options: { draft?: 16 | 18 | 22 | 23; warm?: boolean; aud
     }
     const stream = draft >= 22 ? await server.openFillStream(request) : await server.openFetchStream(request);
     return { stream, async send(object: bigint, payload = bytes(Number(object)), group = 9n) {
-      await server.sendFetchObject(stream, { groupId: group, subgroupId: 0n, objectId: object, publisherPriority: 128, payload });
+      const extensions = headers(group, object);
+      await server.sendFetchObject(stream, { groupId: group, subgroupId: 0n, objectId: object, publisherPriority: 128, payload, ...(extensions ? { extensions } : {}) });
       await flush(256);
     }, async nonExistent(object: bigint, group = 9n) {
       await server.sendFetchEndOfRange(stream, true, group, object); await flush(256);
     }, async fin() { await server.closeFetchStream(stream); await flush(256); } };
   };
-  return { ...pair, player, requests, fetches, manager, captured, discarded, raw, media, errors, accept, live, openPrefix, status, decodeAudio, flushAudio, warn,
+  return { ...pair, player, requests, fetches, wire, manager, captured, discarded, raw, media, errors, accept, live, openPrefix, status, decodeAudio, flushAudio, warn, frames,
     tick(ms = 20) { nowUs += ms * 1000; player.tick(); },
     async expire() { nowUs += 1_000_000; await vi.advanceTimersByTimeAsync(1000); await flush(256); } };
 }
 
 describe('owner-local initial warm admission', () => {
+  it.each([16, 18, 22, 23] as const)('draft-%i preserves request bytes and emission before acceptance', async draft => {
+    const h = await fixture({ draft });
+    expect(h.wire.filter(message => message.type === 'FETCH')).toHaveLength(draft < 22 ? 1 : 0);
+    expect(h.wire).toMatchSnapshot();
+    const before = [...h.wire];
+    await h.accept();
+    expect(h.wire).toEqual(before);
+  });
+
+  it('draft-14 waits for delayed acceptance, then delivers exactly one bounded prefix', async () => {
+    vi.useFakeTimers();
+    const h = await fixture({ draft: 14 });
+    expect(h.fetches).toEqual([]);
+    expect(h.wire.filter(message => message.type === 'FETCH')).toEqual([]);
+    await h.expire(); await h.expire();
+    expect(h.fetches).toEqual([]);
+    await h.accept();
+    expect(h.wire.filter(message => message.type === 'FETCH')).toHaveLength(1);
+    expect(h.fetches).toHaveLength(1);
+    await h.live(2n); expect(h.media).toEqual([]);
+    const prefix = await h.openPrefix();
+    await prefix.send(0n); await prefix.send(1n); await prefix.fin();
+    expect(h.media.map(e => e.payload)).toEqual([bytes(0), bytes(1), bytes(2)]);
+    const owners = (h.player as unknown as { warmMediaOwners: Map<object, { join?: () => Promise<void> }> }).warmMediaOwners;
+    const owner = [...owners.values()][0]!;
+    await owner.join?.(); await owner.join?.();
+    await flush(256); expect(h.fetches).toHaveLength(1);
+    expect(h.errors).toEqual([]);
+  });
+
+  it.each(['retired', 'replaced'] as const)('draft-14 does not join an owner %s before acceptance', async action => {
+    const h = await fixture({ draft: 14 });
+    // Inject the lifecycle race only; acceptance and FETCH observations use real endpoints.
+    const owner = h.player as unknown as {
+      retireMediaSubscription(id: bigint, connection: unknown): void;
+      activeSubscriptions: Map<bigint, object>;
+      warmMediaOwners: Map<object, { join?: () => Promise<void> }>;
+    };
+    const id = h.requests[0]!.id;
+    const join = [...owner.warmMediaOwners.values()][0]!.join;
+    if (action === 'retired') owner.retireMediaSubscription(id, h.client);
+    else owner.activeSubscriptions.set(id, { ...owner.activeSubscriptions.get(id)! });
+    await h.accept();
+    await join?.();
+    expect(h.wire.filter(message => message.type === 'FETCH')).toEqual([]);
+    expect(h.fetches).toEqual([]); expect(h.errors).toEqual([]);
+  });
+
+  it.each(['refused', 'timeout'] as const)('draft-14 resumes live-only when the prefix is %s', async action => {
+    vi.useFakeTimers();
+    const h = await fixture({ draft: 14 });
+    await h.expire(); await h.accept();
+    expect(h.fetches).toHaveLength(1);
+    await h.live(2n); expect(h.media).toEqual([]);
+    if (action === 'refused') {
+      await h.server.rejectFetch(h.fetches[0]!, 0x11n, 'history unavailable'); await flush(256);
+    } else await h.expire();
+    await h.live(0n, bytes(10), 10n);
+    expect(h.media.map(e => e.payload)).toEqual([bytes(10)]);
+    expect(h.errors).toEqual([]);
+  });
+
   it.each([18, 22] as const)('draft-%i missing FETCH ranges leave the group open for later objects', async draft => {
     const h = await fixture({ draft });
     await h.accept(0, 70n, { group: 9n, object: 3n });
@@ -181,7 +264,7 @@ describe('owner-local initial warm admission', () => {
     } finally { push.mockRestore(); }
   });
 
-  it.each([16, 18, 22, 23] as const)('draft-%i captures live receipt immediately, then transforms exact prefix bytes before the held live suffix', async draft => {
+  it.each([14, 16, 18, 22, 23] as const)('draft-%i captures live receipt immediately, then transforms exact prefix bytes before the held live suffix', async draft => {
     const transformed: MoqtObject[] = [];
     const h = await fixture({ draft, transform: obj => { transformed.push(obj); return obj; } });
     const pipeline = (h.player as unknown as { videoPipeline: { pushObject: (...args: unknown[]) => void } }).videoPipeline;
@@ -201,7 +284,7 @@ describe('owner-local initial warm admission', () => {
     expect(h.errors).toEqual([]);
   });
 
-  it.each([16, 18, 22, 23] as const)('draft-%i FIN ends retrieval without cancelling an admitted async prefix transform or starting the suffix early', async draft => {
+  it.each([14, 16, 18, 22, 23] as const)('draft-%i FIN ends retrieval without cancelling an admitted async prefix transform or starting the suffix early', async draft => {
     let resolve!: (obj: MoqtObject) => void;
     let first!: MoqtObject;
     const starts: bigint[] = [];
@@ -251,13 +334,15 @@ describe('owner-local initial warm admission', () => {
     expect(h.discarded).toHaveLength(1);
   });
 
-  it('installs Largest before replaying pre-OK live objects', async () => {
+  it.each([14, 18] as const)('draft-%i installs Largest before replaying pre-OK live objects', async draft => {
+    vi.useFakeTimers();
     const starts: bigint[] = [];
-    const h = await fixture({ transform: obj => { starts.push(BigInt(obj.objectId)); return obj; } });
+    const h = await fixture({ draft, transform: obj => { starts.push(BigInt(obj.objectId)); return obj; } });
     const response = h.a.bidiOut[0]!.in;
     response.faults.hold = true;
     await h.accept();
     await h.live(2n); expect(starts).toEqual([]);
+    if (draft === 14) await h.expire();
     response.releaseHeld(); await flush(256); expect(starts).toEqual([]);
     const prefix = await h.openPrefix(); await prefix.send(0n); await prefix.send(1n); await prefix.fin();
     expect(starts).toEqual([0n, 1n, 2n]);
@@ -498,6 +583,210 @@ describe('owner-local initial warm admission', () => {
     const h = await fixture({ warm: false }); await h.accept();
     expect(h.fetches).toEqual([]); await h.live(2n);
     expect(h.media.map(e => e.payload)).toEqual([bytes(2)]);
+  });
+});
+
+describe('startup join in the time-to-first-frame breakdown', () => {
+  type Run = Awaited<ReturnType<typeof fixture>>;
+  const join = (h: { player: MoqtPlayer }) => h.player.stats.ttffBreakdown?.startupJoin ?? null;
+  const reported = async (h: { player: MoqtPlayer }) => (await createStatsSource(h.player).getStats()).get('playback');
+  const playing = async (options: Parameters<typeof fixture>[0] = {}) => { const h = await fixture({ frames: true, ...options }); h.player.play(); return h; };
+  // Run the real pipeline until the modeled renderer has presented its first frame.
+  const firstFrame = async (h: Run) => {
+    for (let i = 0; i < 100 && h.frames.length === 0; i++) { h.tick(); await flush(8); }
+    expect(h.player.stats.timeToFirstFrameMs).not.toBeNull();
+    return h.frames[0];
+  };
+
+  it.each([14, 16, 18, 22, 23] as const)('draft-%i reports next-group when decoding starts in a live group and no history was requested', async draft => {
+    const h = await playing({ draft, warm: false });
+    await h.accept(); await h.live(0n, bytes(10), 10n);
+    expect(h.fetches).toEqual([]); expect(h.frames).toEqual([]);
+    expect(join(h)).toBeNull();
+    expect(await reported(h)).not.toHaveProperty('startupJoin');
+    expect(await firstFrame(h)).toEqual(bytes(10));
+    expect(join(h)).toBe('next-group');
+    expect(await reported(h)).toMatchObject({ startupJoin: 'next-group' });
+  });
+
+  it.each([18, 22, 23] as const)('draft-%i reports current-group when decoding starts in the history', async draft => {
+    const h = await playing({ draft });
+    await h.accept(); await h.live(2n);
+    const prefix = await h.openPrefix(); await prefix.send(0n); await prefix.send(1n); await prefix.fin();
+    expect(h.frames).toEqual([]); expect(join(h)).toBeNull();
+    expect(await firstFrame(h)).toEqual(bytes(0));
+    expect(join(h)).toBe('current-group');
+    expect(await reported(h)).toMatchObject({ startupJoin: 'current-group' });
+  });
+
+  it.each([[14, 'refused'], [16, 'refused'], [18, 'refused'], [14, 'late'], [18, 'late'], [22, 'late'], [23, 'late'],
+    [18, 'incomplete'], [22, 'incomplete']] as const)('draft-%i reports next-group-fallback when the history is %s and decoding starts in a later group', async (draft, history) => {
+    vi.useFakeTimers();
+    const h = await playing({ draft });
+    await h.accept(); await h.live(0n, bytes(10), 10n);
+    if (history === 'refused') { await h.server.rejectFetch(h.fetches[0]!, varint(0x10n), 'unavailable'); await flush(256); }
+    else if (history === 'late') await h.expire();
+    else { const prefix = await h.openPrefix(); await prefix.send(1n); await prefix.fin(); }
+    expect(h.frames).toEqual([]); expect(join(h)).toBeNull();
+    expect(await firstFrame(h)).toEqual(bytes(10));
+    expect(join(h)).toBe('next-group-fallback');
+    expect(await reported(h)).toMatchObject({ startupJoin: 'next-group-fallback' });
+    expect(h.errors).toEqual([]);
+  });
+
+  it.each([18, 22] as const)('draft-%i reports next-group-fallback when the history is abandoned after its first object entered the gate', async draft => {
+    vi.useFakeTimers();
+    let reject!: (error: Error) => void;
+    const h = await playing({ draft, transform: obj => BigInt(obj.groupId) === 9n && BigInt(obj.objectId) === 0n
+      ? new Promise<MoqtObject>((_resolve, r) => { reject = r; }) : obj });
+    await h.accept(); const prefix = await h.openPrefix(); await prefix.send(0n); await h.live(0n, bytes(10), 10n);
+    expect(h.media).toEqual([]);
+    await h.expire();
+    expect(h.media.map(e => [e.group, e.object])).toEqual([[10n, 0n]]);
+    expect(join(h)).toBeNull();
+    expect(await firstFrame(h)).toEqual(bytes(10));
+    expect(join(h)).toBe('next-group-fallback');
+    reject(new Error('late transform failure')); await flush(256);
+    expect(join(h)).toBe('next-group-fallback');
+    expect(h.errors).toEqual([]);
+  });
+
+  it.each([18, 22] as const)('draft-%i reports next-group-fallback when the history has no independent object and decoding starts in a later group', async draft => {
+    const h = await playing({ draft, historyWithoutKeyframe: true });
+    await h.accept();
+    const prefix = await h.openPrefix(); await prefix.send(0n); await prefix.send(1n); await prefix.fin();
+    await h.live(0n, bytes(10), 10n);
+    expect(h.media.map(e => [e.group, e.object])).toEqual([[9n, 0n], [9n, 1n], [10n, 0n]]);
+    expect(join(h)).toBeNull();
+    expect(await firstFrame(h)).toEqual(bytes(10));
+    expect(join(h)).toBe('next-group-fallback');
+    expect(await reported(h)).toMatchObject({ startupJoin: 'next-group-fallback' });
+    expect(h.errors).toEqual([]);
+  });
+
+  it.each([18, 22] as const)('draft-%i keeps current-group when the history that started decoding then stops early', async draft => {
+    const h = await playing({ draft });
+    await h.accept(); await h.live(0n, bytes(10), 10n);
+    const prefix = await h.openPrefix(); await prefix.send(0n);
+    expect(await firstFrame(h)).toEqual(bytes(0));
+    expect(join(h)).toBe('current-group');
+    await prefix.fin();
+    for (let i = 0; i < 100 && h.frames.length < 2; i++) { h.tick(); await flush(8); }
+    expect(h.frames).toEqual([bytes(0), bytes(10)]);
+    expect(join(h)).toBe('current-group');
+    expect(h.errors).toEqual([]);
+  });
+
+  it.each([18, 22] as const)('draft-%i reports next-group when the track has no history yet', async draft => {
+    const h = await playing({ draft });
+    await h.accept(0, 70n, null); await h.live(0n, bytes(10), 10n);
+    expect(join(h)).toBeNull();
+    expect(await firstFrame(h)).toEqual(bytes(10));
+    expect(join(h)).toBe('next-group');
+  });
+
+  it.each([[16, false], [18, false], [22, false], [18, true], [22, true]] as const)('draft-%i leaves it unset when the startup SUBSCRIBE is refused (history requested: %s)', async (draft, warm) => {
+    const h = await playing({ draft, warm });
+    await h.server.rejectSubscribe(h.requests[0]!.id, varint(0x10n), 'refused'); await flush(256);
+    for (let i = 0; i < 20; i++) { h.tick(); await flush(8); }
+    expect(h.frames).toEqual([]);
+    expect(h.player.stats.ttffBreakdown).toMatchObject({ loadCalledMs: 0, firstFrameRenderedMs: null });
+    expect(join(h)).toBeNull();
+    expect(await reported(h)).not.toHaveProperty('startupJoin');
+  });
+
+  it.each(['before its first object is admitted', 'between its admitted history and the first frame'] as const)('leaves it unset when playback is reset %s', async when => {
+    const h = await playing();
+    await h.accept();
+    // Inject only the input reset that pause(), a seek and recovery perform. A public pause also ends this
+    // fixture's subscription, which would leave it unset for a different reason.
+    if (when === 'before its first object is admitted') h.manager.invalidateMediaInputs();
+    const prefix = await h.openPrefix(); await prefix.send(0n); await prefix.send(1n); await prefix.fin();
+    expect(h.media.map(e => e.payload)).toEqual([bytes(0), bytes(1)]); expect(h.frames).toEqual([]);
+    if (when !== 'before its first object is admitted') h.manager.invalidateMediaInputs();
+    expect(await firstFrame(h)).toEqual(bytes(0));
+    expect(join(h)).toBeNull();
+    expect(await reported(h)).not.toHaveProperty('startupJoin');
+  });
+
+  it('lets the video subscription decide when audio is admitted first', async () => {
+    const h = await playing({ audio: true });
+    await h.accept(1, 71n, null); await h.live(0n, bytes(40), 10n, 71n);
+    expect(h.media.map(e => e.payload)).toEqual([bytes(40)]);
+    await h.accept(0, 70n);
+    // The serving side surfaces each joining FETCH at its subscription's acceptance: audio first here.
+    const prefix = await h.openPrefix(1); await prefix.send(0n); await prefix.send(1n); await prefix.fin();
+    expect(join(h)).toBeNull();
+    expect(await firstFrame(h)).toEqual(bytes(0));
+    expect(join(h)).toBe('current-group');
+  });
+
+  // CMAF through a modeled media element: it records appended Groups, and the test announces its first frame.
+  async function mediaElementStart() {
+    const old = migrationPeer(), next = migrationPeer();
+    const append = vi.fn<MediaSourceLike['appendChunk']>();
+    const source: MediaSourceLike = { initialize: () => true, appendChunk: append, changeType: async () => {},
+      reset() {}, endOfStream() {}, destroy() {}, mediaElement: null, onFirstFrame: null, onError: null, onStall: null };
+    let transports = 0, migration: Promise<void> | undefined;
+    const player = new MoqtPlayer({
+      url: 'https://unused.example/moq', namespace: ['live', 'startup-join'], draftVersion: 18,
+      warmStartCurrentGroup: true, disableAudio: true, catalogBootstrap: 'subscribe',
+      createConnection: () => old.client as unknown as PlayerConnection,
+      createTransport: async () => transports++ === 0 ? old.start() : next.start(),
+      createMediaSource: () => source,
+      createCmafAssembler: callbacks => ({
+        push: (type, track, group, payload) => callbacks.onSegment(type, payload, track, group),
+        getEpoch: () => null, reset() {}, destroy() {}, setInitSegment() {},
+      }),
+    });
+    cleanup.push(async () => { await migration?.catch(() => {}); await player.destroy(); await old.close(); await next.close(); });
+    const catalog = new TextEncoder().encode(JSON.stringify({ version: 1, tracks: [
+      { name: 'video', namespace: 'camera/main', packaging: 'cmaf', isLive: true, role: 'video', renderGroup: 1,
+        codec: 'avc1.640028', width: 640, height: 360, bitrate: 500000, initData: Buffer.from(videoInit()).toString('base64') },
+    ] }));
+    const chunk = (group: bigint) => buildChunk({ trackId: 1, bmdt: group * 3000n,
+      samples: [{ duration: 3000, size: 4, flags: SYNC_FLAGS }], mdat: bytes(Number(group)) });
+    await player.load(); await old.accept('catalog', 100n); await old.send(100n, 1n, catalog);
+    await old.accept('video', 70n, { group: 9n, object: 0n });
+    await old.server.acceptFetch(old.fetches[0]!, { endLocation: { group: 9n, object: 1n } });
+    const prefix = await old.server.openFetchStream(old.fetches[0]!);
+    await old.server.sendFetchObject(prefix, { groupId: 9n, subgroupId: 0n, objectId: 0n, publisherPriority: 128, payload: chunk(9n) });
+    await old.server.closeFetchStream(prefix); await flush(256);
+    return { player, source, chunk, groups: () => append.mock.calls.map(call => call[3]),
+      async handOver() {
+        migration = player.migrate(next.client as unknown as PlayerConnection);
+        await flush(512); await next.accept('catalog', 100n); await next.send(100n, 1n, catalog);
+        await next.accept('video', 80n); await flush(512); await migration;
+        await next.send(80n, 20n, chunk(20n));
+      } };
+  }
+
+  it('reports current-group when a media element starts from appended history', async () => {
+    const h = await mediaElementStart();
+    expect(h.groups()).toEqual([9n]); expect(join(h)).toBeNull();
+    h.source.onFirstFrame?.();
+    expect(h.player.stats.timeToFirstFrameMs).not.toBeNull();
+    expect(join(h)).toBe('current-group');
+    expect(await reported(h)).toMatchObject({ startupJoin: 'current-group' });
+  });
+
+  it('leaves it unset when the session is handed over before the first frame', async () => {
+    const h = await mediaElementStart();
+    await h.handOver();
+    expect(h.groups()).toEqual([9n, 20n]);
+    h.source.onFirstFrame?.();
+    expect(h.player.stats.timeToFirstFrameMs).not.toBeNull();
+    expect(join(h)).toBeNull();
+    expect(await reported(h)).not.toHaveProperty('startupJoin');
+  });
+
+  it('reports nothing for audio alone on the frame path, which has no first-frame moment', async () => {
+    const h = await fixture({ audioOnly: true }); h.player.play();
+    await h.accept(); const prefix = await h.openPrefix(); await prefix.send(0n); await prefix.send(1n); await prefix.fin();
+    for (let i = 0; i < 20; i++) { h.tick(); await flush(8); }
+    expect(h.media.map(e => e.payload)).toEqual([bytes(0), bytes(1)]);
+    expect(h.player.stats.timeToFirstFrameMs).toBeNull();
+    expect(join(h)).toBeNull();
   });
 });
 

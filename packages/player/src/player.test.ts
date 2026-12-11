@@ -88,6 +88,9 @@ function createMockAdapter(): MoqtConnection & {
     requestUpdate: vi.fn(async () => varint(nextRequestId++)),
     unsubscribe: vi.fn(async () => {}),
     fetch: vi.fn(async () => varint(nextRequestId++)),
+    joiningFetch: vi.fn(async (options: Parameters<MoqtConnection['joiningFetch']>[0]) => {
+      const id = varint(nextRequestId++); options.onRequestId?.(id); return id;
+    }),
     fetchCancel: vi.fn(async () => {}),
     // Mirrors the real contract: the pre-send ownership hook fires between
     // request-ID allocation and wire emission, so a caller can register before
@@ -12784,7 +12787,7 @@ describe('MSE gap-jump escalation and wiring', () => {
     const cancel = vi.fn();
     (mockMs as any).cancelStallEpisode = cancel;
     player.play();
-    (player as any).timelineState = { entries: [] };   // seek will reject
+    (player as any).roleTimeline.video = { state: { entries: [] } };   // seek will reject
 
     mockMs.onStall(250);
     await expect(player.seek(1_000)).rejects.toThrow(/timeline/);
