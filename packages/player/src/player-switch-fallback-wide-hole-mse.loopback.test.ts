@@ -738,21 +738,40 @@ describe.each([18, 22] as const)('gap recovery ownership, draft %s', draft => {
   });
 });
 
-// Ordinary audio delivery: receiving evidence may veto recovery, but does not
-// extend the append reorder window when an older group's tail is still open.
+// Audio delivery behind an older group's open stream: the successor waits for
+// that stream (a retransmitted tail lands after the next group's first object on
+// a long path), bounded by the receiving-group wait when the tail never comes.
 describe.each([18, 22] as const)('audio append hold behind an open older group, draft %s', draft => {
-  it('appends the successor after the ordinary 250 ms reorder window', async () => {
+  it('appends the successor after the receiving-group wait when the tail never arrives', async () => {
     const f = await fixture(draft, { controlledClock: true });
     try {
       f.player.play();
       for (const g of [1n, 2n, 3n]) { await f.pub.publishGroup('video', g); await f.pub.publishGroup('audio', g); }
       await f.pub.publish('audio', 4n, 0n); // Keep group 4's stream open.
       await f.pub.publishGroup('audio', 5n);
-      await f.advance(200);
+      await f.advance(1_900);
       expect(f.appended('audio')).not.toContain('5/0');
-      await f.advance(100);
+      await f.advance(200);
       expect(f.appended('audio')).toEqual(expect.arrayContaining(['5/0', '5/1', '5/2']));
       expect(f.video.seekCount).toBe(0);
+      expect(f.fatal).toEqual([]);
+    } finally { await f.destroy(); }
+  });
+
+  it('appends a late tail of the older group before the successor', async () => {
+    const f = await fixture(draft, { controlledClock: true });
+    try {
+      f.player.play();
+      for (const g of [1n, 2n, 3n]) { await f.pub.publishGroup('video', g); await f.pub.publishGroup('audio', g); }
+      await f.pub.publish('audio', 4n, 0n);
+      await f.pub.publishGroup('audio', 5n);
+      await f.advance(1_300);
+      expect(f.appended('audio')).not.toContain('5/0');
+      await f.pub.publish('audio', 4n, 1n); await f.pub.publish('audio', 4n, 2n, { closeGroup: true });
+      await f.advance(50);
+      const audio = f.appended('audio');
+      expect(audio).toEqual(expect.arrayContaining(['4/1', '4/2', '5/0']));
+      expect(audio.indexOf('4/2')).toBeLessThan(audio.indexOf('5/0'));
       expect(f.fatal).toEqual([]);
     } finally { await f.destroy(); }
   });
