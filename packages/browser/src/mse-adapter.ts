@@ -1042,6 +1042,35 @@ export class MseMediaSource implements MediaSourceLike {
   /** Enable diagnostic logging (MSE init, changeType, append details). */
   debug = false;
 
+  private staleDiscardLogs = 0;
+
+  /** Lab diagnostic: one line per payload dropped as older than the committed group or late-append floor. */
+  private logStaleDiscard(
+    site: string, mediaType: 'video' | 'audio', trackName: string, groupId: bigint | undefined,
+    floor: bigint | number | undefined, data: Uint8Array, ranges?: readonly SegmentTimeRange[] | null,
+  ): void {
+    if (this.staleDiscardLogs >= 500) return;
+    this.staleDiscardLogs++;
+    try { this.writeStaleDiscard(site, mediaType, trackName, groupId, floor, data, ranges); }
+    catch { /* Diagnostics never affect playback. */ }
+  }
+
+  private writeStaleDiscard(
+    site: string, mediaType: 'video' | 'audio', trackName: string, groupId: bigint | undefined,
+    floor: bigint | number | undefined, data: Uint8Array, ranges?: readonly SegmentTimeRange[] | null,
+  ): void {
+    let media = ranges;
+    if (media === undefined) {
+      try { media = readSegmentTimeRanges(data, mediaType === 'video' ? this.videoTrex : this.audioTrex, () => {}); }
+      catch { media = null; }
+    }
+    const buffer = mediaType === 'video' ? this.videoBuffer : this.audioBuffer;
+    const fmt = media?.length ? media.map(r => `[${r.startTime}-${r.endTime})x${r.sampleCount}`).join(',') : 'n/a';
+    console.warn(`[MSE] stale discard (${site}): ${mediaType} track="${trackName}" group=${groupId ?? 'n/a'} `
+      + `floor=${floor ?? 'n/a'} bytes=${data.byteLength} media=${fmt} `
+      + `buffered=[${buffer ? fmtRanges(safeBuffered(buffer)) : 'n/a'}] currentTime=${this.video.currentTime}`);
+  }
+
   private logDebug(msg: string, ...args: unknown[]): void {
     if (this.debug) console.log(msg, ...args);
   }
@@ -1946,6 +1975,7 @@ export class MseMediaSource implements MediaSourceLike {
       const key = `${mediaType}:${trackIdentity}`;
       const floor = this.committedGroupFloor.get(key);
       if (floor !== undefined && groupId < floor) {
+        this.logStaleDiscard('append', mediaType, trackName, groupId, floor, data);
         this.appendOutcome(token, 'discarded', 'stale group');
         return;
       }
@@ -2694,6 +2724,7 @@ export class MseMediaSource implements MediaSourceLike {
         const floor = this.committedGroupFloor.get(`${mediaType}:${entry.trackIdentity}`);
         if (floor !== undefined && entry.groupId < floor) {
           queue.splice(index, 1);
+          this.logStaleDiscard('queue', mediaType, entry.trackName, entry.groupId, floor, entry.data, entry.ranges);
           if (this.appendGapWait[mediaType]?.entry === entry) this.clearAppendGap(mediaType);
           this.appendOutcome(entry.token, 'discarded', 'stale group');
           if (this.destroyed || generation !== this.bufferGen) return;
@@ -4452,6 +4483,7 @@ export class MseMediaSource implements MediaSourceLike {
 
       const lateFloor = this.lateAppendFloor[mediaType].get(trackIdentity);
       if (lateFloor !== undefined && ranges.every(range => range.endTime <= lateFloor)) {
+        this.logStaleDiscard('late', mediaType, trackName, groupId, lateFloor, data, ranges);
         this.appendOutcome(token, 'discarded', 'late segment');
         return;
       }

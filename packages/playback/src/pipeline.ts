@@ -457,8 +457,16 @@ export class PlaybackPipeline {
         this.skippedGroups.set(groupId, groupId === this.lastConsumedGroupId ? this.nextExpectedObjectId : 0n);
         if (this.skippedGroups.size > 32) this.skippedGroups.delete(this.skippedGroups.keys().next().value!);
     }
-    private countStaleObject(obj: MoqtObjectData): void {
+    private staleLogs = 0;
+    private countStaleObject(obj: MoqtObjectData, site = 'other'): void {
         this.discardedObjects['stale group']++;
+        // Lab diagnostic: which old-group objects are dropped, and against which floor.
+        if (this.staleLogs < 500) {
+            this.staleLogs++;
+            console.warn(`[pipeline] stale discard (${site}): ${this.mediaType} group=${obj.groupId} object=${obj.objectId} `
+                + `lastConsumedGroup=${this.lastConsumedGroupId} minAcceptGroup=${this.minAcceptGroupId} `
+                + `pendingGroup=${this.pendingBatch?.wireObject.groupId ?? 'n/a'}`);
+        }
         const firstUnplayed = this.skippedGroups.get(obj.groupId);
         if (firstUnplayed !== undefined && obj.objectId >= firstUnplayed) this._staleObjectsDiscardedFromSkippedGroups++;
     }
@@ -654,11 +662,11 @@ export class PlaybackPipeline {
         // from groups already consumed during normal forward progress.
         // Late-arriving old groups from QUIC reordering can poison decode
         // order and cause blockiness.
-        if (obj.groupId < this.minAcceptGroupId) { this.countStaleObject(obj); inputs?.report(token, 'stale group'); return; }
-        if (this.lastConsumedGroupId >= 0n && obj.groupId < this.lastConsumedGroupId) { this.countStaleObject(obj); inputs?.report(token, 'stale group'); return; }
-        if (this.pendingBatch && obj.groupId < this.pendingBatch.wireObject.groupId) { this.countStaleObject(obj); inputs?.report(token, 'stale group'); return; }
+        if (obj.groupId < this.minAcceptGroupId) { this.countStaleObject(obj, 'minAccept'); inputs?.report(token, 'stale group'); return; }
+        if (this.lastConsumedGroupId >= 0n && obj.groupId < this.lastConsumedGroupId) { this.countStaleObject(obj, 'consumed'); inputs?.report(token, 'stale group'); return; }
+        if (this.pendingBatch && obj.groupId < this.pendingBatch.wireObject.groupId) { this.countStaleObject(obj, 'pending'); inputs?.report(token, 'stale group'); return; }
         const initialObject = this.initialSampleKey === undefined ? undefined : this.sampleBatches?.get(this.initialSampleKey)?.wireObject;
-        if (initialObject && obj.groupId < initialObject.groupId) { this.countStaleObject(obj); inputs?.report(token, 'stale group'); return; }
+        if (initialObject && obj.groupId < initialObject.groupId) { this.countStaleObject(obj, 'initial'); inputs?.report(token, 'stale group'); return; }
         if (initialObject && obj.groupId === initialObject.groupId && obj.objectId < initialObject.objectId) { this.discardedObjects['treated as a replay']++; inputs?.report(token, 'treated as a replay'); return; }
         // Reject already-consumed objects from the current group.
         if (obj.groupId === this.lastConsumedGroupId && obj.objectId < this.nextExpectedObjectId) { this.discardedObjects['treated as a replay']++; inputs?.report(token, 'treated as a replay'); return; }
