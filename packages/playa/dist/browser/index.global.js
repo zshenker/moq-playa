@@ -28,9 +28,6 @@ var PlayaPlayer = (() => {
     detectStrategy: () => detectStrategy2
   });
 
-  // ../player/dist/connection-failure.js
-  var failedConnections = /* @__PURE__ */ new WeakSet();
-
   // ../loc/dist/types.js
   var Loc01PropertyId = {
     /** Wall-clock capture time in microseconds. @see loc-01 §2.3.1.1 */
@@ -14469,766 +14466,3151 @@ var PlayaPlayer = (() => {
     };
   }
 
-  // ../player/dist/msf-payload.js
-  var MAX_EXPANDED = 8 * 1024 * 1024;
-  function compressionFormat(payload) {
-    try {
-      const value = JSON.parse(new TextDecoder().decode(payload));
-      if (value?.streamingFormat !== void 0 || typeof value?.version === "number")
+  // ../playback/dist/jitter-buffer.js
+  function compare(a, b) {
+    if (a.groupId < b.groupId)
+      return -1;
+    if (a.groupId > b.groupId)
+      return 1;
+    if (a.objectId < b.objectId)
+      return -1;
+    if (a.objectId > b.objectId)
+      return 1;
+    return 0;
+  }
+  var JitterBuffer = class {
+    heap = [];
+    maxDepth;
+    constructor(maxDepth) {
+      this.maxDepth = maxDepth;
+    }
+    /** Number of objects currently buffered. */
+    get size() {
+      return this.heap.length;
+    }
+    /**
+     * Insert an object into the buffer.
+     * @returns true if accepted, false if buffer is full.
+     */
+    insert(obj) {
+      if (this.heap.length >= this.maxDepth)
         return false;
-      if (value?.version !== void 0)
-        return ["1", "draft-01", "draft-02"].includes(value.version);
-    } catch {
-    }
-    return void 0;
-  }
-  async function gunzip(payload) {
-    const source = new ReadableStream({ start(controller) {
-      controller.enqueue(payload.slice());
-      controller.close();
-    } });
-    const reader = source.pipeThrough(new DecompressionStream("gzip")).getReader();
-    const chunks = [];
-    let size = 0;
-    try {
-      for (; ; ) {
-        const { done, value } = await reader.read();
-        if (done)
-          break;
-        size += value.byteLength;
-        if (size > MAX_EXPANDED)
-          throw new Error("expanded payload exceeds 8 MiB");
-        chunks.push(value);
-      }
-    } catch (error) {
-      await reader.cancel().catch(() => {
-      });
-      throw new Error(`MSF_COMPRESSION 1: ${error instanceof Error ? error.message : String(error)}`);
-    } finally {
-      reader.releaseLock();
-    }
-    const bytes = new Uint8Array(size);
-    let offset = 0;
-    for (const chunk of chunks) {
-      bytes.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    return bytes;
-  }
-  function prepareMsfPayload(payload, properties2, track, draft, supported, catalog = false) {
-    const enabled = catalog ? compressionFormat(payload) ?? supported : supported;
-    if (enabled === false)
-      return payload;
-    const profile = locWireProfileForDraft(draft);
-    const value = track.get(0x78n)?.[0] ?? (properties2 ? decodePropertyBlock(properties2, 0, { profile }).entries.find((p) => p.id === 0x78n)?.value : void 0) ?? 0n;
-    if (value === 0n)
-      return payload;
-    if (value !== 1n)
-      throw new Error(`MSF_COMPRESSION ${String(value)} is unsupported`);
-    return gunzip(payload).then((bytes) => catalog && compressionFormat(bytes) === false ? payload : bytes);
-  }
-  var MsfPayloadQueue = class {
-    tasks = [];
-    busy = false;
-    replaying = false;
-    count = 0;
-    pumping = false;
-    defer(action) {
-      if (this.replaying || !this.busy && !this.tasks.length)
-        return false;
-      this.tasks.push(() => {
-        this.replaying = true;
-        try {
-          action();
-        } finally {
-          this.replaying = false;
-        }
-      });
+      this.heap.push(obj);
+      this.bubbleUp(this.heap.length - 1);
       return true;
     }
-    run(prepare, consume, failure, current) {
-      if (this.count >= 256) {
-        failure(new Error("MSF_COMPRESSION preparation queue exceeded its bound"));
-        return;
+    /**
+     * Peek at the minimum object without removing it.
+     */
+    peek() {
+      return this.heap[0];
+    }
+    /**
+     * Remove and return the minimum object.
+     */
+    extract() {
+      if (this.heap.length === 0)
+        return void 0;
+      const min = this.heap[0];
+      const last = this.heap.pop();
+      if (this.heap.length > 0) {
+        this.heap[0] = last;
+        this.sinkDown(0);
       }
-      this.count++;
-      const finish = (bytes, error) => {
-        this.count--;
-        this.busy = true;
-        try {
-          if (current()) {
-            if (error !== void 0)
-              failure(error instanceof Error ? error : new Error(String(error)));
-            else {
-              this.replaying = true;
-              try {
-                consume(bytes);
-              } catch (cause) {
-                if (current())
-                  failure(cause instanceof Error ? cause : new Error(String(cause)));
-              } finally {
-                this.replaying = false;
-              }
+      return min;
+    }
+    /**
+     * Check if the object at (groupId, objectId) is the minimum in the buffer.
+     */
+    hasContiguous(groupId, objectId) {
+      if (this.heap.length === 0)
+        return false;
+      const top = this.heap[0];
+      return top.groupId === groupId && top.objectId === objectId;
+    }
+    /**
+     * Remove and return all objects for a given group, in sorted order.
+     */
+    drainGroup(groupId) {
+      const result = [];
+      const remaining = [];
+      for (const obj of this.heap) {
+        if (obj.groupId === groupId) {
+          result.push(obj);
+        } else {
+          remaining.push(obj);
+        }
+      }
+      result.sort(compare);
+      this.heap.length = 0;
+      for (const obj of remaining) {
+        this.heap.push(obj);
+      }
+      this.rebuild();
+      return result;
+    }
+    /**
+     * Remove all objects with groupId less than the given threshold.
+     * @returns Number of objects removed.
+     */
+    discardBefore(groupId) {
+      const remaining = [];
+      let removed = 0;
+      for (const obj of this.heap) {
+        if (obj.groupId < groupId) {
+          removed++;
+        } else {
+          remaining.push(obj);
+        }
+      }
+      this.heap.length = 0;
+      for (const obj of remaining) {
+        this.heap.push(obj);
+      }
+      this.rebuild();
+      return removed;
+    }
+    /**
+     * Evict the least-important object from the buffer.
+     *
+     * Finds the data object with the highest publisherPriority number
+     * (= lowest importance per §7: "lower priority number indicates higher
+     * priority"). Tiebreaker: oldest group (lowest groupId).
+     *
+     * Gap objects and objects with undefined priority are not evictable.
+     *
+     * @returns The evicted object, or undefined if no candidate exists.
+     * @see draft-ietf-moq-transport-16 §7 (Priority-based dropping)
+     */
+    evictLowestImportance() {
+      if (this.heap.length === 0)
+        return void 0;
+      let worstIdx = -1;
+      let worstPriority = -1;
+      let worstGroupId = -1n;
+      for (let i = 0; i < this.heap.length; i++) {
+        const obj = this.heap[i];
+        if (obj.kind !== "data" || obj.publisherPriority === void 0)
+          continue;
+        const p = obj.publisherPriority;
+        if (p > worstPriority || p === worstPriority && obj.groupId < worstGroupId) {
+          worstIdx = i;
+          worstPriority = p;
+          worstGroupId = obj.groupId;
+        }
+      }
+      if (worstIdx === -1)
+        return void 0;
+      const evicted = this.heap[worstIdx];
+      const last = this.heap.pop();
+      if (worstIdx < this.heap.length) {
+        this.heap[worstIdx] = last;
+        this.rebuild();
+      }
+      return evicted;
+    }
+    /**
+     * Clear all buffered objects.
+     */
+    clear() {
+      this.heap.length = 0;
+    }
+    // ─── Heap internals ─────────────────────────────────────────────
+    bubbleUp(index2) {
+      while (index2 > 0) {
+        const parentIdx = index2 - 1 >> 1;
+        if (compare(this.heap[index2], this.heap[parentIdx]) >= 0)
+          break;
+        this.swap(index2, parentIdx);
+        index2 = parentIdx;
+      }
+    }
+    sinkDown(index2) {
+      const length = this.heap.length;
+      while (true) {
+        let smallest = index2;
+        const left = 2 * index2 + 1;
+        const right = 2 * index2 + 2;
+        if (left < length && compare(this.heap[left], this.heap[smallest]) < 0) {
+          smallest = left;
+        }
+        if (right < length && compare(this.heap[right], this.heap[smallest]) < 0) {
+          smallest = right;
+        }
+        if (smallest === index2)
+          break;
+        this.swap(index2, smallest);
+        index2 = smallest;
+      }
+    }
+    swap(i, j) {
+      const tmp = this.heap[i];
+      this.heap[i] = this.heap[j];
+      this.heap[j] = tmp;
+    }
+    /** Rebuild the heap from an unordered array (O(n)). */
+    rebuild() {
+      for (let i = (this.heap.length >> 1) - 1; i >= 0; i--) {
+        this.sinkDown(i);
+      }
+    }
+  };
+
+  // ../playback/dist/gap-detector.js
+  var GapAction = {
+    /** Continue waiting for the missing group. */
+    WAIT: "wait",
+    /** Skip forward to the next available group with a keyframe. */
+    SKIP_FORWARD: "skip_forward",
+    /** Track has ended. */
+    TRACK_ENDED: "track_ended"
+  };
+  var GapDetector = class {
+    _gapTimeoutUs;
+    clock;
+    /** Set of group IDs explicitly terminated via END_OF_GROUP. */
+    endedGroups = /* @__PURE__ */ new Set();
+    /** Whether END_OF_TRACK has been received. */
+    trackEnded = false;
+    /** Earliest observation time for each group. */
+    groupFirstSeenUs = /* @__PURE__ */ new Map();
+    constructor(config) {
+      this._gapTimeoutUs = config.gapTimeoutUs;
+      this.clock = config.clock;
+    }
+    /** Current gap timeout in microseconds. Mutable for adaptive tolerance. */
+    get gapTimeoutUs() {
+      return this._gapTimeoutUs;
+    }
+    set gapTimeoutUs(value) {
+      this._gapTimeoutUs = value;
+    }
+    /**
+     * Notify that an object has been received for a group.
+     * Records the observation time for timeout calculations.
+     */
+    observeGroup(groupId) {
+      if (!this.groupFirstSeenUs.has(groupId)) {
+        this.groupFirstSeenUs.set(groupId, this.clock.now());
+      }
+    }
+    /**
+     * Notify that an END_OF_GROUP status was received.
+     * @see draft-ietf-moq-transport-16 §10.2.1.1 — ObjectStatus 0x3
+     */
+    observeEndOfGroup(groupId) {
+      this.endedGroups.add(groupId);
+    }
+    /**
+     * Notify that an END_OF_TRACK status was received.
+     * @see draft-ietf-moq-transport-16 §10.2.1.1 — ObjectStatus 0x4
+     */
+    observeEndOfTrack() {
+      this.trackEnded = true;
+    }
+    /** Whether the track has ended. */
+    get isTrackEnded() {
+      return this.trackEnded;
+    }
+    /** Reset all state — used when resuming after pause on a live stream. */
+    reset() {
+      this.endedGroups.clear();
+      this.trackEnded = false;
+      this.groupFirstSeenUs.clear();
+    }
+    /**
+     * Evaluate the current gap state.
+     *
+     * @param lastConsumedGroupId The last group fully consumed by the decoder
+     * @param availableGroupIds Groups currently buffered (sorted ascending)
+     * @returns Decision: WAIT, SKIP_FORWARD, or TRACK_ENDED
+     */
+    evaluate(lastConsumedGroupId, availableGroupIds) {
+      if (this.trackEnded && availableGroupIds.length === 0) {
+        return { action: GapAction.TRACK_ENDED };
+      }
+      if (availableGroupIds.length === 0) {
+        return { action: GapAction.WAIT };
+      }
+      const nextExpected = lastConsumedGroupId + 1n;
+      const sorted = [...availableGroupIds].sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
+      const firstAvailable = sorted[0];
+      if (firstAvailable <= nextExpected) {
+        return { action: GapAction.WAIT };
+      }
+      let allEnded = true;
+      for (let g = nextExpected; g < firstAvailable; g++) {
+        if (!this.endedGroups.has(g)) {
+          allEnded = false;
+          break;
+        }
+      }
+      if (allEnded) {
+        return { action: GapAction.SKIP_FORWARD, targetGroupId: firstAvailable };
+      }
+      const now = this.clock.now();
+      const firstSeenAt = this.groupFirstSeenUs.get(firstAvailable);
+      if (firstSeenAt !== void 0) {
+        const elapsed = now - firstSeenAt;
+        if (elapsed >= this.gapTimeoutUs) {
+          return { action: GapAction.SKIP_FORWARD, targetGroupId: firstAvailable };
+        }
+      }
+      return { action: GapAction.WAIT };
+    }
+    hasObservedGroup(groupId) {
+      return this.groupFirstSeenUs.has(groupId);
+    }
+  };
+
+  // ../playback/dist/decoder-state.js
+  var DecoderState = {
+    /** Not yet configured. */
+    IDLE: "idle",
+    /** Configured but waiting for a keyframe. */
+    NEEDS_KEYFRAME: "needs_keyframe",
+    /** Actively decoding. */
+    DECODING: "decoding",
+    /** Track ended. */
+    ENDED: "ended"
+  };
+  var DecoderStateMachine = class {
+    _state = DecoderState.IDLE;
+    _mediaType;
+    lastConfig = null;
+    constructor(mediaType) {
+      this._mediaType = mediaType;
+    }
+    get state() {
+      return this._state;
+    }
+    get mediaType() {
+      return this._mediaType;
+    }
+    /**
+     * Provide codec configuration.
+     *
+     * If the config is identical to the last one, skip reconfiguration
+     * (stay in current state). This avoids resetting to NEEDS_KEYFRAME
+     * on every group boundary when the server sends videoConfig on
+     * every group's first object with unchanged codec parameters.
+     *
+     * Transitions IDLE/DECODING → NEEDS_KEYFRAME (video) or DECODING (audio)
+     * only when the config actually changes.
+     */
+    configure(config) {
+      if (this.lastConfig !== null && this.configEquals(this.lastConfig, config)) {
+        return { action: "skip", reason: "config unchanged" };
+      }
+      this.lastConfig = config;
+      if (this._mediaType === "audio") {
+        this._state = DecoderState.DECODING;
+      } else {
+        this._state = DecoderState.NEEDS_KEYFRAME;
+      }
+      return { action: "configure", config };
+    }
+    /** Byte-level config comparison. */
+    configEquals(a, b) {
+      if (a.length !== b.length)
+        return false;
+      for (let i = 0; i < a.length; i++) {
+        if (a[i] !== b[i])
+          return false;
+      }
+      return true;
+    }
+    /**
+     * Process a video chunk.
+     * @see draft-ietf-moq-loc-01 §2.3.2.2 (VideoFrameMarking)
+     */
+    processVideoChunk(chunk, marking) {
+      if (this._state === DecoderState.IDLE || this._state === DecoderState.ENDED) {
+        return { action: "skip", reason: `decoder is ${this._state}` };
+      }
+      if (this._state === DecoderState.NEEDS_KEYFRAME) {
+        const isKeyframe = marking?.independent === true;
+        if (!isKeyframe) {
+          return { action: "skip", reason: "waiting for keyframe" };
+        }
+        this._state = DecoderState.DECODING;
+        return { action: "decode", chunk };
+      }
+      return { action: "decode", chunk };
+    }
+    /**
+     * Process an audio chunk. Audio codecs (Opus, AAC-LC) produce
+     * independently decodable frames — no keyframe gating needed.
+     */
+    processAudioChunk(chunk) {
+      if (this._state === DecoderState.IDLE || this._state === DecoderState.ENDED) {
+        return { action: "skip", reason: `decoder is ${this._state}` };
+      }
+      this._state = DecoderState.DECODING;
+      return { action: "decode", chunk };
+    }
+    /**
+     * Signal a gap — decoder needs to wait for next keyframe (video only).
+     * Audio: stays in DECODING since all chunks are independently decodable.
+     */
+    notifyGap() {
+      if (this._mediaType === "audio") {
+        return { action: "reset", reason: "gap detected (audio will resume immediately)" };
+      }
+      this._state = DecoderState.NEEDS_KEYFRAME;
+      return { action: "reset", reason: "gap detected" };
+    }
+    /** Start a different track without reconfiguring identical codec bytes. */
+    notifyTrackSwitch() {
+      this._state = this.lastConfig === null ? DecoderState.IDLE : this._mediaType === "audio" ? DecoderState.DECODING : DecoderState.NEEDS_KEYFRAME;
+      return { action: "reset", reason: "track changed" };
+    }
+    /**
+     * Signal track ended.
+     * @see draft-ietf-moq-transport-16 §10.2.1.1
+     */
+    notifyTrackEnded() {
+      this._state = DecoderState.ENDED;
+      return { action: "flush" };
+    }
+  };
+
+  // ../playback/dist/sync.js
+  var DEFAULT_DROP_THRESHOLD_US = 5e5;
+  var DEFAULT_WALL_CLOCK = { now: () => Date.now() * 1e3 };
+  var SyncController = class {
+    _driftThresholdUs;
+    dropThresholdUs;
+    clock;
+    /** Local clock time when audio reference was set. */
+    localBaselineUs;
+    referenceRevision = 0;
+    /** CaptureTimestamp of the audio reference sample. */
+    captureBaselineUs;
+    /** Accumulated drift measurement. */
+    _currentDriftUs = 0;
+    /**
+     * Video join offset — shifts video render times forward during live join.
+     *
+     * When joining a live stream, video starts from the GOP boundary
+     * (which has an older CaptureTimestamp than the current audio).
+     * This offset shifts video render times forward so the first frames
+     * render in the future instead of the past, preventing startup stutter.
+     *
+     * Snaps to zero when the video timeline catches up to the audio live edge.
+     * Audio render times are unaffected.
+     */
+    _videoJoinOffsetUs = 0;
+    // ── Capture-age diagnostics ─────────────────────────────────────────
+    wallClock;
+    _captureTimestampAgeUs = null;
+    /** Latest age per timestamp source whose latest observation was measurable,
+     *  in measurement order (the last entry is the most recent). */
+    _captureTimestampAgeBySource = /* @__PURE__ */ new Map();
+    constructor(config) {
+      this._driftThresholdUs = config.driftThresholdUs;
+      this.dropThresholdUs = config.dropThresholdUs ?? DEFAULT_DROP_THRESHOLD_US;
+      this.clock = config.clock;
+      this.wallClock = config.wallClock ?? DEFAULT_WALL_CLOCK;
+    }
+    /** Whether a sync reference has been established. */
+    get hasReference() {
+      return this.localBaselineUs !== void 0;
+    }
+    /** Current drift magnitude in microseconds. */
+    get currentDriftUs() {
+      return this._currentDriftUs;
+    }
+    /** Current drift threshold in microseconds. Mutable for adaptive tolerance. */
+    get driftThresholdUs() {
+      return this._driftThresholdUs;
+    }
+    set driftThresholdUs(value) {
+      this._driftThresholdUs = value;
+    }
+    /**
+     * Whether PRESENTATION SCHEDULE drift exceeds the threshold.
+     *
+     * Deliberately has NO live-join suppression. The exact queued schedule
+     * already contains the join offset, so missing that schedule during a join
+     * is a real miss. (The legacy PTS-era metric needed the suppression because
+     * the offset itself showed up as drift; see {@link needsResync}.)
+     */
+    get presentationDriftExceeded() {
+      return Math.abs(this._currentDriftUs) >= this._driftThresholdUs;
+    }
+    /**
+     * @deprecated Threshold check for the legacy {@link reportActualRenderTime}
+     * metric, retaining its live-join suppression. Use
+     * {@link presentationDriftExceeded} with schedule-based measurement.
+     */
+    get needsResync() {
+      if (this._videoJoinOffsetUs > 0)
+        return false;
+      return Math.abs(this._currentDriftUs) >= this._driftThresholdUs;
+    }
+    /**
+     * Legacy numeric alias for captureTimestampAgeUs; 0 also means unavailable.
+     * This uncorrected clock difference is not verified presentation latency.
+     * @see draft-ietf-moq-loc-01 §2.3.1.1
+     */
+    get latencyUs() {
+      return this._captureTimestampAgeUs ?? 0;
+    }
+    /** Latest receiver-wall-clock minus capture timestamp, in microseconds.
+     * Null before a wall-clock observation, after reset, and while no source's
+     * latest observation is measurable (see observeCaptureTimestamp).
+     * May be zero or negative; no sender/receiver clock correction is implied.
+     */
+    get captureTimestampAgeUs() {
+      return this._captureTimestampAgeUs;
+    }
+    /**
+     * Establish sync reference from an audio sample.
+     * Maps captureTimestamp to the current local clock time.
+     * Resets drift measurement.
+     *
+     * @param captureTimestampUs CaptureTimestamp in microseconds
+     */
+    setAudioReference(captureTimestampUs) {
+      const revision = ++this.referenceRevision;
+      const now = this.clock.now();
+      if (revision !== this.referenceRevision)
+        return;
+      this.localBaselineUs = now;
+      this.captureBaselineUs = captureTimestampUs;
+      this._currentDriftUs = 0;
+    }
+    /**
+     * Establish sync reference from a video frame (video-only mode).
+     * No-op if a reference already exists — audio has priority.
+     *
+     * @param captureTimestampUs CaptureTimestamp of the first video frame
+     */
+    setVideoReference(captureTimestampUs) {
+      if (this.hasReference)
+        return;
+      const revision = ++this.referenceRevision;
+      const now = this.clock.now();
+      if (revision !== this.referenceRevision)
+        return;
+      this.localBaselineUs = now;
+      this.captureBaselineUs = captureTimestampUs;
+      this._currentDriftUs = 0;
+    }
+    /** Move the shared reference later by positive finite microseconds, preserving drift.
+     * No-op without a reference or for other amounts. Retire old queued output before resuming. */
+    slipReference(byUs) {
+      if (this.localBaselineUs === void 0 || !Number.isFinite(byUs) || byUs <= 0)
+        return;
+      this.localBaselineUs += byUs;
+    }
+    /** Move the shared reference earlier for audio and video, giving back playout latency.
+     * Positive finite microseconds only; otherwise, or without a reference, a no-op.
+     * Preserves drift; the caller must retire output scheduled on the old timeline. */
+    advanceReference(byUs) {
+      if (this.localBaselineUs === void 0 || !Number.isFinite(byUs) || byUs <= 0)
+        return;
+      this.localBaselineUs -= byUs;
+    }
+    /** Current video join offset in microseconds. 0 = no offset active. */
+    get videoJoinOffsetUs() {
+      return this._videoJoinOffsetUs;
+    }
+    /**
+     * Apply video join re-anchor for live stream join.
+     *
+     * Called when the first video keyframe is decoded after a live join.
+     * Computes an offset that shifts video render times forward so the
+     * first frame renders at `now + cushion` instead of in the past.
+     *
+     * The offset is a constant added to all video render times. It preserves
+     * inter-frame timing (33ms spacing) while shifting the whole timeline.
+     * Snaps to zero when video catches up to the live edge.
+     *
+     * @param firstKeyframeCaptureUs CaptureTimestamp of the first keyframe
+     * @param cushionUs Extra future cushion (default: 16ms ≈ 1 rAF tick)
+     */
+    onVideoJoin(firstKeyframeCaptureUs, cushionUs = 16e3) {
+      if (this.localBaselineUs === void 0 || this.captureBaselineUs === void 0)
+        return;
+      const revision = this.referenceRevision;
+      const naiveRenderTimeUs = this.localBaselineUs + Number(firstKeyframeCaptureUs - this.captureBaselineUs);
+      const nowUs = this.clock.now();
+      if (revision !== this.referenceRevision)
+        return;
+      const gapUs = nowUs + cushionUs - naiveRenderTimeUs;
+      if (gapUs > 0) {
+        this._videoJoinOffsetUs = gapUs;
+      }
+    }
+    /**
+     * Compute render timing for a video frame.
+     *
+     * @param captureTimestampUs CaptureTimestamp in microseconds
+     */
+    computeVideoRenderTime(captureTimestampUs) {
+      const revision = this.referenceRevision;
+      const timing = this.computeRenderTime(captureTimestampUs);
+      if (timing === null)
+        return null;
+      if (this._videoJoinOffsetUs > 0) {
+        const adjustedRenderTimeUs = timing.renderTimeUs + this._videoJoinOffsetUs;
+        const nowUs = this.clock.now();
+        if (revision !== this.referenceRevision)
+          return null;
+        if (timing.renderTimeUs > nowUs) {
+          this._videoJoinOffsetUs = 0;
+          return timing;
+        }
+        const offsetUs = adjustedRenderTimeUs - nowUs;
+        return {
+          renderTimeUs: adjustedRenderTimeUs,
+          offsetUs,
+          shouldDrop: offsetUs < -this.dropThresholdUs
+        };
+      }
+      return timing;
+    }
+    /**
+     * Compute render timing for an audio sample.
+     *
+     * @param captureTimestampUs CaptureTimestamp in microseconds
+     * @param outputDelayUs Downstream delay used only for late admission.
+     * Returned render time and offset stay nominal; callers add the delay once.
+     */
+    computeAudioRenderTime(captureTimestampUs, outputDelayUs = 0) {
+      if (!Number.isFinite(outputDelayUs) || outputDelayUs < 0) {
+        throw new RangeError("Audio output delay must be finite and nonnegative");
+      }
+      return this.computeRenderTime(captureTimestampUs, outputDelayUs);
+    }
+    /**
+     * Record PRESENTATION SCHEDULE drift: did the renderer present the frame
+     * when it was told to?
+     *
+     * `scheduledUs` must be the EXACT timestamp stored with the rendered frame.
+     * It already accounts for the playout cushion actually applied to that
+     * frame, the live-join offset, decode-output recomputation and late-frame
+     * handling — none of which may be recomputed or subtracted later, because an
+     * adaptive cushion can move between enqueue and presentation.
+     *
+     * The schedule is REQUIRED here. Optionality lives at
+     * `FrameRenderedFeedback`, where the pipeline suppresses the whole
+     * measurement/event transaction cleanly: missing evidence is not drift.
+     *
+     * Actual audio/video skew is measured separately as `sync_skew`.
+     */
+    reportPresentationTiming(scheduledUs, actualUs) {
+      this._currentDriftUs = actualUs - scheduledUs;
+    }
+    /**
+     * @deprecated Compares against the UNCUSHIONED PTS-anchored time, so a
+     * stream presenting exactly on its intended schedule reports the whole
+     * playout cushion as drift. Retained as a compatibility path only; use
+     * {@link reportPresentationTiming}.
+     */
+    reportActualRenderTime(captureTimestampUs, actualLocalUs) {
+      if (this.localBaselineUs === void 0 || this.captureBaselineUs === void 0)
+        return;
+      const expectedRenderUs = this.localBaselineUs + Number(captureTimestampUs - this.captureBaselineUs);
+      this._currentDriftUs = actualLocalUs - expectedRenderUs;
+    }
+    // ─── Capture-age diagnostics ──────────────────────────────────────────────
+    /**
+     * Measure uncorrected receiver-wall-clock minus capture timestamp.
+     *
+     * Compares the publisher's wall-clock timestamp to the subscriber's
+     * wall clock, both in Unix epoch microseconds. A media-time timestamp
+     * (LOC-04 with Timescale) has no wall-clock meaning, so latency is
+     * unmeasurable and this returns null.
+     *
+     * @param captureTimestampUs Timestamp in microseconds
+     * @param isWallClock False when the timestamp is media time. Undefined means wall clock.
+     * @returns Signed clock difference in microseconds, or null if unmeasurable.
+     * This does not measure presentation or establish clock synchronization.
+     * @see draft-ietf-moq-loc-01 §2.3.1.1
+     * @see draft-ietf-moq-loc-04 §2.3.1.2
+     */
+    measureLatency(captureTimestampUs, isWallClock) {
+      if (captureTimestampUs === 0n || isWallClock === false)
+        return null;
+      const ageUs = this.wallClock.now() - Number(captureTimestampUs);
+      return Number.isFinite(ageUs) ? ageUs : null;
+    }
+    /**
+     * Record the capture-age diagnostic for a timestamp source.
+     *
+     * @param captureTimestampUs CaptureTimestamp in microseconds (Unix epoch)
+     * @param isWallClock False when the timestamp is media time. Undefined means wall clock.
+     * @param source Media role, or the empty source for legacy two-argument callers.
+     *   An unmeasurable timestamp invalidates only its own source's age, so a
+     *   media-time track cannot null out a wall-clock track's measurement.
+     */
+    observeCaptureTimestamp(captureTimestampUs, isWallClock, source = "") {
+      if (source !== "" && source !== "audio" && source !== "video") {
+        throw new TypeError("Capture timestamp source must be audio, video, or the legacy empty source");
+      }
+      const ageUs = this.measureLatency(captureTimestampUs, isWallClock);
+      const ages = this._captureTimestampAgeBySource;
+      ages.delete(source);
+      if (ageUs !== null)
+        ages.set(source, ageUs);
+      let latest = null;
+      for (const age of ages.values())
+        latest = age;
+      this._captureTimestampAgeUs = latest;
+    }
+    /**
+     * Reset the sync reference (e.g., after a skip-forward).
+     */
+    reset() {
+      this.referenceRevision++;
+      this._captureTimestampAgeUs = null;
+      this._captureTimestampAgeBySource.clear();
+      this.localBaselineUs = void 0;
+      this.captureBaselineUs = void 0;
+      this._currentDriftUs = 0;
+      this._videoJoinOffsetUs = 0;
+    }
+    // ─── Internal ───────────────────────────────────────────────────
+    computeRenderTime(captureTimestampUs, outputDelayUs = 0) {
+      if (this.localBaselineUs === void 0 || this.captureBaselineUs === void 0) {
+        return null;
+      }
+      const revision = this.referenceRevision;
+      const now = this.clock.now();
+      if (revision !== this.referenceRevision)
+        return null;
+      const renderTimeUs = this.localBaselineUs + Number(captureTimestampUs - this.captureBaselineUs);
+      const offsetUs = renderTimeUs - now;
+      const shouldDrop = offsetUs + outputDelayUs < -this.dropThresholdUs;
+      return { renderTimeUs, offsetUs, shouldDrop };
+    }
+  };
+
+  // ../playback/dist/recovery.js
+  var DefaultRecoveryController = class {
+    gapEscalationThreshold;
+    maxDecodeErrors;
+    windowedThreshold;
+    windowedWindowUs;
+    stallThresholdMs;
+    clock;
+    /** Consecutive gap events without a successful decode. */
+    consecutiveGaps = 0;
+    /**
+     * True after reduce_quality fires — gates further escalation until
+     * notifySuccess() confirms the quality reduction helped.
+     */
+    qualityReductionPending = false;
+    /** Number of decode errors seen (for escalation). */
+    decodeErrorCount = 0;
+    /** Timestamps (µs) of recent gap events for windowed escalation. */
+    gapTimestamps = [];
+    constructor(config) {
+      this.gapEscalationThreshold = config?.gapEscalationThreshold ?? 3;
+      this.maxDecodeErrors = config?.maxDecodeErrors ?? 2;
+      this.windowedThreshold = config?.windowedEscalationThreshold ?? 5;
+      this.windowedWindowUs = (config?.windowedEscalationWindowMs ?? 3e4) * 1e3;
+      this.stallThresholdMs = config?.stallThresholdMs ?? 300;
+      this.clock = null;
+    }
+    /**
+     * Attach a clock source for windowed escalation. Without a clock
+     * the windowed path is silently disabled (consecutive-only policy).
+     * Kept as a setter rather than a constructor param so existing
+     * callers that don't need windowed escalation don't break.
+     */
+    setClock(clock) {
+      this.clock = clock;
+    }
+    evaluate(trigger) {
+      switch (trigger.type) {
+        case "gap":
+          return this.handleGap();
+        case "stall":
+          return this.handleStall(trigger.durationMs);
+        case "buffer_overflow":
+          return this.escalateOrSkip("jitter buffer overflow");
+        case "too_far_behind":
+          return this.escalateOrSkip("server reported TOO_FAR_BEHIND");
+        case "delivery_timeout":
+          return { type: "resubscribe" };
+        case "decode_error":
+          return this.handleDecodeError(trigger.message);
+      }
+    }
+    /**
+     * Signal that a frame was successfully decoded/rendered.
+     *
+     * Resets the consecutive gap counter and re-arms quality escalation.
+     * This closes the feedback loop: gaps → reduce_quality → better frames
+     * arrive → notifySuccess → ready for next escalation if needed.
+     */
+    notifySuccess() {
+      this.consecutiveGaps = 0;
+      this.qualityReductionPending = false;
+    }
+    /** Reset all state — e.g., after pause→resume. */
+    reset() {
+      this.consecutiveGaps = 0;
+      this.qualityReductionPending = false;
+      this.decodeErrorCount = 0;
+      this.gapTimestamps.length = 0;
+    }
+    // ─── Internal ───────────────────────────────────────────────────
+    /**
+     * Request quality reduction, gated by the pending flag.
+     * If a reduce_quality is already pending (waiting for notifySuccess),
+     * return skip_forward instead to prevent spam.
+     */
+    escalateOrSkip(reason) {
+      if (this.qualityReductionPending) {
+        return { type: "skip_forward" };
+      }
+      this.qualityReductionPending = true;
+      return { type: "reduce_quality", reason };
+    }
+    handleGap() {
+      this.consecutiveGaps++;
+      if (this.consecutiveGaps >= this.gapEscalationThreshold) {
+        this.consecutiveGaps = 0;
+        this.gapTimestamps.length = 0;
+        return this.escalateOrSkip("repeated gaps detected");
+      }
+      if (this.clock) {
+        const now = this.clock.now();
+        this.gapTimestamps.push(now);
+        const cutoff = now - this.windowedWindowUs;
+        while (this.gapTimestamps.length > 0 && this.gapTimestamps[0] < cutoff) {
+          this.gapTimestamps.shift();
+        }
+        if (this.gapTimestamps.length >= this.windowedThreshold) {
+          this.gapTimestamps.length = 0;
+          this.consecutiveGaps = 0;
+          return this.escalateOrSkip("repeated stalls within window");
+        }
+      }
+      return { type: "skip_forward" };
+    }
+    /**
+     * Relay signals overload via PUBLISH_DONE/TOO_FAR_BEHIND (§9.13);
+     * network bottlenecks produce no server signal, so the player must
+     * self-detect via stall rate.
+     */
+    handleStall(durationMs) {
+      if (durationMs < this.stallThresholdMs) {
+        return { type: "skip_forward" };
+      }
+      if (this.clock) {
+        const now = this.clock.now();
+        this.gapTimestamps.push(now);
+        const cutoff = now - this.windowedWindowUs;
+        while (this.gapTimestamps.length > 0 && this.gapTimestamps[0] < cutoff) {
+          this.gapTimestamps.shift();
+        }
+        if (this.gapTimestamps.length >= this.windowedThreshold) {
+          this.gapTimestamps.length = 0;
+          return this.escalateOrSkip("sustained stalls within window");
+        }
+      }
+      return { type: "skip_forward" };
+    }
+    handleDecodeError(message) {
+      this.decodeErrorCount++;
+      if (this.decodeErrorCount >= this.maxDecodeErrors) {
+        return { type: "terminate", reason: `repeated decode error: ${message}` };
+      }
+      return { type: "resubscribe" };
+    }
+  };
+
+  // ../playback/dist/adaptive-tolerance.js
+  var RecoveryPhase = {
+    /** Baseline — no active jitter issues. */
+    Normal: "normal",
+    /** Gap detected, observing whether transient or persistent. */
+    Monitoring: "monitoring",
+    /** Persistent gap — waiting with extended timeout before skipping. */
+    ExtendedWait: "extended_wait"
+  };
+  var DEFAULT_TOLERANCE_CONFIG = {
+    emaAlpha: 0.125,
+    // 1/8 — RFC 6298 gain
+    varianceAlpha: 0.25,
+    // 1/4 — RFC 6298 gain
+    slidingWindowSize: 128,
+    // ~4s at 30fps
+    jitterMultiplier: 4,
+    // μ + 4σ ≈ 99.99% of Gaussian
+    minGapTimeoutMs: 50,
+    // floor: ~1.5 video frames
+    maxGapTimeoutMs: 2e3,
+    // ceiling
+    minDriftThresholdMs: 80,
+    driftThresholdMultiplier: 3,
+    stallIncrementMs: 33,
+    // 1 video frame interval
+    maxStallIncrements: 3,
+    // max 3 × 33ms = ~100ms added
+    monitorWindowMs: 500,
+    // observe before escalating
+    monitorCleanFrames: 60,
+    // 1s at 60fps tick rate
+    monitorCleanDurationMs: 1e3,
+    maxExtendedWaitMs: 2e3,
+    skipFrequencyThreshold: 3,
+    // 3 skips in window → quality reduce
+    skipFrequencyWindowMs: 3e4,
+    decayMinCleanFrames: 120,
+    // 2s at 60fps
+    decayMinCleanDurationMs: 2e3,
+    decayFactor: 0.9
+    // 10% reduction per decay step
+  };
+  var TICK_NO_SKIP = { shouldSkip: false };
+  var TICK_SKIP = { shouldSkip: true };
+  var SlidingMax = class {
+    buf;
+    deq;
+    capacity;
+    writePos = 0;
+    count = 0;
+    dHead = 0;
+    dTail = 0;
+    constructor(capacity) {
+      this.capacity = capacity;
+      this.buf = new Float64Array(capacity);
+      this.deq = new Uint32Array(capacity);
+    }
+    push(value) {
+      const cap = this.capacity;
+      const wIdx = this.writePos % cap;
+      if (this.count === cap && this.dHead !== this.dTail && this.deq[this.dHead % cap] === wIdx) {
+        this.dHead++;
+      }
+      while (this.dHead !== this.dTail && this.buf[this.deq[(this.dTail - 1) % cap] % cap] <= value) {
+        this.dTail--;
+      }
+      this.deq[this.dTail % cap] = wIdx;
+      this.dTail++;
+      this.buf[wIdx] = value;
+      this.writePos++;
+      if (this.count < cap)
+        this.count++;
+    }
+    get max() {
+      if (this.dHead === this.dTail)
+        return 0;
+      return this.buf[this.deq[this.dHead % this.capacity] % this.capacity];
+    }
+    reset() {
+      this.writePos = 0;
+      this.count = 0;
+      this.dHead = 0;
+      this.dTail = 0;
+    }
+  };
+  var AdaptiveToleranceController = class {
+    cfg;
+    // ── Jitter estimation ──
+    _jitterEma = 0;
+    _jitterVar = 0;
+    _lastTransitMs = 0;
+    _hasLastTransit = false;
+    _hasMeasuredJitter = false;
+    _slidingMax;
+    // ── Phase state ──
+    _phase = RecoveryPhase.Normal;
+    _phaseEnteredMs = 0;
+    _monitorGapCount = 0;
+    _stallCount = 0;
+    _stallEscalationMs = 0;
+    // ── Skip frequency tracking ──
+    _skipTimestamps = [];
+    // ── Clean streak tracking (for monitoring exit + decay) ──
+    _cleanFrameCount = 0;
+    _cleanStreakStartMs = 0;
+    // ── Quality reduction ──
+    _shouldReduceQuality = false;
+    // ── Protocol signals ──
+    _deliveryTimeoutMs = 0;
+    // ── Capture timestamp jitter (for drift threshold) ──
+    _lastCaptureUs = 0;
+    _hasCaptureRef = false;
+    _captureJitterEma = 0;
+    constructor(config) {
+      this.cfg = config;
+      this._slidingMax = new SlidingMax(config.slidingWindowSize);
+    }
+    // ─── Read-only state ──────────────────────────────────────────
+    /** Whether a transit difference has been measured since the last reset. */
+    get hasMeasuredJitter() {
+      return this._hasMeasuredJitter;
+    }
+    get phase() {
+      return this._phase;
+    }
+    get jitterEmaMs() {
+      return this._jitterEma;
+    }
+    get jitterVarMs() {
+      return this._jitterVar;
+    }
+    get slidingMaxMs() {
+      return this._slidingMax.max;
+    }
+    get stallCount() {
+      return this._stallCount;
+    }
+    get shouldReduceQuality() {
+      return this._shouldReduceQuality;
+    }
+    /**
+     * Auto-calibrated gap timeout in milliseconds.
+     *
+     * baseline = max(minGap, EMA + K × variance, slidingMax)
+     * effective = min(baseline + stallEscalation, maxGap, deliveryTimeout)
+     */
+    get effectiveGapTimeoutMs() {
+      const adaptive = Math.max(this.cfg.minGapTimeoutMs, this._jitterEma + this.cfg.jitterMultiplier * this._jitterVar, this._slidingMax.max);
+      const withStall = adaptive + this._stallEscalationMs;
+      let capped = Math.min(withStall, this.cfg.maxGapTimeoutMs);
+      if (this._deliveryTimeoutMs > 0) {
+        capped = Math.min(capped, this._deliveryTimeoutMs);
+      }
+      return capped;
+    }
+    /**
+     * Auto-calibrated drift threshold in milliseconds.
+     *
+     * Based on observed CaptureTimestamp interarrival jitter.
+     */
+    get effectiveDriftThresholdMs() {
+      if (!this._hasCaptureRef || this._captureJitterEma === 0) {
+        return this.cfg.minDriftThresholdMs;
+      }
+      return Math.max(this.cfg.minDriftThresholdMs, this._captureJitterEma * this.cfg.driftThresholdMultiplier);
+    }
+    // ─── Events IN ────────────────────────────────────────────────
+    /**
+     * Notify that a frame arrived.
+     *
+     * @param nowMs Current time in milliseconds
+     * @param captureUs CaptureTimestamp in microseconds
+     * @param arrivalMs Arrival time in milliseconds
+     */
+    onFrameArrived(nowMs, captureUs, arrivalMs) {
+      const transitMs = arrivalMs - captureUs * 1e-3;
+      if (this._hasLastTransit) {
+        const d = transitMs - this._lastTransitMs;
+        const absD = d < 0 ? -d : d;
+        this._hasMeasuredJitter = true;
+        const emaErr = absD - this._jitterEma;
+        this._jitterEma += this.cfg.emaAlpha * emaErr;
+        this._jitterVar += this.cfg.varianceAlpha * (absD - this._jitterVar);
+        this._slidingMax.push(absD);
+      }
+      this._lastTransitMs = transitMs;
+      this._hasLastTransit = true;
+      if (this._hasCaptureRef) {
+        const captureIntervalUs = captureUs - this._lastCaptureUs;
+        const captureJitterMs = Math.abs(captureIntervalUs) * 1e-3;
+        if (this._captureJitterEma === 0) {
+          this._captureJitterEma = captureJitterMs;
+        } else {
+          this._captureJitterEma += this.cfg.emaAlpha * (captureJitterMs - this._captureJitterEma);
+        }
+      }
+      this._lastCaptureUs = captureUs;
+      this._hasCaptureRef = true;
+      this._cleanFrameCount++;
+      if (this._cleanFrameCount === 1) {
+        this._cleanStreakStartMs = nowMs;
+      }
+    }
+    /**
+     * Notify that a gap was detected.
+     *
+     * @param nowMs Current time in milliseconds
+     * @param groupId The group ID where the gap was detected
+     */
+    onGapDetected(nowMs, _groupId) {
+      this._cleanFrameCount = 0;
+      switch (this._phase) {
+        case RecoveryPhase.Normal:
+          this._phase = RecoveryPhase.Monitoring;
+          this._phaseEnteredMs = nowMs;
+          this._monitorGapCount = 1;
+          break;
+        case RecoveryPhase.Monitoring:
+          this._monitorGapCount++;
+          if (this._monitorGapCount >= 2 && nowMs - this._phaseEnteredMs <= this.cfg.monitorWindowMs) {
+            this._phase = RecoveryPhase.ExtendedWait;
+            this._phaseEnteredMs = nowMs;
+          }
+          break;
+        case RecoveryPhase.ExtendedWait:
+          break;
+      }
+    }
+    /**
+     * Periodic tick — evaluate phase transitions and decay.
+     *
+     * @param nowMs Current time in milliseconds
+     * @returns TickResult indicating whether caller should skip forward
+     */
+    tick(nowMs) {
+      switch (this._phase) {
+        case RecoveryPhase.Monitoring: {
+          if (nowMs - this._phaseEnteredMs > this.cfg.monitorWindowMs) {
+            if (this._cleanFrameCount >= this.cfg.monitorCleanFrames && nowMs - this._cleanStreakStartMs >= this.cfg.monitorCleanDurationMs) {
+              this._phase = RecoveryPhase.Normal;
+              return TICK_NO_SKIP;
             }
           }
-        } finally {
-          this.busy = false;
-          this.pump();
+          break;
         }
-      };
-      this.tasks.push(() => {
-        if (!current()) {
-          finish();
-          return;
+        case RecoveryPhase.ExtendedWait: {
+          if (nowMs - this._phaseEnteredMs >= this.cfg.maxExtendedWaitMs) {
+            this._stallCount++;
+            this._stallEscalationMs = Math.min(this._stallCount * this.cfg.stallIncrementMs, this.cfg.maxStallIncrements * this.cfg.stallIncrementMs);
+            this._skipTimestamps.push(nowMs);
+            this._pruneSkipTimestamps(nowMs);
+            if (this._skipTimestamps.length >= this.cfg.skipFrequencyThreshold) {
+              this._shouldReduceQuality = true;
+            }
+            this._phase = RecoveryPhase.Normal;
+            this._cleanFrameCount = 0;
+            return TICK_SKIP;
+          }
+          break;
         }
-        let result;
-        try {
-          result = prepare();
-        } catch (error) {
-          finish(void 0, error);
-          return;
+        case RecoveryPhase.Normal: {
+          if (this._stallEscalationMs > 0 && this._cleanFrameCount >= this.cfg.decayMinCleanFrames && this._cleanStreakStartMs > 0 && nowMs - this._cleanStreakStartMs >= this.cfg.decayMinCleanDurationMs) {
+            this._stallEscalationMs *= this.cfg.decayFactor;
+            if (this._stallEscalationMs < 1) {
+              this._stallEscalationMs = 0;
+              this._stallCount = 0;
+            }
+            this._cleanFrameCount = 0;
+            this._cleanStreakStartMs = nowMs;
+          }
+          if (this._shouldReduceQuality) {
+            this._pruneSkipTimestamps(nowMs);
+            if (this._skipTimestamps.length < this.cfg.skipFrequencyThreshold) {
+              this._shouldReduceQuality = false;
+            }
+          }
+          break;
         }
-        if (result instanceof Promise) {
-          this.busy = true;
-          void result.then((b) => finish(b), (e) => finish(void 0, e));
-        } else
-          finish(result);
-      });
-      this.pump();
-    }
-    pump() {
-      if (this.pumping)
-        return;
-      this.pumping = true;
-      try {
-        while (!this.busy && this.tasks.length)
-          this.tasks.shift()();
-      } finally {
-        this.pumping = false;
       }
+      return TICK_NO_SKIP;
     }
-  };
-  var MsfPayloadSource = class {
-    draft;
-    refuse;
-    connectionTimeoutMs;
-    aliases = /* @__PURE__ */ new Map();
-    requests = /* @__PURE__ */ new Map();
-    streams = /* @__PURE__ */ new Map();
-    objects = /* @__PURE__ */ new WeakMap();
-    constructor(draft, refuse = () => {
-    }, connectionTimeoutMs = 5e3) {
-      this.draft = draft;
-      this.refuse = refuse;
-      this.connectionTimeoutMs = connectionTimeoutMs;
+    /**
+     * Set DELIVERY_TIMEOUT from protocol negotiation.
+     * Caps the effective gap timeout.
+     *
+     * @see draft-ietf-moq-transport-16 §9.2.2.2
+     */
+    setDeliveryTimeout(timeoutMs) {
+      this._deliveryTimeoutMs = timeoutMs;
     }
-    cell(map, key) {
-      let cell = map.get(key);
-      if (!cell) {
-        if (map.size >= 4096)
-          return { error: new Error("MSF_COMPRESSION property ownership exceeded 4096 entries") };
-        cell = {};
-        map.set(key, cell);
-      }
-      return cell;
+    /** Reset all state (seek, pause→resume). */
+    reset() {
+      this._jitterEma = 0;
+      this._jitterVar = 0;
+      this._lastTransitMs = 0;
+      this._hasLastTransit = false;
+      this._hasMeasuredJitter = false;
+      this._slidingMax.reset();
+      this._phase = RecoveryPhase.Normal;
+      this._phaseEnteredMs = 0;
+      this._monitorGapCount = 0;
+      this._stallCount = 0;
+      this._stallEscalationMs = 0;
+      this._skipTimestamps = [];
+      this._cleanFrameCount = 0;
+      this._cleanStreakStartMs = 0;
+      this._shouldReduceQuality = false;
+      this._deliveryTimeoutMs = 0;
+      this._lastCaptureUs = 0;
+      this._hasCaptureRef = false;
+      this._captureJitterEma = 0;
     }
-    accept(request, properties2, alias) {
-      for (const cell of [this.cell(this.requests, request), ...alias === void 0 ? [] : [this.cell(this.aliases, alias)]]) {
-        cell.subscription = alias !== void 0;
-        cell.request = request;
-        cell.value = properties2;
-        cell.resolve?.(properties2);
-        if (cell.closed && !cell.subscription)
-          this.requests.delete(request);
-      }
-    }
-    isFetch(id) {
-      return this.streams.has(id);
-    }
-    stream(id, request) {
-      const cell = this.cell(this.requests, request);
-      cell.request = request;
-      this.streams.set(id, cell);
-    }
-    closeStream(id) {
-      const cell = this.streams.get(id);
-      this.streams.delete(id);
-      if (cell) {
-        cell.closed = true;
-        if (cell.value && !cell.subscription && cell.request !== void 0)
-          this.requests.delete(cell.request);
-      }
-    }
-    forget(request, alias) {
-      if (request !== null)
-        this.requests.delete(request);
-      if (alias !== null)
-        this.aliases.delete(alias);
-    }
-    observe(payload, alias, stream) {
-      this.objects.set(payload, (stream === void 0 ? void 0 : this.streams.get(stream)) ?? this.cell(this.aliases, alias));
-    }
-    request(payload) {
-      return this.objects.get(payload)?.request;
-    }
-    copy(from, to) {
-      const cell = this.objects.get(from);
-      if (cell)
-        this.objects.set(to, cell);
-    }
-    header(payload) {
-      const value = this.objects.get(payload)?.value?.get(0x7bn)?.[0];
-      return value instanceof Uint8Array ? value.slice() : void 0;
-    }
-    properties(payload) {
-      if (this.draft < 18)
-        return /* @__PURE__ */ new Map();
-      const cell = this.objects.get(payload);
-      if (!cell)
-        return /* @__PURE__ */ new Map();
-      if (cell.error)
-        throw cell.error;
-      if (cell.value)
-        return cell.value;
-      if (!cell.promise)
-        cell.promise = new Promise((resolve, reject) => {
-          const timer = setTimeout(() => reject(new Error(`MSF_COMPRESSION track properties were not received within ${this.connectionTimeoutMs} ms`)), this.connectionTimeoutMs);
-          cell.resolve = (value) => {
-            clearTimeout(timer);
-            resolve(value);
-          };
-        });
-      return cell.promise;
-    }
-    read(payload, properties2, supported, catalog) {
-      if ((catalog ? compressionFormat(payload) ?? supported : supported) === false)
-        return payload;
-      const track = this.properties(payload);
-      const prepare = (value) => {
-        const compression = value.get(0x78n)?.[0], cell = this.objects.get(payload);
-        if (compression !== void 0 && compression !== 0n && compression !== 1n && cell?.request !== void 0 && !cell.refused) {
-          cell.refused = true;
-          this.refuse(cell.request, cell.subscription === true);
-        }
-        return prepareMsfPayload(payload, properties2, value, this.draft, supported, catalog);
-      };
-      return track instanceof Promise ? track.then(prepare) : prepare(track);
+    // ─── Internal ─────────────────────────────────────────────────
+    _pruneSkipTimestamps(nowMs) {
+      const windowStart = nowMs - this.cfg.skipFrequencyWindowMs;
+      this._skipTimestamps = this._skipTimestamps.filter((t) => t >= windowStart);
     }
   };
 
-  // ../player/dist/presentation-placement.js
-  function fraction(numerator, denominator) {
-    let a = numerator < 0n ? -numerator : numerator, b = denominator;
-    while (b !== 0n) {
-      const remainder = a % b;
-      a = b;
-      b = remainder;
-    }
-    const divisor = a || 1n;
-    return Object.freeze({ numerator: numerator / divisor, denominator: denominator / divisor });
-  }
-  function nativeTimeUs(seconds) {
-    if (seconds === void 0 || !Number.isFinite(seconds))
-      return null;
-    if (seconds === 0)
-      return fraction(0n, 1n);
-    const view = new DataView(new ArrayBuffer(8));
-    view.setFloat64(0, seconds);
-    const bits = view.getBigUint64(0), exponent = Number(bits >> 52n & 0x7ffn);
-    const mantissa = (bits & (1n << 52n) - 1n) + (exponent === 0 ? 0n : 1n << 52n);
-    const shift = (exponent === 0 ? -1022 : exponent - 1023) - 52;
-    const numerator = (bits >> 63n ? -mantissa : mantissa) * 1000000n;
-    return shift >= 0 ? fraction(numerator << BigInt(shift), 1n) : fraction(numerator, 1n << BigInt(-shift));
-  }
-  function nativeRangeMayReachBoundary(endSeconds, boundaryUs) {
-    const end = nativeTimeUs(endSeconds);
-    if (!end || endSeconds < 0 || boundaryUs.denominator <= 0n || boundaryUs.numerator < 0n)
-      return false;
-    const shortfall = boundaryUs.numerator * end.denominator - end.numerator * boundaryUs.denominator;
-    if (shortfall <= 0n)
-      return true;
-    const view = new DataView(new ArrayBuffer(8));
-    view.setFloat64(0, endSeconds === 0 ? 0 : endSeconds);
-    view.setBigUint64(0, view.getBigUint64(0) + 1n);
-    const ulp = nativeTimeUs(view.getFloat64(0) - endSeconds);
-    if (!ulp || ulp.numerator <= 0n || ulp.numerator > ulp.denominator)
-      return false;
-    const allowance = 2n * ulp.denominator + ulp.numerator;
-    return shortfall * ulp.denominator <= allowance * boundaryUs.denominator * end.denominator;
-  }
-  function placePresentationAnchor(reference, sourceTimeUs, referenceTimeUs, referenceOffsetSeconds, targetOffsetSeconds) {
-    if (typeof sourceTimeUs !== "bigint" || typeof referenceTimeUs !== "bigint")
-      throw new TypeError("Expected bigint presentation anchors");
-    const referenceOffset = nativeTimeUs(referenceOffsetSeconds), targetOffset = nativeTimeUs(targetOffsetSeconds);
-    if (!referenceOffset || !targetOffset)
-      return null;
-    const placed = reference.toRebasedTimeUs(referenceTimeUs);
-    if (placed === null)
-      return null;
-    const { numerator, denominator } = placed;
-    if (typeof numerator !== "bigint" || typeof denominator !== "bigint" || denominator <= 0n) {
-      throw new TypeError("Invalid reference presentation placement");
-    }
-    const rebasedTimeUs = fraction(numerator * referenceOffset.denominator * targetOffset.denominator + referenceOffset.numerator * denominator * targetOffset.denominator - targetOffset.numerator * denominator * referenceOffset.denominator, denominator * referenceOffset.denominator * targetOffset.denominator);
-    return Object.freeze({ sourceTimeUs, rebasedTimeUs });
-  }
-
-  // ../player/dist/playback-position.js
-  var PlaybackPosition = class {
-    canSample;
-    owner = null;
-    playing = false;
-    intentRevision = 0;
-    constructor(canSample = () => true) {
-      this.canSample = canSample;
-    }
-    /** Use a fresh epoch per admission; the target holds until this seek proves its output. */
-    begin(epoch, targetMs) {
-      if (!Number.isFinite(targetMs) || targetMs < 0)
-        throw new RangeError("Expected a finite nonnegative position");
-      this.owner = { epoch, timeMs: targetMs, reader: null, revision: 0 };
-    }
-    owns(epoch) {
-      return this.owner?.epoch === epoch;
-    }
-    /** The caller supplies a producing-output witness, never an old sink's movement. */
-    activate(epoch, reader) {
-      const owner = this.owner;
-      if (!owner || owner.epoch !== epoch)
-        return false;
-      const revision = ++owner.revision;
-      let value;
-      try {
-        value = reader();
-      } catch {
-        return false;
-      }
-      if (this.owner !== owner || owner.revision !== revision || !this.valid(value))
-        return false;
-      owner.reader = reader;
-      owner.timeMs = value;
-      return true;
-    }
-    /** Null means no seek owns a content position; unavailable output holds its last observation. */
-    read(sampleOutput = true) {
-      const owner = this.owner;
-      if (!owner)
+  // ../playback/dist/keyframe-validator.js
+  function isKeyframePayload(codec, payload) {
+    const codecBase = codec.split(".")[0].toLowerCase();
+    switch (codecBase) {
+      case "avc1":
+      case "avc3":
+        return isH264Keyframe(payload);
+      case "hvc1":
+      case "hev1":
+        return isH265Keyframe(payload);
+      case "av01":
+        return isAV1Keyframe(payload);
+      default:
         return null;
-      if (!sampleOutput || !this.playing || owner.reader === null)
-        return owner.timeMs;
-      const revision = ++owner.revision;
-      let value = null;
-      let permitted = false;
+    }
+  }
+  var MAX_NAL_UNITS_PER_AU = 256;
+  function isH264Keyframe(payload) {
+    if (payload.length < 5)
+      return null;
+    let pos = 0;
+    let iterations = 0;
+    while (pos + 4 < payload.length) {
+      if (++iterations > MAX_NAL_UNITS_PER_AU)
+        return null;
+      const nalLen = payload[pos] << 24 | payload[pos + 1] << 16 | payload[pos + 2] << 8 | payload[pos + 3];
+      pos += 4;
+      if (nalLen <= 0 || pos >= payload.length)
+        break;
+      const nalType = payload[pos] & 31;
+      if (nalType === 5)
+        return true;
+      if (nalType === 7)
+        return true;
+      if (nalType === 6 || nalType === 8 || nalType === 9) {
+        pos += nalLen;
+        continue;
+      }
+      return false;
+    }
+    return null;
+  }
+  function isH265Keyframe(payload) {
+    if (payload.length < 6)
+      return null;
+    let pos = 0;
+    let iterations = 0;
+    while (pos + 4 < payload.length) {
+      if (++iterations > MAX_NAL_UNITS_PER_AU)
+        return null;
+      const nalLen = payload[pos] << 24 | payload[pos + 1] << 16 | payload[pos + 2] << 8 | payload[pos + 3];
+      pos += 4;
+      if (nalLen <= 0 || pos + 1 >= payload.length)
+        break;
+      const nalType = payload[pos] >> 1 & 63;
+      if (nalType === 19 || nalType === 20)
+        return true;
+      if (nalType === 21)
+        return true;
+      if (nalType === 32 || nalType === 33 || nalType === 34) {
+        pos += nalLen;
+        continue;
+      }
+      if (nalType === 35 || nalType === 39 || nalType === 40) {
+        pos += nalLen;
+        continue;
+      }
+      return false;
+    }
+    return null;
+  }
+  function isAV1Keyframe(payload) {
+    if (payload.length < 2)
+      return null;
+    const obuType = payload[0] >> 3 & 15;
+    if (obuType === 1)
+      return true;
+    if (obuType === 2 && payload.length >= 3) {
+      const nextObuType = payload[2] >> 3 & 15;
+      if (nextObuType === 1)
+        return true;
+    }
+    if (obuType === 3 || obuType === 6)
+      return false;
+    return null;
+  }
+
+  // ../playback/dist/pipeline-inputs.js
+  var PipelineInputs = class {
+    observer;
+    live;
+    entries = /* @__PURE__ */ new Map();
+    refused = 0;
+    get lossCount() {
+      return this.refused;
+    }
+    constructor(observer, live) {
+      this.observer = observer;
+      this.live = live;
+    }
+    remember(key, input) {
+      if (!input || !this.live())
+        return;
+      if (this.entries.size >= 1024) {
+        if (this.refused < Number.MAX_SAFE_INTEGER)
+          this.refused++;
+        return;
+      }
+      this.entries.set(key, input);
+    }
+    take(key) {
+      const input = this.entries.get(key);
+      this.entries.delete(key);
+      return input;
+    }
+    clear() {
+      const inputs = [...this.entries.values()];
+      this.entries.clear();
+      return inputs;
+    }
+    report(input, reason) {
+      if (!input || !this.live())
+        return;
       try {
-        if (!this.canSample() || this.owner !== owner || owner.revision !== revision)
-          return this.owner?.timeMs ?? null;
-        value = owner.reader();
-        permitted = this.canSample();
+        const pending = this.observer(input, reason);
+        if (pending)
+          void Promise.resolve(pending).catch(() => {
+          });
       } catch {
       }
-      if (permitted && this.playing && this.owner === owner && owner.revision === revision && this.valid(value))
-        owner.timeMs = value;
-      return this.owner?.timeMs ?? null;
     }
-    /** Pause samples the owned output first; a newer reentrant intent wins. */
-    setPlaying(playing) {
-      const revision = ++this.intentRevision;
-      if (!playing && this.playing)
-        this.read();
-      if (this.intentRevision === revision)
-        this.playing = playing;
-    }
-    /** A superseded attempt may retire itself without clearing its successor. */
-    retire(epoch) {
-      if (epoch === void 0 || this.owner?.epoch === epoch)
-        this.owner = null;
-    }
-    valid(value) {
-      return value !== null && Number.isFinite(value) && value >= 0;
+    reportAll(inputs, reason) {
+      if (inputs)
+        for (const input of inputs)
+          this.report(input, reason);
     }
   };
 
-  // ../player/dist/mse-seek-output.js
-  function emptyFrontier() {
-    return Object.freeze({ revision: {}, highestSubmittedGroup: null, maxSubmittedEndUs: null });
-  }
-  var MseSeekOutput = class _MseSeekOutput {
-    options;
-    // Application lookahead policy, enforced by pausing FETCH reads, never by dropping media.
-    static LOOKAHEAD_SECONDS = 5;
-    static PRE_COVERAGE_BYTES = 8 * 1024 * 1024;
-    roles = /* @__PURE__ */ new Map();
-    release = null;
-    closed = false;
-    positioning = false;
-    positioned = false;
-    playing;
-    constructor(options) {
-      this.options = options;
-      if (!Number.isFinite(options.targetMs) || options.targetMs < 0)
-        throw new RangeError("Invalid seek position");
-      if (!options.roles.length || options.roles.some((role) => role !== "video" && role !== "audio") || new Set(options.roles).size !== options.roles.length)
-        throw new Error("Expected distinct selected media roles");
-      for (const role of options.roles)
-        this.roles.set(role, { frontier: emptyFrontier(), covered: false, preCoverageBytes: 0, ended: false, pending: null, suspension: null, preparationCredit: null });
-      this.playing = options.playing;
-      let release = null;
+  // ../playback/dist/pipeline.js
+  var typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+  var typedBuffer = Object.getOwnPropertyDescriptor(typedArrayPrototype, "buffer").get;
+  var typedByteLength = Object.getOwnPropertyDescriptor(typedArrayPrototype, "byteLength").get;
+  var bufferByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get;
+  var sharedByteLength = typeof SharedArrayBuffer === "undefined" ? void 0 : Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength").get;
+  function sampleBatchByteCharge(obj, samples, limit) {
+    const buffers = /* @__PURE__ */ new Set();
+    const retain = (bytes) => {
+      if (bytes === void 0)
+        return;
+      if (!(bytes instanceof Uint8Array))
+        throw new TypeError("Expected sample byte view");
+      buffers.add(typedBuffer.call(bytes));
+    };
+    retain(obj.payload);
+    retain(obj.extensions);
+    for (const sample of samples) {
+      retain(sample.chunk.data);
+      retain(sample.headers.videoConfig);
+      retain(sample.headers.audioConfig);
+      if (sample.headers.unknown)
+        for (const value of sample.headers.unknown.values()) {
+          if (typeof value !== "bigint")
+            retain(value);
+        }
+    }
+    let total = 0;
+    for (const buffer of buffers) {
+      let length;
       try {
-        release = options.resource.observeAppends((observation) => this.observe(observation));
-        if (!this.current())
-          throw this.aborted();
-        this.release = release;
+        length = bufferByteLength.call(buffer);
+      } catch {
+        if (!sharedByteLength)
+          throw new TypeError("Invalid sample backing");
+        length = sharedByteLength.call(buffer);
+      }
+      if (length > limit - total)
+        return void 0;
+      total += length;
+    }
+    return total;
+  }
+  function snapshotSample(value, index2, mediaType) {
+    const { sampleIndex, headers: rawHeaders, chunk: rawChunk } = value;
+    if (sampleIndex !== index2)
+      throw new RangeError("Sample indexes must be 0..length-1");
+    if (!rawHeaders || typeof rawHeaders !== "object" || !rawChunk || typeof rawChunk !== "object")
+      throw new TypeError("Expected sample headers and chunk");
+    const headers = { ...rawHeaders };
+    if (headers.videoFrameMarking)
+      headers.videoFrameMarking = Object.freeze({ ...headers.videoFrameMarking });
+    if (headers.audioLevel)
+      headers.audioLevel = Object.freeze({ ...headers.audioLevel });
+    if (headers.unknown)
+      headers.unknown = new Map(headers.unknown);
+    const { type, timestamp, duration: duration2, data, sourceTimestamp: rawSource } = rawChunk;
+    if (type !== "key" && type !== "delta" || mediaType === "audio" && type !== "key" || !Number.isFinite(timestamp) || !(data instanceof Uint8Array) || typedByteLength.call(data) === 0 || duration2 !== void 0 && (!Number.isFinite(duration2) || duration2 < 0)) {
+      throw new TypeError("Invalid coded sample");
+    }
+    if (headers.captureTimestamp !== void 0 && typeof headers.captureTimestamp !== "bigint")
+      throw new TypeError("Invalid sample time");
+    if (headers.videoConfig !== void 0 && !(headers.videoConfig instanceof Uint8Array) || headers.audioConfig !== void 0 && !(headers.audioConfig instanceof Uint8Array) || headers.timestampIsWallClock !== void 0 && typeof headers.timestampIsWallClock !== "boolean") {
+      throw new TypeError("Invalid sample headers");
+    }
+    const marking = headers.videoFrameMarking;
+    if (marking && (typeof marking.startOfFrame !== "boolean" || typeof marking.endOfFrame !== "boolean" || typeof marking.independent !== "boolean" || typeof marking.discardable !== "boolean" || typeof marking.baseLayerSync !== "boolean" || !Number.isInteger(marking.temporalId) || marking.temporalId < 0 || marking.temporalId > 7))
+      throw new TypeError("Invalid sample marking");
+    if (mediaType === "video" && headers.videoFrameMarking && headers.videoFrameMarking.independent !== (type === "key"))
+      throw new TypeError("Conflicting sample marking");
+    let sourceTimestamp2;
+    if (rawSource !== void 0) {
+      const { ticks, ticksPerSecond, domain } = rawSource;
+      if (typeof ticks !== "bigint" || typeof ticksPerSecond !== "bigint" || ticksPerSecond <= 0n || domain !== "media" && domain !== "unix" && domain !== "unknown")
+        throw new TypeError("Invalid sample source time");
+      sourceTimestamp2 = Object.freeze({ ticks, ticksPerSecond, domain });
+    }
+    return Object.freeze({ sampleIndex, headers: Object.freeze(headers), chunk: Object.freeze({
+      type,
+      timestamp,
+      data,
+      ...duration2 !== void 0 ? { duration: duration2 } : {},
+      ...sourceTimestamp2 ? { sourceTimestamp: sourceTimestamp2 } : {}
+    }) });
+  }
+  var PlaybackPipeline = class {
+    mediaType;
+    clock;
+    sync;
+    audioTimingSource;
+    videoTimingSource;
+    onCommand;
+    onEvent;
+    recovery;
+    getAudioPlayoutDelayUs;
+    buffer;
+    gapDetector;
+    decoderState;
+    /** Headers stored alongside objects, keyed by "groupId:objectId". */
+    headerMap = /* @__PURE__ */ new Map();
+    /** Allocated only for backfilled inputs; ownership follows the jitter buffer. */
+    backfillObjects;
+    /** Absent on the ordinary LOC path. Keys are original wire G/O only. */
+    sampleBatches;
+    pendingBatch;
+    pendingSamples = 0;
+    maxPendingSamples;
+    pendingSampleBytes = 0;
+    maxPendingSampleBytes;
+    /** One-shot startup cursor retained until its admitted carrier is extracted/discarded. */
+    initialSampleKey;
+    ticking = false;
+    /**
+     * Pending optional sample units across queued Objects and the active batch,
+     * including a unit currently in a command callback. Pure observation: zero
+     * means this seam has no encoded suffix awaiting tick/native feedback. The
+     * host must wait for zero before native flush; it is not output readiness.
+     * Ordinary LOC Objects remain governed by the existing jitter-buffer policy.
+     */
+    get pendingSampleCount() {
+      return this.pendingSamples;
+    }
+    /**
+     * Retained backing-byte charges of queued/active optional batches. Shared
+     * backing is charged once within each batch, conservatively again across
+     * batches; no partial-unit refund. This is not native/output readiness.
+     */
+    get pendingSampleByteCount() {
+      return this.pendingSampleBytes;
+    }
+    _lateAudioHandler;
+    /** For original-timeline, non-backfill audio, receives negative lateness
+     * past the output cushion, or zero for an on-time frame, and the borrowed wire Object.
+     * Do not mutate the Object. A thrown handler discards the frame as decoder policy.
+     * Return true after moving the shared clock to retry admission. Omission preserves dropping.
+     * Assignment replaces the handler; undefined removes it. Non-functions throw TypeError. */
+    get lateAudioHandler() {
+      return this._lateAudioHandler;
+    }
+    set lateAudioHandler(handler) {
+      if (handler !== void 0 && typeof handler !== "function")
+        throw new TypeError("Expected a late audio handler");
+      this._lateAudioHandler = handler;
+    }
+    inputState;
+    playbackRevision = 0;
+    /** Refused diagnostic associations, not rejected media or missing Objects. */
+    get inputEvidenceLossCount() {
+      return this.inputState?.lossCount ?? 0;
+    }
+    /**
+     * Each assignment begins a new evidence lifetime without changing buffered
+     * media. Ending observation forgets buffered identities without inventing
+     * media discards; a successor observes only newly admitted identities.
+     */
+    get inputObserver() {
+      return this.inputState?.observer;
+    }
+    set inputObserver(observer) {
+      if (observer !== void 0 && typeof observer !== "function")
+        throw new TypeError("Expected a pipeline input observer");
+      this.inputState?.clear();
+      if (this.pendingBatch) {
+        this.pendingBatch.inputs = void 0;
+        this.pendingBatch.input = void 0;
+      }
+      if (!observer) {
+        this.inputState = void 0;
+        return;
+      }
+      let state;
+      state = new PipelineInputs(observer, () => this.inputState === state);
+      this.inputState = state;
+    }
+    /** Group reference counts for queued and extracted unfinished wire Objects. */
+    bufferedGroupCounts = /* @__PURE__ */ new Map();
+    /** Next expected objectId within the current group for contiguity check. */
+    nextExpectedObjectId = 0n;
+    /** Highest group from which at least one object was consumed. -1n = nothing consumed yet. */
+    lastConsumedGroupId = -1n;
+    /** Groups for which END_OF_GROUP has been observed. */
+    endedGroups = /* @__PURE__ */ new Set();
+    /** Timestamp when we first started waiting for active group completion. */
+    activeGroupWaitStartUs = null;
+    /** One missing LOC dependency; unrelated arrivals cannot renew its deadline. */
+    objectWait;
+    /** Earliest locally discarded Object, retained only for queued/active Groups. */
+    locallyDroppedObjects = /* @__PURE__ */ new Map();
+    /**
+    * Minimum group ID accepted by pushObject().
+    * Set after SKIP_FORWARD to reject stale objects from pre-skip groups
+    * that arrive late due to async QUIC stream delivery.
+    */
+    minAcceptGroupId = -1n;
+    /** Last group for which keyframe_waiting was emitted (dedup). */
+    lastKeyframeWaitingGroupId = -1n;
+    /**
+    * When true, the first tick syncs to whatever group is available
+    * without gap detection — avoids cascading recovery on initial
+    * live join or after pause→resume on a live stream.
+    *
+    * Starts `true` so the first arriving group is accepted as the
+    * starting point (joining mid-broadcast is not a gap).
+    */
+    resetPending = true;
+    /** True once track_ended has been emitted — prevents re-emission on every tick. */
+    _trackEnded = false;
+    trackEndHolds = 0;
+    /** Terminal delivery is draining, or EOT has been observed; absence of new frames is not a live stall. */
+    get isEnding() {
+      return this.trackEndHolds > 0 || this.gapDetector.isTrackEnded || this._trackEnded;
+    }
+    /** A known terminal delivery window may still supply media below the EOT boundary. Reset retires the hold. */
+    holdTrackEnd() {
+      const revision = this.playbackRevision;
+      this.trackEndHolds++;
+      let released = false;
+      return (completeTrack = false) => {
+        if (released)
+          return;
+        released = true;
+        if (this.playbackRevision === revision) {
+          this.trackEndHolds--;
+          if (completeTrack)
+            this.gapDetector.observeEndOfTrack();
+        }
+      };
+    }
+    /**
+    * Throttle flag — set by decoder feedback when queue depth is high.
+    * While true, tick() evaluates gaps but does NOT drain the buffer.
+    * Objects still enter the jitter buffer (needed for gap detection).
+    */
+    _throttled = false;
+    /** Adaptive jitter tolerance controller (null if disabled). */
+    adaptiveTolerance;
+    /** Max LOC Objects or explicit samples per tick (video only). 0 = unlimited. */
+    maxReleasePerTick;
+    /** Max groups before shedding old ones. 0 = unlimited. */
+    maxBacklogGroups;
+    /** Video codec string from catalog (e.g., 'avc1.42c01f'). Used for keyframe validation. */
+    _videoCodec;
+    _videoOnly;
+    constructor(opts) {
+      const getAudioPlayoutDelayUs = opts.getAudioPlayoutDelayUs;
+      if (getAudioPlayoutDelayUs !== void 0 && typeof getAudioPlayoutDelayUs !== "function") {
+        throw new TypeError("Expected an audio playout delay query");
+      }
+      this.getAudioPlayoutDelayUs = getAudioPlayoutDelayUs;
+      const maxPendingSamples = opts.maxPendingSamples ?? 1024;
+      if (!Number.isSafeInteger(maxPendingSamples) || maxPendingSamples <= 0)
+        throw new RangeError("maxPendingSamples must be a positive safe integer");
+      this.maxPendingSamples = maxPendingSamples;
+      const maxPendingSampleBytes = opts.maxPendingSampleBytes ?? 8 * 1024 * 1024;
+      if (!Number.isSafeInteger(maxPendingSampleBytes) || maxPendingSampleBytes <= 0)
+        throw new RangeError("maxPendingSampleBytes must be a positive safe integer");
+      this.maxPendingSampleBytes = maxPendingSampleBytes;
+      this.mediaType = opts.mediaType;
+      this.clock = opts.clock;
+      this.sync = opts.sync;
+      this.audioTimingSource = opts.sync;
+      this.videoTimingSource = opts.sync;
+      this.onCommand = opts.onCommand;
+      this.onEvent = opts.onEvent;
+      this.recovery = opts.recovery;
+      this._videoOnly = opts.videoOnly ?? false;
+      const liveVideo = opts.mediaType === "video" && (opts.isLive ?? true);
+      this.maxReleasePerTick = liveVideo ? opts.config.maxReleasePerTick ?? 5 : 0;
+      this.maxBacklogGroups = liveVideo ? opts.config.maxBacklogGroups ?? 3 : 0;
+      this.buffer = new JitterBuffer(opts.config.maxBufferDepth);
+      this.gapDetector = new GapDetector({
+        gapTimeoutUs: opts.config.gapTimeoutUs,
+        clock: opts.clock
+      });
+      this.decoderState = new DecoderStateMachine(opts.mediaType);
+      this.adaptiveTolerance = opts.config.adaptiveTolerance ? new AdaptiveToleranceController(DEFAULT_TOLERANCE_CONFIG) : null;
+    }
+    /**
+    * Set the video codec string for keyframe payload validation.
+    *
+    * @param codec Codec string from catalog (e.g., 'avc1.42c01f', 'hvc1', 'av01.0.08M.10')
+    * @see draft-ietf-moq-loc-01 §4.2 (decode order)
+    */
+    setCodec(codec) {
+      this._videoCodec = codec;
+    }
+    /**
+     * Install engine-owned audio timing without changing raw decoder timestamps.
+     * A provider distinct from shared sync uses a mapped source domain, so it
+     * cannot control the shared reference, capture age or drift
+     * threshold. Undefined restores the original timeline. The engine owns mapping composition and
+     * must drain or retire buffered inputs before replacing this provider.
+     * Emitted commands retain their already captured absolute render times.
+     */
+    setAudioTimingSource(source) {
+      if (this.mediaType !== "audio")
+        throw new Error("Audio timing requires an audio pipeline");
+      const next = source ?? this.sync;
+      if (next === this.audioTimingSource)
+        return;
+      this.audioTimingSource = next;
+      this.adaptiveTolerance?.reset();
+    }
+    /**
+     * Install engine-owned video timing without changing source metadata or shared
+     * sync control. The engine must retire buffered old inputs before replacement.
+     * Each emitted mapped decode retains its producing provider for native output.
+     * Undefined restores the ordinary shared timeline.
+     */
+    setVideoTimingSource(source) {
+      if (this.mediaType !== "video")
+        throw new Error("Video timing requires a video pipeline");
+      const next = source ?? this.sync;
+      if (next === this.videoTimingSource)
+        return;
+      this.videoTimingSource = next;
+      this.adaptiveTolerance?.reset();
+    }
+    /**
+    * Current effective gap timeout in microseconds.
+    * When adaptive tolerance is enabled, this is auto-calibrated from jitter.
+    * Otherwise, returns the fixed configured value.
+    */
+    get effectiveGapTimeoutUs() {
+      if (this.adaptiveTolerance) {
+        return this.adaptiveTolerance.effectiveGapTimeoutMs * 1e3;
+      }
+      return this.gapDetector.gapTimeoutUs;
+    }
+    /** Last consumed group ID — for track switch subscription filters. */
+    get currentGroupId() {
+      return this.lastConsumedGroupId;
+    }
+    /** Earliest group admitted after reset, retirement or buffer shedding. */
+    get minimumAcceptedGroupId() {
+      return this.minAcceptGroupId;
+    }
+    countEndedGroups = /* @__PURE__ */ new Set();
+    discardedObjects = {
+      "stale group": 0,
+      "treated as a replay": 0,
+      "buffer full": 0,
+      "buffer eviction": 0,
+      "backlog shed": 0,
+      "skipped": 0,
+      "awaiting keyframe": 0,
+      "late frame": 0,
+      "track superseded": 0,
+      "decoder reset": 0,
+      "decoder policy": 0
+    };
+    /** Instance lifetime pre-decode discards by their first discard reason, in wire Objects,
+     * including skipped, late, reset and superseded Objects and duplicate arrivals.
+     * This includes all stale Objects; staleObjectsDiscardedFromSkippedGroups identifies
+     * the viewer-loss subset. Survives reset and track switches.
+     * Optional for consumers; absence contributes zero. Snapshots are immutable. */
+    get objectsDiscardedBeforeDecodeByReason() {
+      return Object.freeze({ ...this.discardedObjects });
+    }
+    skippedGroups = /* @__PURE__ */ new Map();
+    _staleObjectsDiscardedFromSkippedGroups = 0;
+    /** Instance lifetime subset of 'stale group' at or beyond the first unplayed Object
+     * in one of the 32 most recently skipped Groups. Played-frame duplicates are excluded;
+     * another copy of an unplayed skipped frame can count again. A late-filled hole
+     * in the played prefix is rejected as a replay and excluded.
+     * Reset/track switch clear the record, not this count. Very late arrivals from
+     * forgotten Groups are omitted. Optional for consumers; absence contributes zero. */
+    get staleObjectsDiscardedFromSkippedGroups() {
+      return this._staleObjectsDiscardedFromSkippedGroups;
+    }
+    rememberSkippedGroup(groupId) {
+      if (this.skippedGroups.has(groupId))
+        return;
+      this.skippedGroups.set(groupId, groupId === this.lastConsumedGroupId ? this.nextExpectedObjectId : 0n);
+      if (this.skippedGroups.size > 32)
+        this.skippedGroups.delete(this.skippedGroups.keys().next().value);
+    }
+    countStaleObject(obj) {
+      this.discardedObjects["stale group"]++;
+      const firstUnplayed = this.skippedGroups.get(obj.groupId);
+      if (firstUnplayed !== void 0 && obj.objectId >= firstUnplayed)
+        this._staleObjectsDiscardedFromSkippedGroups++;
+    }
+    /** Current jitter in milliseconds, measured per frame from capture timestamps,
+     * not per-packet RTP jitter. Restarts on reset() and when a timing source is installed;
+     * continues across resetForTrackSwitch().
+     * Undefined when adaptive tolerance is off or before the first transit difference. */
+    get jitterEmaMs() {
+      return this.adaptiveTolerance?.hasMeasuredJitter ? this.adaptiveTolerance.jitterEmaMs : void 0;
+    }
+    /** Current faster-gain average of absolute transit differences in milliseconds, not statistical variance.
+     * Measured per frame from capture timestamps, not per-packet RTP jitter.
+     * Restarts on reset() and when a timing source is installed; continues across resetForTrackSwitch().
+     * Undefined when adaptive tolerance is off or before the first transit difference. */
+    get jitterVarMs() {
+      return this.adaptiveTolerance?.hasMeasuredJitter ? this.adaptiveTolerance.jitterVarMs : void 0;
+    }
+    _keyframesSubmitted = 0;
+    /** Instance lifetime video keyframes submitted to the decoder, not decoded; submission can still fail.
+     * Survives reset(); unavailable for audio pipelines. */
+    get keyframesSubmitted() {
+      return this.mediaType === "video" ? this._keyframesSubmitted : void 0;
+    }
+    _gapCount = 0;
+    /** Instance lifetime missing-group skip decisions, including decisions interrupted by callbacks; survives reset. */
+    get gapCount() {
+      return this._gapCount;
+    }
+    /** Distinct Groups with queued Objects or an unfinished sample cursor. */
+    get bufferedGroupCount() {
+      return this.bufferedGroupCounts.size;
+    }
+    /** Whether draining is throttled due to decoder backpressure. */
+    get throttled() {
+      return this._throttled;
+    }
+    /**
+    * Handle feedback from browser adapters (decoder queue, errors, drift).
+    *
+    * @see draft-ietf-moq-loc-01 §2.3.1.1 (drift detection)
+    */
+    handleFeedback(fb) {
+      switch (fb.type) {
+        case "queue_pressure":
+          this._throttled = fb.depth >= fb.maxRecommended;
+          break;
+        case "decode_error":
+          this._throttled = false;
+          {
+            const decision = this.decoderState.notifyGap();
+            this.emitFsmDecision(decision);
+          }
+          if (this.recovery) {
+            const action = this.recovery.evaluate({ type: "decode_error", message: fb.message });
+            this.onEvent({ type: "recovery", action });
+          }
+          break;
+        case "frame_rendered":
+          if (fb.scheduledRenderUs !== void 0) {
+            this.sync.reportPresentationTiming(fb.scheduledRenderUs, fb.actualRenderUs);
+            const drift = this.sync.currentDriftUs;
+            if (this.sync.presentationDriftExceeded) {
+              this.onEvent({ type: "sync_drift", driftUs: drift });
+            }
+          }
+          break;
+        case "audio_timing_unavailable":
+          break;
+        case "flush_complete":
+          break;
+      }
+    }
+    /**
+    * Provide codec configuration (from catalog or initial headers).
+    *
+    * This is also triggered automatically when a LOC object carries the
+    * matching config property: Video Config for video, Audio Config for
+    * audio.
+    *
+    * @param config Codec-specific configuration bytes
+    */
+    configure(config) {
+      const decision = this.decoderState.configure(config);
+      if (decision.action === "configure") {
+        this.onCommand({
+          type: "configure",
+          mediaType: this.mediaType,
+          config
+        });
+      }
+    }
+    /**
+    * Push an object into the pipeline.
+    *
+    * Data objects are buffered. Gap objects notify the gap detector.
+    *
+    * @param obj The MoqtObject (data or gap)
+    * @param headers Parsed LocHeaders (only meaningful for data objects)
+    * @param delivery Backfilled objects are excluded from arrival-jitter estimation.
+    */
+    pushObject(obj, headers, input, delivery) {
+      this.admitObject(obj, headers, input, delivery);
+    }
+    /**
+     * Optional host-parsed batch on the original wire Object. Invalid records
+     * throw before ownership/admission; capacity refusal reports 'buffer full'
+     * and returns void. A refused suffix cannot establish host readiness.
+     * One receipt/token follows the Object, shared by its decode commands;
+     * discarding any untransferred suffix reports that receipt at most once.
+     * The host must keep the wire Object, borrowed bytes and their backing sizes
+     * immutable until consumed/discarded. Distinct backing buffers of the Object
+     * payload/extensions and sample data/config/unknown headers are charged once
+     * per batch, held through final retirement, and bounded across this pipeline.
+     * An empty batch advances wire contiguity without media readiness or sync.
+     * allowIndependentGap is host permission for parsed container input to resume
+     * at an independently coded first sample, never a claim about metadata fullness.
+     */
+    pushSampleObject(obj, samples, input, delivery) {
+      const revision = this.playbackRevision, inputs = this.inputState;
+      const backfill = delivery?.backfill === true, requestedRecovery = delivery?.allowIndependentGap === true;
+      if (obj.kind !== "data" || !Array.isArray(samples))
+        throw new TypeError("Expected wire DATA and sample array");
+      const length = samples.length;
+      if (length > this.maxPendingSamples) {
+        this.discardedObjects["buffer full"]++;
+        if (revision === this.playbackRevision && inputs === this.inputState)
+          inputs?.report(input, "buffer full");
+        return;
+      }
+      const snapshot = [];
+      for (let i = 0; i < length; i++)
+        snapshot.push(snapshotSample(samples[i], i, this.mediaType));
+      const byteCharge = sampleBatchByteCharge(obj, snapshot, this.maxPendingSampleBytes);
+      if (revision !== this.playbackRevision)
+        return;
+      if (byteCharge === void 0) {
+        this.discardedObjects["buffer full"]++;
+        if (inputs === this.inputState)
+          inputs?.report(input, "buffer full");
+        return;
+      }
+      const first = snapshot[0];
+      const allowIndependentGap = requestedRecovery && this.mediaType === "video" && first?.chunk.type === "key";
+      if (revision !== this.playbackRevision)
+        return;
+      this.admitObject(obj, void 0, inputs === this.inputState ? input : void 0, { backfill, allowIndependentGap }, snapshot, byteCharge);
+    }
+    admitObject(obj, headers, input, delivery, samples, byteCharge = 0) {
+      const inputs = this.inputState;
+      const token = inputs ? input : void 0;
+      if (obj.kind === "gap") {
+        if (obj.status === ObjectStatus.END_OF_GROUP) {
+          this.endGroup(obj.groupId);
+        } else if (obj.status === ObjectStatus.END_OF_TRACK) {
+          this.gapDetector.observeEndOfTrack();
+        }
+        return;
+      }
+      if (obj.groupId < this.minAcceptGroupId) {
+        this.countStaleObject(obj);
+        inputs?.report(token, "stale group");
+        return;
+      }
+      if (this.lastConsumedGroupId >= 0n && obj.groupId < this.lastConsumedGroupId) {
+        this.countStaleObject(obj);
+        inputs?.report(token, "stale group");
+        return;
+      }
+      if (this.pendingBatch && obj.groupId < this.pendingBatch.wireObject.groupId) {
+        this.countStaleObject(obj);
+        inputs?.report(token, "stale group");
+        return;
+      }
+      const initialObject = this.initialSampleKey === void 0 ? void 0 : this.sampleBatches?.get(this.initialSampleKey)?.wireObject;
+      if (initialObject && obj.groupId < initialObject.groupId) {
+        this.countStaleObject(obj);
+        inputs?.report(token, "stale group");
+        return;
+      }
+      if (initialObject && obj.groupId === initialObject.groupId && obj.objectId < initialObject.objectId) {
+        this.discardedObjects["treated as a replay"]++;
+        inputs?.report(token, "treated as a replay");
+        return;
+      }
+      if (obj.groupId === this.lastConsumedGroupId && obj.objectId < this.nextExpectedObjectId) {
+        this.discardedObjects["treated as a replay"]++;
+        inputs?.report(token, "treated as a replay");
+        return;
+      }
+      const key = `${obj.groupId}:${obj.objectId}`;
+      if (this.headerMap.has(key) || this.pendingBatch?.wireObject.groupId === obj.groupId && this.pendingBatch.wireObject.objectId === obj.objectId) {
+        this.discardedObjects["treated as a replay"]++;
+        inputs?.report(token, "treated as a replay");
+        return;
+      }
+      if (samples && samples.length > this.maxPendingSamples - this.pendingSamples) {
+        this.discardedObjects["buffer full"]++;
+        inputs?.report(token, "buffer full");
+        return;
+      }
+      if (samples && byteCharge > this.maxPendingSampleBytes - this.pendingSampleBytes) {
+        this.discardedObjects["buffer full"]++;
+        inputs?.report(token, "buffer full");
+        return;
+      }
+      let discarded, refused = false;
+      if (this.buffer.insert(obj)) {
+        this.headerMap.set(key, headers ?? {});
+        inputs?.remember(key, token);
+        const count = this.bufferedGroupCounts.get(obj.groupId) ?? 0;
+        this.bufferedGroupCounts.set(obj.groupId, count + 1);
+      } else if (obj.publisherPriority !== void 0) {
+        if (inputs)
+          discarded = [];
+        refused = !this.tryEvictAndInsert(obj, headers, inputs, token, discarded);
+      } else {
+        refused = true;
+      }
+      if (!refused && samples) {
+        (this.sampleBatches ??= /* @__PURE__ */ new Map()).set(key, {
+          wireObject: obj,
+          samples,
+          cursor: 0,
+          processing: false,
+          submitted: 0,
+          inputs: void 0,
+          input: void 0,
+          discardReported: false,
+          backfill: delivery?.backfill === true,
+          allowIndependentGap: delivery?.allowIndependentGap === true,
+          byteCharge
+        });
+        this.pendingSamples += samples.length;
+        this.pendingSampleBytes += byteCharge;
+      }
+      if (!refused && delivery?.backfill && this.headerMap.has(key)) {
+        (this.backfillObjects ??= /* @__PURE__ */ new Set()).add(key);
+      }
+      if (refused) {
+        this.discardedObjects["buffer full"]++;
+        this.rememberDroppedObject(obj);
+      } else if (this.locallyDroppedObjects.get(obj.groupId) === obj.objectId) {
+        this.locallyDroppedObjects.delete(obj.groupId);
+      }
+      this.pruneDroppedObjects();
+      if (this.adaptiveTolerance && headers?.captureTimestamp !== void 0 && delivery?.backfill !== true) {
+        const nowMs = this.clock.now() / 1e3;
+        const captureUs = Number(headers.captureTimestamp);
+        this.adaptiveTolerance.onFrameArrived(nowMs, captureUs, nowMs);
+      }
+      this.gapDetector.observeGroup(obj.groupId);
+      inputs?.reportAll(discarded, "buffer eviction");
+      if (refused) {
+        try {
+          if (this.recovery) {
+            const revision = this.playbackRevision;
+            const action = this.recovery.evaluate({ type: "buffer_overflow" });
+            if (revision === this.playbackRevision)
+              this.onEvent({ type: "recovery", action });
+          }
+        } finally {
+          inputs?.report(token, "buffer full");
+        }
+      }
+    }
+    /** Caller-established Group closure, without inventing a wire Object Location. */
+    endGroup(groupId) {
+      this.gapDetector.observeEndOfGroup(groupId);
+      this.endedGroups.add(groupId);
+      this.countEndedGroups.add(groupId);
+      if (groupId === this.lastConsumedGroupId)
+        this.activeGroupWaitStartUs = null;
+    }
+    /** Intake has settled: close observed groups without releasing TrackEnd holds. */
+    endBufferedGroups() {
+      if (this.lastConsumedGroupId >= 0n && this.gapDetector.hasObservedGroup(this.lastConsumedGroupId)) {
+        this.endGroup(this.lastConsumedGroupId);
+      }
+      for (const groupId of this.bufferedGroupCounts.keys())
+        this.endGroup(groupId);
+    }
+    /**
+    * Reset pipeline state for pause→resume or seek.
+    *
+    * Clears the jitter buffer, gap detector, and decoder FSM so the first
+    * arriving group after resume is accepted cleanly without cascading
+    * gap-recovery escalation from the stale pre-pause position.
+    *
+    * Emits a decoder 'reset' command so the WebCodecs decoder clears its
+    * queue and waits for the next keyframe (video) or resumes immediately
+    * (audio — Opus/AAC-LC frames are independently decodable).
+    *
+    * @param targetGroupId When seeking, set this to the target group ID.
+    *   Objects from groups before this ID are rejected — prevents stale
+    *   in-flight objects from corrupting the post-seek decoder state.
+    *   @see draft-ietf-moq-transport-16 §9.11.1 — "it might still receive
+    *   Objects outside the new range if the publisher sent them before the
+    *   update was processed."
+    */
+    /**
+    * Start a different track: clear old encoded inputs and group tracking,
+    * then reset the decoder gate while retaining its codec configuration.
+    * Video waits for an independent frame; audio may decode immediately,
+    * including after the previous track ended. The shared clock is retained.
+    *
+    * @param firstGroupId The first group ID from the new track — sets
+    *   lastConsumedGroupId to firstGroupId-1 so the gap detector doesn't
+    *   see a gap and trigger skip_forward (which would reset sync).
+    */
+    resetForTrackSwitch(firstGroupId) {
+      this.playbackRevision++;
+      this.trackEndHolds = 0;
+      this._trackEnded = false;
+      const inputs = this.inputState, dropped = inputs?.clear();
+      const pending = this.pendingBatch;
+      const pendingInput = pending?.inputs === inputs && !pending?.discardReported ? pending?.input : void 0;
+      if (pendingInput)
+        dropped?.push(pendingInput);
+      this.discardedObjects["track superseded"] += this.buffer.size + (pending && !pending.discardReported && pending.submitted < pending.samples.length ? 1 : 0);
+      if (pending)
+        pending.discardReported = true;
+      this.clearSampleBatches();
+      this.buffer.clear();
+      this.headerMap.clear();
+      this.backfillObjects = void 0;
+      this.bufferedGroupCounts.clear();
+      this.lastConsumedGroupId = firstGroupId - 1n;
+      this.endedGroups.add(this.lastConsumedGroupId);
+      this.nextExpectedObjectId = 0n;
+      this.minAcceptGroupId = firstGroupId;
+      this.lastKeyframeWaitingGroupId = -1n;
+      if (this.mediaType === "video")
+        this.resetPending = true;
+      this._throttled = false;
+      this.activeGroupWaitStartUs = null;
+      this.objectWait = void 0;
+      this.locallyDroppedObjects.clear();
+      this.skippedGroups.clear();
+      this.gapDetector.reset();
+      this.countEndedGroups.clear();
+      const decision = this.decoderState.notifyTrackSwitch();
+      try {
+        this.emitFsmDecision(decision);
+      } finally {
+        inputs?.reportAll(dropped, "track superseded");
+      }
+    }
+    reset(targetGroupId) {
+      this.playbackRevision++;
+      const inputs = this.inputState, dropped = inputs?.clear();
+      const pending = this.pendingBatch;
+      const pendingInput = pending?.inputs === inputs && !pending?.discardReported ? pending?.input : void 0;
+      if (pendingInput)
+        dropped?.push(pendingInput);
+      this.discardedObjects["decoder reset"] += this.buffer.size + (pending && !pending.discardReported && pending.submitted < pending.samples.length ? 1 : 0);
+      if (pending)
+        pending.discardReported = true;
+      this.clearSampleBatches();
+      this.buffer.clear();
+      this.headerMap.clear();
+      this.backfillObjects = void 0;
+      this.bufferedGroupCounts.clear();
+      this.lastConsumedGroupId = -1n;
+      this.nextExpectedObjectId = 0n;
+      this.minAcceptGroupId = targetGroupId ?? -1n;
+      this.lastKeyframeWaitingGroupId = -1n;
+      this.resetPending = true;
+      this._throttled = false;
+      this._trackEnded = false;
+      this.trackEndHolds = 0;
+      this.endedGroups.clear();
+      this.activeGroupWaitStartUs = null;
+      this.objectWait = void 0;
+      this.locallyDroppedObjects.clear();
+      this.skippedGroups.clear();
+      this.gapDetector.reset();
+      this.countEndedGroups.clear();
+      this.adaptiveTolerance?.reset();
+      const decision = this.decoderState.notifyGap();
+      try {
+        this.emitFsmDecision(decision);
+      } finally {
+        inputs?.reportAll(dropped, "decoder reset");
+      }
+    }
+    /**
+    * Process buffered objects: evaluate gaps, feed decoder FSM, emit commands.
+    *
+    * Call this on a regular interval (e.g., requestAnimationFrame or timer).
+    */
+    tick() {
+      if (this.ticking)
+        return;
+      this.ticking = true;
+      try {
+        this.tickInternal();
+      } finally {
+        this.ticking = false;
+      }
+    }
+    tickInternal() {
+      const revision = this.playbackRevision;
+      let released = 0;
+      const budget = this.maxReleasePerTick;
+      if (this.pendingBatch) {
+        released = this.drainPendingBatch(budget);
+        if (revision !== this.playbackRevision || this.pendingBatch || this._throttled)
+          return;
+        if (budget > 0 && released >= budget)
+          return;
+      }
+      if (this.adaptiveTolerance) {
+        const nowMs = this.clock.now() / 1e3;
+        this.adaptiveTolerance.tick(nowMs);
+        this.gapDetector.gapTimeoutUs = this.adaptiveTolerance.effectiveGapTimeoutMs * 1e3;
+        if (this.audioTimingSource === this.sync && this.videoTimingSource === this.sync) {
+          this.sync.driftThresholdUs = this.adaptiveTolerance.effectiveDriftThresholdMs * 1e3;
+        }
+      }
+      if (this.resetPending && this.buffer.size > 0) {
+        const top = this.buffer.peek();
+        const initialBatch = this.sampleBatches?.has(`${top.groupId}:${top.objectId}`) === true;
+        if (!initialBatch && top.objectId !== 0n) {
+          if (this.mediaType === "audio") {
+            this.discardedObjects["awaiting keyframe"]++;
+            this.buffer.extract();
+            this.decrementGroupCount(top.groupId);
+            const key = `${top.groupId}:${top.objectId}`;
+            this.forgetHeaders(key);
+            this.inputState?.report(this.inputState.take(key), "awaiting keyframe");
+            return;
+          }
+          const wait = this.waitForVideoObject(top, 0n, revision);
+          if (wait === "expired")
+            this.abandonVideoGroup(top.groupId);
+          return;
+        }
+        this.objectWait = void 0;
+        this.lastConsumedGroupId = top.groupId - 1n;
+        this.endedGroups.add(this.lastConsumedGroupId);
+        if (initialBatch) {
+          this.initialSampleKey = `${top.groupId}:${top.objectId}`;
+          this.nextExpectedObjectId = top.objectId;
+        }
+        this.resetPending = false;
+      }
+      const availableGroupIds = [...this.bufferedGroupCounts.keys()];
+      const gapDecision = this.gapDetector.evaluate(this.lastConsumedGroupId, availableGroupIds);
+      if (revision !== this.playbackRevision)
+        return;
+      if (gapDecision.action === GapAction.TRACK_ENDED && this.buffer.size === 0 && !this.pendingBatch) {
+        if (this.trackEndHolds > 0)
+          return;
+        if (!this._trackEnded) {
+          this._trackEnded = true;
+          const decision = this.decoderState.notifyTrackEnded();
+          this.emitFsmDecision(decision);
+          if (revision !== this.playbackRevision)
+            return;
+          this.onEvent({ type: "track_ended" });
+        }
+        return;
+      }
+      if (gapDecision.action === GapAction.SKIP_FORWARD && gapDecision.targetGroupId !== void 0) {
+        const target = gapDecision.targetGroupId;
+        let missing = this.lastConsumedGroupId + 1n;
+        while (missing < target && this.countEndedGroups.has(missing))
+          missing++;
+        if (missing < target)
+          this._gapCount++;
+        if (this.mediaType === "video" && this.lastConsumedGroupId >= 0n && !this.endedGroups.has(this.lastConsumedGroupId)) {
+          this.onEvent({
+            type: "partial_group_abandoned",
+            fromGroupId: this.lastConsumedGroupId,
+            toGroupId: target,
+            reason: "gap timeout"
+          });
+          if (revision !== this.playbackRevision)
+            return;
+        }
+        for (const gid of this.endedGroups) {
+          if (gid < target)
+            this.endedGroups.delete(gid);
+        }
+        this.onEvent({
+          type: "skip_forward",
+          fromGroupId: this.lastConsumedGroupId,
+          toGroupId: target
+        });
+        if (revision !== this.playbackRevision)
+          return;
+        if (this.recovery) {
+          const action = this.recovery.evaluate({ type: "gap", groupId: target });
+          if (revision !== this.playbackRevision)
+            return;
+          this.onEvent({ type: "recovery", action });
+          if (revision !== this.playbackRevision)
+            return;
+        }
+        const skipped = [];
+        for (let group = target - 1n; group >= this.lastConsumedGroupId && group >= 0n && skipped.length < 32; group--)
+          skipped.push(group);
+        for (const group of skipped.reverse())
+          this.rememberSkippedGroup(group);
+        this.minAcceptGroupId = target;
+        this.discardBefore(target);
+        if (revision !== this.playbackRevision)
+          return;
+        const decision = this.decoderState.notifyGap();
+        this.emitFsmDecision(decision);
+        if (revision !== this.playbackRevision)
+          return;
+        this.lastConsumedGroupId = target - 1n;
+        for (const group of this.countEndedGroups)
+          if (group < target)
+            this.countEndedGroups.delete(group);
+        this.endedGroups.add(this.lastConsumedGroupId);
+        this.nextExpectedObjectId = 0n;
+        this.activeGroupWaitStartUs = null;
+      }
+      if (this.maxBacklogGroups > 0 && this.bufferedGroupCounts.size > this.maxBacklogGroups) {
+        this.shedBacklog();
+        if (revision !== this.playbackRevision)
+          return;
+      }
+      if (this._throttled)
+        return;
+      if (this.mediaType === "video" && this.activeGroupWaitStartUs !== null) {
+        const started = this.activeGroupWaitStartUs, groupId = this.lastConsumedGroupId;
+        const front = this.buffer.peek(), now = this.clock.now();
+        if (revision !== this.playbackRevision)
+          return;
+        if (started === this.activeGroupWaitStartUs && groupId === this.lastConsumedGroupId && front === this.buffer.peek() && !this.endedGroups.has(groupId) && now - started > this.gapDetector.gapTimeoutUs) {
+          const nextGroupId = this.lastConsumedGroupId + 1n;
+          this.onEvent({
+            type: "partial_group_abandoned",
+            fromGroupId: this.lastConsumedGroupId,
+            toGroupId: nextGroupId,
+            reason: "intra-group timeout"
+          });
+          if (revision !== this.playbackRevision)
+            return;
+          this.rememberSkippedGroup(this.lastConsumedGroupId);
+          this.endedGroups.add(this.lastConsumedGroupId);
+          const decision = this.decoderState.notifyGap();
+          this.emitFsmDecision(decision);
+          if (revision !== this.playbackRevision)
+            return;
+          this.activeGroupWaitStartUs = null;
+        }
+      }
+      while (this.buffer.size > 0) {
+        if (budget > 0 && released >= budget)
+          break;
+        if (this._throttled)
+          break;
+        const top = this.buffer.peek();
+        if (!top)
+          break;
+        const nextExpectedGroup = this.lastConsumedGroupId + 1n;
+        if (top.groupId > nextExpectedGroup) {
+          break;
+        }
+        if (top.groupId > this.lastConsumedGroupId && this.lastConsumedGroupId >= 0n) {
+          if (this.mediaType === "video" && !this.endedGroups.has(this.lastConsumedGroupId)) {
+            if (this.activeGroupWaitStartUs === null) {
+              const groupId = this.lastConsumedGroupId, now = this.clock.now();
+              if (revision !== this.playbackRevision || groupId !== this.lastConsumedGroupId || this.buffer.peek() !== top || this.endedGroups.has(groupId))
+                return;
+              this.activeGroupWaitStartUs = now;
+            }
+            break;
+          }
+        }
+        const expectedObjectId = top.groupId > this.lastConsumedGroupId ? this.initialSampleKey === `${top.groupId}:${top.objectId}` ? top.objectId : 0n : this.nextExpectedObjectId;
+        if (this.mediaType === "video" && top.objectId > expectedObjectId) {
+          const recovery = this.resumeIndependentSample(top, revision);
+          if (recovery === "changed")
+            return;
+          if (recovery === "ready")
+            continue;
+          const wait = this.waitForVideoObject(top, expectedObjectId, revision);
+          if (wait === "expired")
+            this.abandonVideoGroup(top.groupId);
+          break;
+        }
+        this.objectWait = void 0;
+        if (top.groupId > this.lastConsumedGroupId) {
+          this.activeGroupWaitStartUs = null;
+          this.endedGroups.delete(this.lastConsumedGroupId);
+          this.countEndedGroups.delete(this.lastConsumedGroupId);
+          this.nextExpectedObjectId = expectedObjectId;
+        }
+        const obj = this.buffer.extract();
+        if (obj.kind === "data") {
+          const batch = this.sampleBatches ? this.takeSampleBatch(`${obj.groupId}:${obj.objectId}`) : void 0;
+          if (batch) {
+            const key = `${obj.groupId}:${obj.objectId}`;
+            this.forgetHeaders(key);
+            batch.inputs = this.inputState;
+            batch.input = batch.inputs?.take(key);
+            this.pendingBatch = batch;
+            released += this.drainPendingBatch(budget > 0 ? budget - released : 0);
+            if (revision !== this.playbackRevision || this.pendingBatch)
+              return;
+            continue;
+          }
+          this.decrementGroupCount(obj.groupId);
+          this.processDataObject(obj);
+          if (revision !== this.playbackRevision)
+            return;
+        } else
+          this.decrementGroupCount(obj.groupId);
+        this.nextExpectedObjectId = obj.objectId + 1n;
+        released++;
+        if (obj.groupId > this.lastConsumedGroupId) {
+          this.lastConsumedGroupId = obj.groupId;
+        }
+        this.pruneDroppedObjects();
+      }
+    }
+    // ─── Internal ───────────────────────────────────────────────────
+    /** Parsed container input may explicitly resume at an independently coded
+     * carrier. Ordinary LOC never opts in; full container metadata alone is not
+     * permission. Keep earlier queued media and other Groups intact. */
+    resumeIndependentSample(top, revision) {
+      const batches = this.sampleBatches;
+      if (!batches)
+        return "none";
+      let recovery;
+      for (const batch of batches.values()) {
+        if (!batch.allowIndependentGap || batch.wireObject.groupId !== top.groupId || batch.wireObject.objectId < top.objectId)
+          continue;
+        if (!recovery || batch.wireObject.objectId < recovery.wireObject.objectId)
+          recovery = batch;
+      }
+      if (!recovery)
+        return "none";
+      const objectId = recovery.wireObject.objectId;
+      if (top.groupId === this.lastConsumedGroupId)
+        this.nextExpectedObjectId = objectId;
+      else
+        this.initialSampleKey = `${top.groupId}:${objectId}`;
+      this.objectWait = void 0;
+      const loss = this.locallyDroppedObjects.get(top.groupId);
+      if (loss !== void 0 && loss < objectId)
+        this.locallyDroppedObjects.delete(top.groupId);
+      const inputs = this.inputState, dropped = inputs ? [] : void 0;
+      while (this.buffer.peek()?.groupId === top.groupId && this.buffer.peek().objectId < objectId) {
+        this.discardedObjects["awaiting keyframe"]++;
+        const old = this.buffer.extract(), key = `${old.groupId}:${old.objectId}`;
+        this.forgetHeaders(key);
+        this.decrementGroupCount(old.groupId);
+        const input = inputs?.take(key);
+        if (input)
+          dropped?.push(input);
+      }
+      inputs?.reportAll(dropped, "awaiting keyframe");
+      return revision === this.playbackRevision ? "ready" : "changed";
+    }
+    waitForVideoObject(top, objectId, revision) {
+      if (this.locallyDroppedObjects.get(top.groupId) === objectId)
+        return "expired";
+      const now = this.clock.now();
+      if (revision !== this.playbackRevision || this.buffer.peek() !== top)
+        return "changed";
+      const wait = this.objectWait;
+      if (!wait || wait.groupId !== top.groupId || wait.objectId !== objectId) {
+        this.objectWait = { groupId: top.groupId, objectId, sinceUs: now };
+      }
+      return now - this.objectWait.sinceUs >= this.gapDetector.gapTimeoutUs ? "expired" : "waiting";
+    }
+    abandonVideoGroup(groupId) {
+      this.rememberSkippedGroup(groupId);
+      if (this.minAcceptGroupId <= groupId)
+        this.minAcceptGroupId = groupId + 1n;
+      this.objectWait = void 0;
+      this.locallyDroppedObjects.delete(groupId);
+      const inputs = this.inputState, dropped = inputs ? [] : void 0;
+      while (this.buffer.peek()?.groupId === groupId) {
+        this.discardedObjects["skipped"]++;
+        const obj = this.buffer.extract();
+        const key = `${obj.groupId}:${obj.objectId}`;
+        this.forgetHeaders(key);
+        const input = inputs?.take(key);
+        if (input)
+          dropped?.push(input);
+        this.decrementGroupCount(groupId);
+      }
+      this.lastConsumedGroupId = groupId;
+      this.nextExpectedObjectId = 0n;
+      this.endedGroups.add(groupId);
+      this.activeGroupWaitStartUs = null;
+      this.pruneDroppedObjects();
+      const decision = this.decoderState.notifyGap();
+      try {
+        this.emitFsmDecision(decision);
+      } finally {
+        inputs?.reportAll(dropped, "skipped");
+      }
+    }
+    rememberDroppedObject(obj) {
+      if (this.mediaType !== "video" || !this.bufferedGroupCounts.has(obj.groupId) && obj.groupId !== this.lastConsumedGroupId)
+        return;
+      const previous = this.locallyDroppedObjects.get(obj.groupId);
+      if (previous === void 0 || obj.objectId < previous)
+        this.locallyDroppedObjects.set(obj.groupId, obj.objectId);
+    }
+    pruneDroppedObjects() {
+      for (const groupId of this.locallyDroppedObjects.keys()) {
+        if (groupId < this.minAcceptGroupId || !this.bufferedGroupCounts.has(groupId) && groupId !== this.lastConsumedGroupId) {
+          this.locallyDroppedObjects.delete(groupId);
+        }
+      }
+    }
+    takeSampleBatch(key) {
+      const batches = this.sampleBatches, batch = batches?.get(key);
+      batches?.delete(key);
+      if (batches?.size === 0)
+        this.sampleBatches = void 0;
+      return batch;
+    }
+    releaseBatchSamples(batch) {
+      this.pendingSampleBytes -= batch.byteCharge;
+      batch.byteCharge = 0;
+      this.pendingSamples -= batch.samples.length - batch.cursor + (batch.processing ? 1 : 0);
+      batch.processing = false;
+      batch.samples.length = 0;
+      batch.cursor = 0;
+    }
+    clearSampleBatches() {
+      this.initialSampleKey = void 0;
+      if (this.pendingBatch) {
+        this.releaseBatchSamples(this.pendingBatch);
+        this.pendingBatch.input = void 0;
+        this.pendingBatch.inputs = void 0;
+      }
+      if (this.sampleBatches)
+        for (const batch of this.sampleBatches.values())
+          this.releaseBatchSamples(batch);
+      this.pendingBatch = void 0;
+      this.sampleBatches = void 0;
+    }
+    reportBatch(batch, reason) {
+      if (batch.discardReported)
+        return;
+      this.discardedObjects[reason]++;
+      batch.discardReported = true;
+      const input = batch.input;
+      batch.inputs?.report(input, reason);
+    }
+    advanceWireObject(obj) {
+      this.decrementGroupCount(obj.groupId);
+      this.nextExpectedObjectId = obj.objectId + 1n;
+      if (obj.groupId > this.lastConsumedGroupId)
+        this.lastConsumedGroupId = obj.groupId;
+    }
+    drainPendingBatch(budget) {
+      const batch = this.pendingBatch;
+      const revision = this.playbackRevision;
+      let released = 0;
+      try {
+        while (batch.cursor < batch.samples.length && !this._throttled && (budget === 0 || released < budget)) {
+          const sample = batch.samples[batch.cursor];
+          batch.samples[batch.cursor++] = void 0;
+          batch.processing = true;
+          released++;
+          const inputs = batch.inputs === this.inputState ? batch.inputs : void 0;
+          this.processSample(batch.wireObject, sample.headers, batch.backfill, inputs, inputs ? batch.input : void 0, sample.chunk, batch);
+          if (batch.processing) {
+            batch.processing = false;
+            this.pendingSamples--;
+          }
+          if (revision !== this.playbackRevision || this.pendingBatch !== batch)
+            return released;
+        }
       } catch (error) {
-        release?.();
+        if (revision === this.playbackRevision && this.pendingBatch === batch) {
+          this.releaseBatchSamples(batch);
+          this.pendingBatch = void 0;
+          this.advanceWireObject(batch.wireObject);
+          this.decoderState.notifyGap();
+          this.reportBatch(batch, "decoder policy");
+        }
         throw error;
       }
-    }
-    /** One outstanding input per FETCH; callers must await credit before reading its next Object. */
-    append(role, bytes, name, group, sourceKey, evidence, token, submission) {
-      if (!this.current()) {
-        this.cancel();
-        return Promise.reject(this.aborted());
+      if (batch.cursor === batch.samples.length) {
+        this.pendingBatch = void 0;
+        this.releaseBatchSamples(batch);
+        this.advanceWireObject(batch.wireObject);
+        batch.input = void 0;
+        batch.inputs = void 0;
       }
-      const state = this.roles.get(role);
-      if (state?.suspension)
-        return Promise.reject(new Error("Seek media role is suspended"));
-      if (!state || state.ended)
-        return Promise.reject(new Error("Seek media role has ended or was not selected"));
-      if (state.pending !== null)
-        return Promise.reject(new Error("Concurrent seek input is already pending"));
-      if (!Number.isFinite(evidence.endTimeSeconds) || evidence.endTimeSeconds < 0) {
-        return Promise.reject(new Error("Seek append has no finite presentation end"));
-      }
-      return new Promise((resolve, reject) => {
-        if (submission) {
-          try {
-            if (!this.current()) {
-              this.cancel();
-              reject(this.aborted());
-              return;
-            }
-            const offset = this.options.resource.getTimestampOffset(role);
-            if (!this.current()) {
-              this.cancel();
-              reject(this.aborted());
-              return;
-            }
-            const admitted = submission.admitted();
-            if (!admitted || this.closed || this.roles.get(role) !== state || state.suspension || state.ended || state.pending) {
-              reject(this.aborted());
-              return;
-            }
-            if (!Number.isFinite(submission.timestampOffset) || !Object.is(offset, submission.timestampOffset) || submission.endUs.denominator <= 0n) {
-              reject(new Error("Seek native submission context changed"));
-              return;
-            }
-          } catch (error) {
-            reject(error);
-            return;
-          }
-        }
-        if (!state.covered && !evidence.coversTarget) {
-          if (bytes.length > _MseSeekOutput.PRE_COVERAGE_BYTES - state.preCoverageBytes) {
-            const error = new Error("Seek media before target coverage exceeds byte budget");
-            this.fail(error);
-            reject(error);
-            return;
-          }
-          state.preCoverageBytes += bytes.length;
-        }
-        const pending = { token: token ?? {}, ...evidence, resolve, reject, appended: false };
-        state.pending = pending;
-        if (submission) {
-          const prior = state.frontier, end = prior.maxSubmittedEndUs, value = submission.endUs;
-          state.frontier = Object.freeze({
-            revision: {},
-            highestSubmittedGroup: prior.highestSubmittedGroup === null || group > prior.highestSubmittedGroup ? group : prior.highestSubmittedGroup,
-            maxSubmittedEndUs: !end || value.numerator * end.denominator > end.numerator * value.denominator ? Object.freeze({ ...value }) : end
-          });
-        }
-        try {
-          this.options.resource.appendChunk(role, bytes, name, group, pending.token, sourceKey);
-          if (!this.current())
-            this.cancel();
-          else if (this.roles.get(role) === state)
-            this.options.onSubmitted?.(role);
-        } catch (error) {
-          this.fail(error);
-        }
-      });
+      return released;
     }
-    /** Historical submission facts only; the actor separately checks current ownership. */
-    submissionFrontier(role) {
-      return this.roles.get(role)?.frontier ?? null;
-    }
-    /** The actor has charged this cut's current batch; native success is still required. */
-    enablePreparationReadCredit(role, owner, admitted) {
-      if (!this.current()) {
-        this.cancel();
+    /**
+    * Drop oldest whole groups when backlog exceeds maxBacklogGroups.
+    * Keeps the newest maxBacklogGroups groups, discards the rest.
+    * After shedding, notifies decoder that a gap occurred (needs keyframe).
+    */
+    shedBacklog() {
+      const revision = this.playbackRevision;
+      const inputs = this.inputState, dropped = inputs ? [] : void 0;
+      const groupIds = [...this.bufferedGroupCounts.keys()].sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
+      const excess = groupIds.length - this.maxBacklogGroups;
+      if (excess <= 0)
         return;
+      const groupsToShed = groupIds.slice(0, excess);
+      const cutoff = groupsToShed[groupsToShed.length - 1] + 1n;
+      this.discardedObjects["backlog shed"] += this.buffer.discardBefore(cutoff);
+      for (const gid of groupsToShed) {
+        this.rememberSkippedGroup(gid);
+        this.bufferedGroupCounts.delete(gid);
       }
-      const state = this.roles.get(role);
-      if (!state || state.ended || state.suspension)
-        return;
-      const allowed2 = admitted();
-      if (!allowed2 || this.closed || this.roles.get(role) !== state || state.ended || state.suspension)
-        return;
-      if (state.preparationCredit && state.preparationCredit.owner !== owner)
-        return;
-      state.preparationCredit = { owner, admitted };
-      this.tick();
-    }
-    clearPreparationReadCredit(role, owner) {
-      const state = this.roles.get(role);
-      if (!state || state.preparationCredit?.owner !== owner)
-        return;
-      state.preparationCredit = null;
-      this.tick();
-    }
-    /** The input owner must also gate parsing/assembly before taking this native-output lease. */
-    suspendRole(role) {
-      const state = this.roles.get(role);
-      if (!state)
-        throw new Error("Seek media role was not selected");
-      if (!this.positioned)
-        throw new Error("Seek output has not been positioned");
-      if (state.suspension)
-        throw new Error("Seek media role is already suspended");
-      if (!this.current()) {
-        this.cancel();
-        throw this.aborted();
-      }
-      if (this.roles.get(role) !== state || state.suspension)
-        throw this.aborted();
-      let resolve, reject;
-      const nativeSettled = new Promise((yes, no) => {
-        resolve = yes;
-        reject = no;
-      });
-      void nativeSettled.catch(() => {
-      });
-      const suspension = {
-        pending: state.pending,
-        resolve,
-        reject,
-        nativeReady: state.pending === null || state.pending.appended
-      };
-      state.suspension = suspension;
-      if (suspension.nativeReady)
-        resolve();
-      const output = this;
-      return Object.freeze({
-        get current() {
-          return output.suspensionCurrent(role, state, suspension);
-        },
-        nativeSettled,
-        resume: () => {
-          if (!this.suspensionCurrent(role, state, suspension))
-            return;
-          state.suspension = null;
-          if (!suspension.nativeReady)
-            reject(this.aborted());
-          this.tick();
-        },
-        commit: () => {
-          if (!this.suspensionCurrent(role, state, suspension))
-            throw this.aborted();
-          if (!suspension.nativeReady || state.pending !== suspension.pending || state.pending !== null && !state.pending.appended)
-            throw new Error("Seek native append has not settled");
-          state.suspension = null;
-          const pending = state.pending;
-          state.pending = null;
-          this.roles.set(role, {
-            frontier: Object.freeze({ ...state.frontier, revision: {} }),
-            covered: true,
-            preCoverageBytes: 0,
-            ended: false,
-            pending: null,
-            suspension: null,
-            preparationCredit: null
-          });
-          pending?.reject(this.aborted());
-        }
-      });
-    }
-    suspensionCurrent(role, state, suspension) {
-      if (this.roles.get(role) !== state || state.suspension !== suspension)
-        return false;
-      if (!this.current()) {
-        this.cancel();
-        return false;
-      }
-      return this.roles.get(role) === state && state.suspension === suspension;
-    }
-    /** Engine ticks release read credit only from the current resource's observed position. */
-    tick() {
-      if (!this.current()) {
-        this.cancel();
-        return;
-      }
-      let head = this.options.targetMs / 1e3;
-      if (this.positioned) {
-        let sample;
-        try {
-          sample = this.options.resource.sample();
-        } catch (error) {
-          this.fail(error);
-          return;
-        }
-        if (!this.current()) {
-          this.cancel();
-          return;
-        }
-        if (!this.validSample(sample))
-          return;
-        head = sample.currentTime;
-      }
-      for (const [role, state] of this.roles) {
-        const pending = state.pending;
-        const permission = state.preparationCredit, preparation = permission?.admitted() === true;
-        if (this.closed || this.roles.get(role) !== state || state.pending !== pending || state.preparationCredit !== permission)
-          continue;
-        if (!state.suspension && pending?.appended && (preparation || !state.covered || pending.endTimeSeconds - head < _MseSeekOutput.LOOKAHEAD_SECONDS)) {
-          state.pending = null;
-          pending.resolve();
+      for (const key of this.headerMap.keys()) {
+        const groupId = BigInt(key.split(":")[0]);
+        if (groupId < cutoff) {
+          this.forgetHeaders(key);
+          const input = inputs?.take(key);
+          if (input)
+            dropped?.push(input);
         }
       }
-    }
-    end(role) {
-      if (!this.current()) {
-        this.cancel();
-        return;
+      const lastShed = groupsToShed[groupsToShed.length - 1];
+      if (lastShed >= this.lastConsumedGroupId) {
+        this.lastConsumedGroupId = lastShed;
       }
-      const state = this.roles.get(role);
-      if (state?.suspension)
-        throw new Error("Seek media role is suspended");
-      if (!state || state.ended)
-        return;
-      state.ended = true;
-      if (!state.covered)
-        this.fail(new Error(`Seek ${role} FETCH ended before target coverage`));
-    }
-    setPlaying(playing) {
-      if (!this.current()) {
-        this.cancel();
-        return;
-      }
-      this.playing = playing;
-      if (this.positioned) {
-        try {
-          this.options.resource.setPlaybackIntent(playing);
-        } catch (error) {
-          this.fail(error);
-        }
-      }
-    }
-    cancel() {
-      this.close(this.aborted());
-    }
-    observe(observation) {
-      if (!this.current()) {
-        this.cancel();
-        return;
-      }
-      for (const state of this.roles.values()) {
-        const pending = state.pending;
-        if (pending?.token !== observation.token || pending.appended)
-          continue;
-        if (observation.state !== "appended") {
-          this.fail(new Error(`Seek append ${observation.state}: ${observation.reason}`));
-          return;
-        }
-        pending.appended = true;
-        state.covered ||= pending.coversTarget;
-        if (state.covered)
-          state.preCoverageBytes = 0;
-        const suspension = state.suspension;
-        if (suspension?.pending === pending) {
-          suspension.nativeReady = true;
-          suspension.resolve();
-        }
-        this.maybePosition();
-        this.tick();
-        return;
-      }
-    }
-    maybePosition() {
-      if (this.positioning || ![...this.roles.values()].every((state) => state.covered))
-        return;
-      this.positioning = true;
-      let work;
+      this.minAcceptGroupId = lastShed + 1n;
+      this.objectWait = void 0;
+      this.pruneDroppedObjects();
+      const decision = this.decoderState.notifyGap();
       try {
-        work = this.options.resource.position(this.options.targetMs / 1e3);
-      } catch (error) {
-        this.fail(error);
-        return;
-      }
-      void Promise.resolve(work).then((sample) => {
-        if (!this.current()) {
-          this.cancel();
+        this.emitFsmDecision(decision);
+        if (revision !== this.playbackRevision)
           return;
-        }
-        if (!this.validSample(sample)) {
-          this.fail(new Error("Seek returned an unrelated or unproven native position"));
-          return;
-        }
-        if (!this.current()) {
-          this.cancel();
-          return;
-        }
-        this.positioned = true;
-        this.options.onPosition(sample);
-        if (!this.current()) {
-          this.cancel();
-          return;
-        }
-        this.options.resource.setPlaybackIntent(this.playing);
-        this.tick();
-      }).catch((error) => this.fail(error));
-    }
-    validSample(sample) {
-      return sample !== null && sample.epoch === this.options.resource.epoch && sample.resource === this.options.resource.resource && Number.isFinite(sample.currentTime) && sample.currentTime >= 0 && Number.isFinite(sample.buffered.start) && Number.isFinite(sample.buffered.end) && sample.buffered.start <= sample.currentTime && sample.currentTime <= sample.buffered.end;
-    }
-    current() {
-      try {
-        return !this.closed && this.options.isCurrent() && !this.closed && this.options.resource.current && !this.closed && this.options.isCurrent() && !this.closed;
-      } catch {
-        return false;
-      }
-    }
-    fail(reason) {
-      if (this.closed)
-        return;
-      const report = this.current(), error = reason instanceof Error ? reason : new Error(String(reason));
-      this.close(error);
-      if (report && this.options.isCurrent())
-        this.options.onError(error);
-    }
-    close(error) {
-      if (this.closed)
-        return;
-      this.closed = true;
-      const release = this.release;
-      this.release = null;
-      const pending = [...this.roles.values()].flatMap((state) => {
-        state.preparationCredit = null;
-        const suspension = state.suspension;
-        state.suspension = null;
-        suspension?.reject(error);
-        const item = state.pending;
-        state.pending = null;
-        return item ? [item] : [];
-      });
-      for (const item of pending)
-        item.reject(error);
-      try {
-        release?.();
+        this.onEvent({
+          type: "backlog_shed",
+          droppedGroups: excess,
+          remainingGroups: this.bufferedGroupCounts.size,
+          reason: `backlog exceeded ${this.maxBacklogGroups} groups`
+        });
       } finally {
-        this.options.retire();
+        inputs?.reportAll(dropped, "backlog shed");
       }
     }
-    aborted() {
-      return Object.assign(new Error("Seek output retired"), { name: "AbortError" });
+    /**
+    * Whether late encoded VIDEO may be discarded before it reaches the decoder.
+    *
+    * Only explicitly discardable, non-independent frames may be. Everything
+    * else is NOT PROVEN SAFE TO DISCARD and is therefore preserved
+    * conservatively: RFC 9626 §3.1 defines D=1 as the sender asserting the
+    * frame can be removed while the stream stays decodable, so D=0 does not
+    * prove the frame is a reference — it means the receiver has no assurance
+    * that discarding it is safe. Absent marking is treated the same way, and
+    * an independent frame is preserved even if it also claims to be
+    * discardable.
+    *
+    * Lateness of decoded OUTPUT remains the output stage's decision.
+    *
+    * @see draft-ietf-moq-loc-01 §2.3.2.2 (Video Frame Marking)
+    */
+    isPreDecodeDroppable(marking) {
+      if (marking === void 0)
+        return false;
+      if (marking.independent)
+        return false;
+      return marking.discardable === true;
+    }
+    /**
+    * Attempt to evict a lower-importance object to make room.
+    * @returns true if the incoming object was inserted.
+    * @see draft-ietf-moq-transport-16 §7 (Priority-based dropping)
+    */
+    tryEvictAndInsert(obj, headers, inputs, token, dropped) {
+      const evicted = this.buffer.evictLowestImportance();
+      if (!evicted)
+        return false;
+      if (evicted.publisherPriority > obj.publisherPriority) {
+        this.discardedObjects["buffer eviction"]++;
+        this.decrementGroupCount(evicted.groupId);
+        const evictedKey = `${evicted.groupId}:${evicted.objectId}`;
+        this.forgetHeaders(evictedKey);
+        const evictedInput = inputs?.take(evictedKey);
+        if (evictedInput)
+          dropped?.push(evictedInput);
+        this.buffer.insert(obj);
+        const key = `${obj.groupId}:${obj.objectId}`;
+        this.headerMap.set(key, headers ?? {});
+        inputs?.remember(key, token);
+        const count = this.bufferedGroupCounts.get(obj.groupId) ?? 0;
+        this.bufferedGroupCounts.set(obj.groupId, count + 1);
+        this.rememberDroppedObject(evicted);
+        return true;
+      } else {
+        this.buffer.insert(evicted);
+        return false;
+      }
+    }
+    forgetHeaders(key) {
+      if (this.initialSampleKey === key)
+        this.initialSampleKey = void 0;
+      this.headerMap.delete(key);
+      const batch = this.takeSampleBatch(key);
+      if (batch)
+        this.releaseBatchSamples(batch);
+      const backfill = this.backfillObjects;
+      backfill?.delete(key);
+      if (backfill?.size === 0)
+        this.backfillObjects = void 0;
+    }
+    processDataObject(obj) {
+      const key = `${obj.groupId}:${obj.objectId}`;
+      const headers = this.headerMap.get(key) ?? {};
+      const backfill = this.backfillObjects?.has(key) === true;
+      this.forgetHeaders(key);
+      const inputs = this.inputState, input = inputs?.take(key);
+      this.processSample(obj, headers, backfill, inputs, input);
+    }
+    reportSample(inputs, input, batch, reason) {
+      if (batch)
+        this.reportBatch(batch, reason);
+      else {
+        this.discardedObjects[reason]++;
+        inputs?.report(input, reason);
+      }
+    }
+    /** The one sync/timing/decoder/FSM path for LOC and explicit coded units. */
+    processSample(obj, headers, backfill, inputs, input, codedChunk, batch) {
+      const revision = this.playbackRevision;
+      const config = this.mediaType === "video" ? headers.videoConfig : headers.audioConfig;
+      if (config) {
+        const configDecision = this.decoderState.configure(config);
+        if (configDecision.action === "configure") {
+          this.onCommand({
+            type: "configure",
+            mediaType: this.mediaType,
+            config
+          });
+        }
+      }
+      if (revision !== this.playbackRevision) {
+        this.reportSample(inputs, input, batch, "decoder reset");
+        return;
+      }
+      const videoTimingSource = this.videoTimingSource;
+      const audioTimingSource = this.audioTimingSource;
+      const captureTimestamp = headers.captureTimestamp;
+      let audioRenderTiming;
+      if (this.mediaType === "audio") {
+        try {
+          const capture = audioTimingSource.captureOutputTiming;
+          if (capture !== void 0) {
+            const captured = captureTimestamp === void 0 ? null : capture.call(audioTimingSource, captureTimestamp);
+            if (revision !== this.playbackRevision || audioTimingSource !== this.audioTimingSource) {
+              this.reportSample(inputs, input, batch, "decoder reset");
+              return;
+            }
+            if (captured == null) {
+              this.reportSample(inputs, input, batch, "decoder policy");
+              return;
+            }
+            audioRenderTiming = captured;
+          }
+        } catch {
+          this.reportSample(inputs, input, batch, revision === this.playbackRevision ? "decoder policy" : "decoder reset");
+          return;
+        }
+      }
+      const originalTimeline = this.mediaType === "video" ? videoTimingSource === this.sync : audioTimingSource === this.sync;
+      let videoRenderTiming;
+      if (this.mediaType === "video" && !originalTimeline) {
+        try {
+          const capture = videoTimingSource.captureVideoOutputTiming;
+          if (capture !== void 0) {
+            const captured = captureTimestamp === void 0 ? null : capture.call(videoTimingSource, captureTimestamp);
+            if (revision !== this.playbackRevision || this.videoTimingSource !== videoTimingSource) {
+              this.reportSample(inputs, input, batch, "decoder reset");
+              return;
+            }
+            if (captured == null) {
+              this.reportSample(inputs, input, batch, "decoder policy");
+              return;
+            }
+            const recompute = captured.recomputeRenderTimeUs;
+            if (revision !== this.playbackRevision || this.videoTimingSource !== videoTimingSource) {
+              this.reportSample(inputs, input, batch, "decoder reset");
+              return;
+            }
+            if (typeof recompute !== "function") {
+              this.reportSample(inputs, input, batch, "decoder policy");
+              return;
+            }
+            videoRenderTiming = captured;
+          }
+        } catch {
+          this.reportSample(inputs, input, batch, revision !== this.playbackRevision || this.videoTimingSource !== videoTimingSource ? "decoder reset" : "decoder policy");
+          return;
+        }
+      }
+      if (originalTimeline && headers.captureTimestamp !== void 0 && !this.sync.hasReference) {
+        if (this.mediaType === "audio") {
+          this.sync.setAudioReference(headers.captureTimestamp);
+        } else if (this._videoOnly) {
+          this.sync.setVideoReference(headers.captureTimestamp);
+        }
+      }
+      if (!originalTimeline && captureTimestamp !== void 0 && !this.sync.hasReference) {
+        if (this.mediaType === "audio")
+          audioTimingSource.establishReference?.(captureTimestamp);
+        else
+          videoTimingSource.establishReference?.(captureTimestamp);
+      }
+      if (revision !== this.playbackRevision) {
+        this.reportSample(inputs, input, batch, "decoder reset");
+        return;
+      }
+      if (audioRenderTiming !== void 0 && audioTimingSource !== this.audioTimingSource) {
+        this.reportSample(inputs, input, batch, "decoder reset");
+        return;
+      }
+      const videoMarking = this.mediaType === "video" ? headers.videoFrameMarking ?? ((codedChunk ? codedChunk.type === "key" : obj.objectId === 0n) ? {
+        independent: true,
+        startOfFrame: true,
+        endOfFrame: true,
+        discardable: false,
+        baseLayerSync: false,
+        temporalId: 0
+      } : void 0) : void 0;
+      let renderTimeUs;
+      if (headers.captureTimestamp !== void 0) {
+        let outputDelayUs = 0;
+        if (this.mediaType === "audio" && originalTimeline && this.getAudioPlayoutDelayUs) {
+          try {
+            outputDelayUs = this.getAudioPlayoutDelayUs();
+            if (!Number.isFinite(outputDelayUs) || outputDelayUs < 0)
+              throw new RangeError("Invalid audio playout delay");
+          } catch {
+            this.reportSample(inputs, input, batch, revision === this.playbackRevision ? "decoder policy" : "decoder reset");
+            return;
+          }
+          if (revision !== this.playbackRevision || audioTimingSource !== this.audioTimingSource) {
+            this.reportSample(inputs, input, batch, "decoder reset");
+            return;
+          }
+        }
+        let timing = this.mediaType === "video" ? videoTimingSource.computeVideoRenderTime(headers.captureTimestamp) : originalTimeline && this.getAudioPlayoutDelayUs ? this.sync.computeAudioRenderTime(headers.captureTimestamp, outputDelayUs) : (audioRenderTiming === void 0 ? this.audioTimingSource : audioTimingSource).computeAudioRenderTime(headers.captureTimestamp);
+        if (this.mediaType === "audio" && (originalTimeline && this.getAudioPlayoutDelayUs || audioRenderTiming !== void 0) && (revision !== this.playbackRevision || audioTimingSource !== this.audioTimingSource)) {
+          this.reportSample(inputs, input, batch, "decoder reset");
+          return;
+        }
+        let absorbed = false;
+        if (this.mediaType === "audio" && originalTimeline && !backfill && timing) {
+          try {
+            absorbed = this._lateAudioHandler?.(timing.shouldDrop ? timing.offsetUs + outputDelayUs : 0, obj) === true;
+          } catch {
+            this.reportSample(inputs, input, batch, "decoder policy");
+            return;
+          }
+          if (revision !== this.playbackRevision || audioTimingSource !== this.audioTimingSource) {
+            this.reportSample(inputs, input, batch, "decoder reset");
+            return;
+          }
+        }
+        if (absorbed)
+          timing = this.sync.computeAudioRenderTime(headers.captureTimestamp, outputDelayUs);
+        if (timing === null) {
+          if (!originalTimeline) {
+            this.reportSample(inputs, input, batch, "decoder policy");
+            return;
+          }
+          renderTimeUs = 0;
+        } else if (timing.shouldDrop) {
+          if (originalTimeline && timing.offsetUs < -5e6) {
+            renderTimeUs = this.clock.now();
+          } else if (this.mediaType === "video" && !this.isPreDecodeDroppable(videoMarking)) {
+            renderTimeUs = originalTimeline ? this.clock.now() : timing.renderTimeUs;
+          } else {
+            if (revision !== this.playbackRevision || audioTimingSource !== this.audioTimingSource) {
+              this.reportSample(inputs, input, batch, "decoder reset");
+              return;
+            }
+            const retimed = absorbed ? this.sync.computeAudioRenderTime(headers.captureTimestamp, outputDelayUs) : null;
+            if (retimed === null || retimed.shouldDrop) {
+              this.reportSample(inputs, input, batch, "late frame");
+              return;
+            }
+            renderTimeUs = retimed.renderTimeUs;
+          }
+        } else if (originalTimeline && timing.offsetUs > 5e6) {
+          renderTimeUs = this.clock.now();
+        } else {
+          renderTimeUs = timing.renderTimeUs;
+        }
+      } else {
+        if (!originalTimeline) {
+          this.reportSample(inputs, input, batch, "decoder policy");
+          return;
+        }
+        renderTimeUs = this.clock.now();
+      }
+      if (originalTimeline && !backfill && headers.captureTimestamp !== void 0) {
+        this.sync.observeCaptureTimestamp(headers.captureTimestamp, headers.timestampIsWallClock, this.mediaType);
+      }
+      if (revision !== this.playbackRevision) {
+        this.reportSample(inputs, input, batch, "decoder reset");
+        return;
+      }
+      if (this.mediaType === "video") {
+        const marking = videoMarking;
+        const payload = codedChunk?.data ?? obj.payload;
+        if (marking?.independent && this._videoCodec && payload.length > 5) {
+          const isKeyframe = isKeyframePayload(this._videoCodec, payload);
+          if (isKeyframe === false) {
+            this.onEvent({
+              type: "keyframe_validation_failed",
+              groupId: obj.groupId,
+              objectId: obj.objectId,
+              codec: this._videoCodec
+            });
+          }
+        }
+        const headersWithMarking = marking !== void 0 ? { ...headers, videoFrameMarking: marking } : headers;
+        const chunk = codedChunk ?? toVideoChunkInit(obj.payload, headersWithMarking);
+        if (revision !== this.playbackRevision) {
+          this.reportSample(inputs, input, batch, "decoder reset");
+          return;
+        }
+        if (originalTimeline && !backfill && this.decoderState.state === "needs_keyframe" && marking?.independent === true && headers.captureTimestamp !== void 0) {
+          this.sync.onVideoJoin(headers.captureTimestamp);
+          const recomputed = this.sync.computeVideoRenderTime(headers.captureTimestamp);
+          if (recomputed)
+            renderTimeUs = recomputed.renderTimeUs;
+        }
+        if (revision !== this.playbackRevision || this.videoTimingSource !== videoTimingSource) {
+          this.reportSample(inputs, input, batch, "decoder reset");
+          return;
+        }
+        const decision = this.decoderState.processVideoChunk(chunk, marking);
+        if (decision.action === "decode") {
+          if (revision !== this.playbackRevision || this.videoTimingSource !== videoTimingSource) {
+            this.reportSample(inputs, input, batch, "decoder reset");
+            return;
+          }
+          const renderTiming = videoRenderTiming ?? (!originalTimeline && captureTimestamp !== void 0 ? Object.freeze({ recomputeRenderTimeUs: () => videoTimingSource.computeVideoRenderTime(captureTimestamp)?.renderTimeUs ?? null }) : void 0);
+          const command = {
+            type: "decode_video",
+            ...input && inputs === this.inputState ? { inputToken: input } : {},
+            chunk: decision.chunk,
+            renderTimeUs,
+            ...headers.captureTimestamp !== void 0 ? { captureTimestampUs: headers.captureTimestamp } : {}
+          };
+          if (batch)
+            batch.submitted++;
+          if (decision.chunk.type === "key")
+            this._keyframesSubmitted++;
+          this.onCommand(renderTiming ? { ...command, renderTiming } : command);
+        } else if (decision.action === "skip") {
+          this.reportSample(inputs, input, batch, decision.reason === "waiting for keyframe" ? "awaiting keyframe" : "decoder policy");
+          if (revision !== this.playbackRevision)
+            return;
+          if (decision.reason === "waiting for keyframe" && obj.groupId !== this.lastKeyframeWaitingGroupId) {
+            this.lastKeyframeWaitingGroupId = obj.groupId;
+            this.onEvent({ type: "keyframe_waiting", groupId: obj.groupId });
+          }
+        }
+      } else {
+        const chunk = codedChunk ?? toAudioChunkInit(obj.payload, headers);
+        if (revision !== this.playbackRevision) {
+          this.reportSample(inputs, input, batch, "decoder reset");
+          return;
+        }
+        const decision = this.decoderState.processAudioChunk(chunk);
+        if (decision.action === "decode") {
+          if (batch)
+            batch.submitted++;
+          this.onCommand({
+            type: "decode_audio",
+            ...audioRenderTiming ? { renderTiming: audioRenderTiming } : {},
+            ...input && inputs === this.inputState ? { inputToken: input } : {},
+            chunk: decision.chunk,
+            renderTimeUs
+          });
+        } else {
+          this.reportSample(inputs, input, batch, "decoder policy");
+        }
+      }
+    }
+    emitFsmDecision(decision) {
+      if (decision.action === "reset") {
+        this.onCommand({
+          type: "reset",
+          mediaType: this.mediaType,
+          reason: decision.reason ?? "gap"
+        });
+      } else if (decision.action === "flush") {
+        this.onCommand({
+          type: "flush",
+          mediaType: this.mediaType
+        });
+      }
+    }
+    discardBefore(groupId) {
+      this.objectWait = void 0;
+      const inputs = this.inputState, dropped = inputs ? [] : void 0;
+      this.discardedObjects["skipped"] += this.buffer.discardBefore(groupId);
+      for (const [gid] of this.bufferedGroupCounts) {
+        if (gid < groupId) {
+          this.bufferedGroupCounts.delete(gid);
+        }
+      }
+      for (const [key] of this.headerMap) {
+        const colonIdx = key.indexOf(":");
+        const gid = BigInt(key.slice(0, colonIdx));
+        if (gid < groupId) {
+          this.forgetHeaders(key);
+          const input = inputs?.take(key);
+          if (input)
+            dropped?.push(input);
+        }
+      }
+      this.pruneDroppedObjects();
+      inputs?.reportAll(dropped, "skipped");
+    }
+    decrementGroupCount(groupId) {
+      const count = this.bufferedGroupCounts.get(groupId);
+      if (count !== void 0) {
+        if (count <= 1) {
+          this.bufferedGroupCounts.delete(groupId);
+        } else {
+          this.bufferedGroupCounts.set(groupId, count - 1);
+        }
+      }
+    }
+  };
+
+  // ../playback/dist/delivery-lag-detector.js
+  var BUCKET_US = 1e6;
+  var MAX_SAMPLES = 4096;
+  var MAX_BUCKETS = 64;
+  function finite(value) {
+    if (!Number.isFinite(value))
+      throw new RangeError("Delivery lag values and arithmetic must be finite");
+    return value;
+  }
+  function duration(value) {
+    if (finite(value) < 0)
+      throw new RangeError("Delivery lag configuration must be nonnegative");
+    return value;
+  }
+  var DeliveryLagDetector = class {
+    windowUs;
+    retentionUs;
+    excessThresholdUs;
+    baseHistoryUs;
+    discontinuityUs;
+    samples = [];
+    buckets = [];
+    latestCaptureUs = null;
+    lastClockUs = null;
+    /** Latest observation refused when an evidence epoch exceeded capacity. */
+    refusedThroughUs = null;
+    constructor(config) {
+      this.windowUs = duration(config?.windowUs ?? 5e5);
+      this.retentionUs = finite(2 * this.windowUs);
+      this.excessThresholdUs = duration(config?.excessThresholdUs ?? 3e5);
+      this.baseHistoryUs = duration(config?.baseHistoryUs ?? 6e7);
+      this.discontinuityUs = duration(config?.discontinuityUs ?? 1e6);
+    }
+    /**
+     * Record capture/arrival microseconds. Invalid inputs, backward receiver
+     * time or overflowing arithmetic throw RangeError before state changes.
+     * Capacity refusal discards evidence without throwing.
+     */
+    record(captureUs, arrivalUs) {
+      finite(captureUs);
+      this.validateClock(arrivalUs);
+      const lagUs = finite(arrivalUs - captureUs);
+      const keepFrom = finite(arrivalUs - this.retentionUs);
+      const baseFrom = finite(arrivalUs - this.baseHistoryUs);
+      const bucketStart = finite(Math.floor(arrivalUs / BUCKET_US) * BUCKET_US);
+      finite(bucketStart + BUCKET_US);
+      const captureReset = this.latestCaptureUs !== null && captureUs < finite(this.latestCaptureUs - this.discontinuityUs);
+      this.lastClockUs = arrivalUs;
+      if (captureReset)
+        this.clearEvidence();
+      this.expireRefusal(keepFrom);
+      if (this.windowUs === 0 || this.baseHistoryUs === 0)
+        return;
+      this.expireSamples(keepFrom);
+      this.expireBuckets(baseFrom);
+      const last = this.buckets[this.buckets.length - 1];
+      const newBucket = last === void 0 || last.startUs !== bucketStart;
+      if (this.samples.length >= MAX_SAMPLES || newBucket && this.buckets.length >= MAX_BUCKETS) {
+        this.clearEvidence();
+        this.refusedThroughUs = arrivalUs;
+        return;
+      }
+      this.latestCaptureUs = this.latestCaptureUs === null ? captureUs : Math.max(this.latestCaptureUs, captureUs);
+      this.samples.push({ arrivalUs, lagUs });
+      if (newBucket)
+        this.buckets.push({ startUs: bucketStart, minLagUs: lagUs });
+      else
+        last.minLagUs = Math.min(last.minLagUs, lagUs);
+    }
+    /**
+     * Recent minimum minus the approximate baseline (µs). Null means unknown:
+     * no recent arrivals, zero window/history, or incomplete overflow coverage.
+     */
+    excessLagUs(nowUs) {
+      return this.query(nowUs).excess;
+    }
+    /** A rising excess above threshold. False also includes unknown evidence. */
+    isCongested(nowUs) {
+      const { excess, rising } = this.query(nowUs);
+      return excess !== null && excess > this.excessThresholdUs && rising;
+    }
+    /** Release all evidence and begin a new receiver-clock epoch. */
+    reset() {
+      this.clearEvidence();
+      this.lastClockUs = null;
+      this.refusedThroughUs = null;
+    }
+    query(nowUs) {
+      this.validateClock(nowUs);
+      const recentFrom = finite(nowUs - this.windowUs);
+      const keepFrom = finite(nowUs - this.retentionUs);
+      const baseFrom = finite(nowUs - this.baseHistoryUs);
+      const unavailable = this.windowUs === 0 || this.baseHistoryUs === 0 || this.refusedThroughUs !== null && keepFrom < this.refusedThroughUs;
+      const recent = this.windowMin(recentFrom, nowUs);
+      const previous = this.windowMin(keepFrom, recentFrom);
+      let excess = null;
+      if (!unavailable && recent !== null && this.buckets.length > 0) {
+        let base = this.buckets[0].minLagUs;
+        for (const bucket of this.buckets)
+          base = Math.min(base, bucket.minLagUs);
+        excess = finite(recent - base);
+      }
+      this.lastClockUs = nowUs;
+      this.expireRefusal(keepFrom);
+      this.expireSamples(keepFrom);
+      if (recent === null)
+        this.expireBuckets(baseFrom);
+      return { excess, rising: recent !== null && previous !== null && recent > previous };
+    }
+    validateClock(nowUs) {
+      finite(nowUs);
+      if (this.lastClockUs !== null && nowUs < this.lastClockUs) {
+        throw new RangeError("Delivery lag receiver time must be nondecreasing until reset");
+      }
+    }
+    clearEvidence() {
+      this.samples = [];
+      this.buckets = [];
+      this.latestCaptureUs = null;
+    }
+    expireRefusal(keepFrom) {
+      if (this.refusedThroughUs !== null && keepFrom >= this.refusedThroughUs)
+        this.refusedThroughUs = null;
+    }
+    expireSamples(keepFrom) {
+      let drop = 0;
+      while (drop < this.samples.length && this.samples[drop].arrivalUs <= keepFrom)
+        drop++;
+      if (drop > 0)
+        this.samples = this.samples.slice(drop);
+    }
+    expireBuckets(baseFrom) {
+      while (this.buckets.length > 0 && this.buckets[0].startUs + BUCKET_US <= baseFrom)
+        this.buckets.shift();
+    }
+    windowMin(fromUs, toUs) {
+      let min = null;
+      for (const sample of this.samples) {
+        if (sample.arrivalUs <= fromUs || sample.arrivalUs > toUs)
+          continue;
+        if (min === null || sample.lagUs < min)
+          min = sample.lagUs;
+      }
+      return min;
+    }
+  };
+
+  // ../playback/dist/buffer-based-controller.js
+  var BufferBasedController = class {
+    ladder;
+    lowThresholdUs;
+    /** Kept for future temporal-buffer mode (playout buffer, not jitter buffer). */
+    highThresholdUs;
+    upshiftMultiple;
+    currentIndex;
+    constructor(config) {
+      this.ladder = config.ladder;
+      this.lowThresholdUs = config.lowThresholdUs;
+      this.highThresholdUs = config.highThresholdUs;
+      this.upshiftMultiple = config.upshiftBandwidthMultiple ?? 2.25;
+      this.currentIndex = config.initialIndex;
+    }
+    /** Current ladder index. */
+    get index() {
+      return this.currentIndex;
+    }
+    /** Current track. */
+    get currentTrack() {
+      return this.ladder[this.currentIndex];
+    }
+    /**
+     * Evaluate buffer depth + bandwidth and return an ABR decision.
+     *
+     * Called periodically (e.g., every tick or every group arrival).
+     */
+    /**
+     * Evaluate buffer depth + bandwidth and return an ABR recommendation.
+     *
+     * Does NOT mutate internal state — the caller must call
+     * {@link commitDownshift} or {@link commitUpshift} after a
+     * confirmed switch. This prevents index drift when async switches
+     * fail or are aborted.
+     */
+    evaluate(signals) {
+      if (signals.bufferDepthUs < this.lowThresholdUs) {
+        if (this.currentIndex < this.ladder.length - 1) {
+          return { action: "downshift", targetIndex: this.currentIndex + 1 };
+        }
+        return { action: "hold" };
+      }
+      if (this.currentIndex > 0 && signals.bufferDepthUs >= this.highThresholdUs) {
+        const higherTrack = this.ladder[this.currentIndex - 1];
+        const targetBitrate = higherTrack.bitrateKbps;
+        if (Number.isFinite(targetBitrate) && targetBitrate > 0 && signals.bandwidthEstimateKbps > targetBitrate * this.upshiftMultiple) {
+          return { action: "upshift", targetIndex: this.currentIndex - 1 };
+        }
+      }
+      return { action: "hold" };
+    }
+    /** Confirm a downshift — advances index to the lower track. */
+    commitDownshift() {
+      if (this.currentIndex < this.ladder.length - 1)
+        this.currentIndex++;
+    }
+    /** Confirm an upshift — moves index to the higher track. */
+    commitUpshift() {
+      if (this.currentIndex > 0)
+        this.currentIndex--;
+    }
+    /** Reset to a specific ladder index (e.g., after manual selection). */
+    setIndex(index2) {
+      this.currentIndex = Math.max(0, Math.min(index2, this.ladder.length - 1));
     }
   };
 
@@ -16459,7 +18841,7 @@ var PlayaPlayer = (() => {
     let defaultKid = null;
     let constantIv = null;
     let schemeType = null;
-    const fixed = entry === void 0 ? void 0 : protectedEntryFieldsLength(init, entry);
+    const fixed = entry === void 0 ? void 0 : protectedEntryFieldsLength(init, entry, init[stsd.contentStart]);
     if (entry !== void 0 && fixed !== void 0) {
       const sinf = childBoxes(init, entry.contentStart + fixed, entry.end, "13", budget).find((b) => b.type === "sinf");
       if (sinf !== void 0) {
@@ -16511,7 +18893,7 @@ var PlayaPlayer = (() => {
       schemeType
     };
   }
-  function protectedEntryFieldsLength(buf, entry) {
+  function protectedEntryFieldsLength(buf, entry, stsdVersion) {
     if (entry.type === "encv")
       return 78;
     if (entry.type !== "enca")
@@ -16519,6 +18901,8 @@ var PlayaPlayer = (() => {
     if (entry.end - entry.contentStart < 28) {
       throw new LocmafFormatError("13", entry.start, "enca sample entry too short");
     }
+    if (stsdVersion === 1)
+      return 28;
     const version = viewOf(buf).getUint16(entry.contentStart + 8);
     return version === 1 ? 44 : version === 2 ? 64 : 28;
   }
@@ -17330,7 +19714,7 @@ var PlayaPlayer = (() => {
     const half = scaled >= 0n ? scale / 2n : -(scale / 2n);
     return (scaled + half) / scale;
   }
-  function sampleEntryFieldsLength(buf, entry, handler) {
+  function sampleEntryFieldsLength(buf, entry, handler, stsdVersion) {
     const video = handler === "vide" || entry.type === "encv";
     const audio = handler === "soun" || entry.type === "enca";
     if (video)
@@ -17339,6 +19723,8 @@ var PlayaPlayer = (() => {
       return void 0;
     if (entry.end - entry.contentStart < 28)
       return void 0;
+    if (stsdVersion === 1)
+      return 28;
     const version = viewOf(buf).getUint16(entry.contentStart + 8);
     return version === 1 ? 44 : version === 2 ? 64 : 28;
   }
@@ -17365,7 +19751,7 @@ var PlayaPlayer = (() => {
     const entry = childBoxes(init, stsd.contentStart + 8, stsd.end, SECTION3, budget)[0];
     if (entry === void 0)
       return null;
-    const fixed = sampleEntryFieldsLength(init, entry, handler);
+    const fixed = sampleEntryFieldsLength(init, entry, handler, init[stsd.contentStart]);
     if (fixed === void 0 || entry.contentStart + fixed > entry.end)
       return null;
     for (const child of childBoxes(init, entry.contentStart + fixed, entry.end, SECTION3, budget)) {
@@ -17749,9 +20135,9 @@ var PlayaPlayer = (() => {
       this.name = "LocmafFrameReadError";
     }
   };
-  var typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
-  var arrayKind = Object.getOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag).get;
-  var byteLength = Object.getOwnPropertyDescriptor(typedArrayPrototype, "byteLength").get;
+  var typedArrayPrototype2 = Object.getPrototypeOf(Uint8Array.prototype);
+  var arrayKind = Object.getOwnPropertyDescriptor(typedArrayPrototype2, Symbol.toStringTag).get;
+  var byteLength = Object.getOwnPropertyDescriptor(typedArrayPrototype2, "byteLength").get;
   function ownedBytes(bytes, budget) {
     if (arrayKind.call(bytes) !== "Uint8Array")
       throw new TypeError("Expected Uint8Array media bytes");
@@ -18063,6 +20449,1550 @@ var PlayaPlayer = (() => {
     }
     return events;
   }
+
+  // ../player/dist/prepared-output-evidence.js
+  var PreparedOutputEvidence = class {
+    packaging;
+    role;
+    codec;
+    sourcePresentationTimeUs = null;
+    firstPresentationTimeUs = null;
+    /** First retained object needed for the usable chunk, including a split moof. */
+    firstUsableLocation = null;
+    context;
+    decoder;
+    moofs = /* @__PURE__ */ new Map();
+    usable(timeUs, groupId, objectId) {
+      this.sourcePresentationTimeUs = timeUs;
+      if (this.firstPresentationTimeUs === null) {
+        this.firstPresentationTimeUs = timeUs;
+        this.firstUsableLocation = Object.freeze({ groupId, objectId });
+      }
+    }
+    constructor(packaging, role = "audio", codec) {
+      this.packaging = packaging;
+      this.role = role;
+      this.codec = codec;
+    }
+    setInit(bytes) {
+      if (this.packaging === "loc")
+        return;
+      this.context = parseLocmafTrackContext(bytes);
+      if (this.packaging === "locmaf")
+        this.decoder = new LocmafTrackDecoder(bytes);
+    }
+    inspect(obj, headers) {
+      if (obj.kind !== "data" || !obj.payload.byteLength)
+        return false;
+      if (this.packaging === "loc") {
+        if (headers?.captureTimestamp === void 0)
+          throw new Error(`Target ${this.role} has no source timestamp`);
+        if (this.role === "video") {
+          if (!(headers.videoFrameMarking?.independent ?? BigInt(obj.objectId) === 0n))
+            return false;
+          const nalCodec = this.codec && /^(avc1|avc3|hvc1|hev1)(\.|$)/i.test(this.codec);
+          const ambiguousPrefix = nalCodec && obj.payload[0] === 0 && obj.payload[1] === 0 && obj.payload[2] === 1;
+          if (this.codec && !ambiguousPrefix && isKeyframePayload(this.codec, obj.payload) === false)
+            return false;
+        }
+        this.usable(headers.captureTimestamp, BigInt(obj.groupId), BigInt(obj.objectId));
+        return true;
+      }
+      return this.inspectCmaf(obj.payload, BigInt(obj.groupId), BigInt(obj.objectId));
+    }
+    inspectCmaf(payload, groupId, objectId = 0n) {
+      if (!this.context)
+        return false;
+      let bytes = payload;
+      if (this.packaging === "locmaf") {
+        const result = this.decoder.push(groupId, objectId, bytes);
+        if (result.kind === "rejected")
+          throw result.error;
+        bytes = result.bytes;
+      }
+      if (isCmafHeader(bytes))
+        return false;
+      const group = groupId;
+      let firstObject = objectId;
+      const type = String.fromCharCode(...bytes.subarray(4, 8));
+      const moof = this.moofs.get(group);
+      if (moof) {
+        this.moofs.delete(group);
+        firstObject = moof.objectId;
+        const combined = new Uint8Array(moof.bytes.byteLength + bytes.byteLength);
+        combined.set(moof.bytes);
+        combined.set(bytes, moof.bytes.byteLength);
+        bytes = combined;
+      } else if (type === "mdat")
+        return false;
+      const reads = readCmafObjectSamples(bytes, this.context);
+      if (reads === null) {
+        this.moofs.set(group, { bytes, objectId: firstObject });
+        return false;
+      }
+      for (const read of reads) {
+        const { durations, sizes } = read.effective;
+        if (!durations.length || sizes.length !== durations.length || durations.some((value) => value <= 0) || sizes.some((value) => value <= 0) || sizes.reduce((sum, size) => sum + size, 0) > read.mdat.byteLength) {
+          throw new Error(`Target ${this.role} has no complete coded samples`);
+        }
+      }
+      const first = reads[0];
+      if (this.role === "video" && (first.effective.flags[0] === void 0 || !isSyncSampleFlags(first.effective.flags[0])))
+        return false;
+      const sourceTimeUs = (first.effective.baseMediaDecodeTime + BigInt(first.effective.compositionTimeOffsets[0] ?? 0)) * 1000000n / BigInt(this.context.timescale);
+      this.usable(sourceTimeUs, group, firstObject);
+      return true;
+    }
+  };
+
+  // ../player/dist/presentation-placement.js
+  function fraction(numerator, denominator) {
+    let a = numerator < 0n ? -numerator : numerator, b = denominator;
+    while (b !== 0n) {
+      const remainder = a % b;
+      a = b;
+      b = remainder;
+    }
+    const divisor = a || 1n;
+    return Object.freeze({ numerator: numerator / divisor, denominator: denominator / divisor });
+  }
+  function nativeTimeUs(seconds) {
+    if (seconds === void 0 || !Number.isFinite(seconds))
+      return null;
+    if (seconds === 0)
+      return fraction(0n, 1n);
+    const view = new DataView(new ArrayBuffer(8));
+    view.setFloat64(0, seconds);
+    const bits = view.getBigUint64(0), exponent = Number(bits >> 52n & 0x7ffn);
+    const mantissa = (bits & (1n << 52n) - 1n) + (exponent === 0 ? 0n : 1n << 52n);
+    const shift = (exponent === 0 ? -1022 : exponent - 1023) - 52;
+    const numerator = (bits >> 63n ? -mantissa : mantissa) * 1000000n;
+    return shift >= 0 ? fraction(numerator << BigInt(shift), 1n) : fraction(numerator, 1n << BigInt(-shift));
+  }
+  function nativeRangeMayReachBoundary(endSeconds, boundaryUs) {
+    const end = nativeTimeUs(endSeconds);
+    if (!end || endSeconds < 0 || boundaryUs.denominator <= 0n || boundaryUs.numerator < 0n)
+      return false;
+    const shortfall = boundaryUs.numerator * end.denominator - end.numerator * boundaryUs.denominator;
+    if (shortfall <= 0n)
+      return true;
+    const view = new DataView(new ArrayBuffer(8));
+    view.setFloat64(0, endSeconds === 0 ? 0 : endSeconds);
+    view.setBigUint64(0, view.getBigUint64(0) + 1n);
+    const ulp = nativeTimeUs(view.getFloat64(0) - endSeconds);
+    if (!ulp || ulp.numerator <= 0n || ulp.numerator > ulp.denominator)
+      return false;
+    const allowance = 2n * ulp.denominator + ulp.numerator;
+    return shortfall * ulp.denominator <= allowance * boundaryUs.denominator * end.denominator;
+  }
+  function placePresentationAnchor(reference, sourceTimeUs, referenceTimeUs, referenceOffsetSeconds, targetOffsetSeconds) {
+    if (typeof sourceTimeUs !== "bigint" || typeof referenceTimeUs !== "bigint")
+      throw new TypeError("Expected bigint presentation anchors");
+    const referenceOffset = nativeTimeUs(referenceOffsetSeconds), targetOffset = nativeTimeUs(targetOffsetSeconds);
+    if (!referenceOffset || !targetOffset)
+      return null;
+    const placed = reference.toRebasedTimeUs(referenceTimeUs);
+    if (placed === null)
+      return null;
+    const { numerator, denominator } = placed;
+    if (typeof numerator !== "bigint" || typeof denominator !== "bigint" || denominator <= 0n) {
+      throw new TypeError("Invalid reference presentation placement");
+    }
+    const rebasedTimeUs = fraction(numerator * referenceOffset.denominator * targetOffset.denominator + referenceOffset.numerator * denominator * targetOffset.denominator - targetOffset.numerator * denominator * referenceOffset.denominator, denominator * referenceOffset.denominator * targetOffset.denominator);
+    return Object.freeze({ sourceTimeUs, rebasedTimeUs });
+  }
+
+  // ../player/dist/loc-seek-input.js
+  var LOC_SEEK_PROOF_BYTES = 256;
+  var MAX_ID = (1n << 64n) - 1n;
+  var typedByteLength2 = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "byteLength").get;
+  function snapshotSource(value) {
+    const { ticks, ticksPerSecond, domain } = value;
+    if (typeof ticks !== "bigint" || typeof ticksPerSecond !== "bigint" || ticksPerSecond <= 0n || domain !== "media" && domain !== "unix")
+      throw new TypeError("Invalid LOC placement source anchor");
+    return Object.freeze({ ticks, ticksPerSecond, domain });
+  }
+  function snapshotLocIndexedPlacement(value) {
+    const { sourceAnchor, mediaPts, timestampRounding } = value;
+    const anchor = snapshotSource(sourceAnchor);
+    if (!Number.isSafeInteger(mediaPts))
+      throw new RangeError("Invalid LOC placement media index");
+    if (timestampRounding !== "floor" && timestampRounding !== "nearest")
+      throw new TypeError("Invalid LOC placement rounding");
+    return Object.freeze({ sourceAnchor: anchor, mediaPts, timestampRounding });
+  }
+  function snapshotLocResumePoint(value) {
+    const { source: requestedSource, placement: requestedPlacement } = value;
+    const placement = snapshotLocIndexedPlacement(requestedPlacement), source = snapshotSource(requestedSource);
+    if (source.domain !== placement.sourceAnchor.domain)
+      throw new TypeError("LOC resume source domain differs from placement");
+    return Object.freeze({ source, placement });
+  }
+  function projectLocResumePoint(reference, destination) {
+    const observed = snapshotLocResumePoint(reference), placement = snapshotLocIndexedPlacement(destination);
+    const nominal = locIndexedTime(observed.placement, observed.source).nominalUs;
+    const anchor = placement.sourceAnchor;
+    const deltaTicks = timeFraction((nominal.numerator - BigInt(placement.mediaPts) * 1000n * nominal.denominator) * anchor.ticksPerSecond, nominal.denominator * 1000000n);
+    const source = Object.freeze({
+      ticks: anchor.ticks * deltaTicks.denominator + deltaTicks.numerator,
+      ticksPerSecond: anchor.ticksPerSecond * deltaTicks.denominator,
+      domain: anchor.domain
+    });
+    return Object.freeze({ source, placement });
+  }
+  function locIndexedTime(placement, point) {
+    const anchor = placement.sourceAnchor;
+    if (!Number.isSafeInteger(placement.mediaPts) || placement.timestampRounding !== "floor" && placement.timestampRounding !== "nearest" || typeof anchor.ticks !== "bigint" || typeof anchor.ticksPerSecond !== "bigint" || anchor.ticksPerSecond <= 0n || point.domain !== anchor.domain || point.domain !== "media" && point.domain !== "unix" || typeof point.ticks !== "bigint" || typeof point.ticksPerSecond !== "bigint" || point.ticksPerSecond <= 0n)
+      return null;
+    const denominator = point.ticksPerSecond * anchor.ticksPerSecond;
+    const delta = point.ticks * anchor.ticksPerSecond - anchor.ticks * point.ticksPerSecond;
+    const numerator = BigInt(placement.mediaPts) * 1000n * denominator + delta * 1000000n;
+    const nearest = placement.timestampRounding === "nearest";
+    return Object.freeze({
+      nominalUs: timeFraction(numerator, denominator),
+      lowerUs: timeFraction(numerator - (nearest ? 500n * denominator : 0n), denominator),
+      upperUs: timeFraction(numerator + (nearest ? 500n : 1000n) * denominator, denominator),
+      upperInclusive: nearest
+    });
+  }
+  function locIndexedPositionMs(placement, source) {
+    const time = locIndexedTime(placement, source);
+    if (time === null || time.nominalUs.numerator < 0n)
+      return null;
+    const { numerator, denominator: scale } = time.nominalUs;
+    const denominator = scale * 1000n, whole = numerator / denominator;
+    if (whole > BigInt(Number.MAX_SAFE_INTEGER))
+      return null;
+    const part = Number((numerator % denominator << 53n) / denominator) / 2 ** 53;
+    const value = Number(whole) + part;
+    return Number.isFinite(value) && value >= 0 ? value : null;
+  }
+  function timeFraction(numerator, denominator) {
+    let a = numerator < 0n ? -numerator : numerator, b = denominator;
+    while (b !== 0n) {
+      const rest = a % b;
+      a = b;
+      b = rest;
+    }
+    const divisor = a || 1n;
+    return Object.freeze({ numerator: numerator / divisor, denominator: denominator / divisor });
+  }
+  var LocSeekInput = class _LocSeekInput {
+    options;
+    evidence;
+    target;
+    items = [];
+    sampleObjects;
+    bytes = 0;
+    anchor = null;
+    preparingGroup;
+    inheritedAnchor = false;
+    cancelled = false;
+    lastObjectId = null;
+    lastSampleIndex = -1;
+    objectCount = 0;
+    closed = false;
+    retired = false;
+    busy = false;
+    activeInput;
+    constructor(options) {
+      const { role, codec, mediaPts, targetMs, timestampRounding, placementMode, resume: requestedResume, maxObjects, maxSamples = maxObjects, maxBytes, onDiscard } = options;
+      const resume = requestedResume === void 0 ? void 0 : snapshotLocResumePoint(requestedResume);
+      const location3 = Object.freeze({ groupId: options.location.groupId, objectId: options.location.objectId });
+      if (role !== "video" && role !== "audio")
+        throw new TypeError("Unknown LOC role");
+      if (!Number.isSafeInteger(mediaPts))
+        throw new RangeError("Seek index needs integral safe media milliseconds");
+      if (!Number.isFinite(targetMs) || targetMs < 0)
+        throw new RangeError("Invalid seek target");
+      if (timestampRounding !== "floor" && timestampRounding !== "nearest")
+        throw new TypeError("Unknown index rounding");
+      if (placementMode !== void 0 && placementMode !== "indexed-relative")
+        throw new TypeError("Unknown LOC placement mode");
+      if (![maxObjects, maxSamples, maxBytes].every((value) => Number.isSafeInteger(value) && value > 0))
+        throw new RangeError("Invalid preparation budget");
+      checkId(location3.groupId);
+      checkId(location3.objectId);
+      this.options = Object.freeze({
+        role,
+        ...codec === void 0 ? {} : { codec },
+        location: location3,
+        mediaPts,
+        targetMs,
+        timestampRounding,
+        ...placementMode === void 0 && resume === void 0 ? {} : { placementMode: "indexed-relative" },
+        ...resume === void 0 ? {} : { resume },
+        maxObjects,
+        maxSamples,
+        maxBytes,
+        ...onDiscard === void 0 ? {} : { onDiscard }
+      });
+      this.preparingGroup = location3.groupId;
+      this.evidence = new PreparedOutputEvidence("loc", role, codec);
+      const exact = nativeTimeUs(targetMs);
+      this.target = { numerator: exact.numerator, denominator: exact.denominator * 1000n };
+    }
+    get retainedObjectCount() {
+      return this.objectCount;
+    }
+    get retainedSampleCount() {
+      return this.items.length;
+    }
+    get retainedBytes() {
+      return this.bytes;
+    }
+    push(object, headers, input) {
+      this.available();
+      this.busy = true;
+      try {
+        const kind = object.kind;
+        this.current();
+        if (kind !== "data")
+          return;
+        this.activeInput = input;
+        if (this.sampleObjects)
+          throw new Error("Cannot mix raw LOC and sample-batch preparation");
+        if (this.objectCount >= this.options.maxObjects)
+          throw new Error("LOC preparation object budget exceeded");
+        if (this.items.length >= this.options.maxSamples)
+          throw new Error("LOC preparation sample budget exceeded");
+        const item = this.copyInput(object, headers, input);
+        this.admit(item);
+        this.activeInput = void 0;
+      } catch (error) {
+        this.retire("invalid media");
+        throw error;
+      } finally {
+        this.busy = false;
+      }
+    }
+    /**
+     * Admit already validated coded samples of ONE original wire Object. The
+     * first sample alone anchors its index (MSF-01 §7.1.1). The Object is copied
+     * once; sample storage/proofs have their own cumulative retained allowance.
+     * Empty Header carriers advance only the wire frontier, never readiness.
+     */
+    pushSamples(object, samples, input) {
+      this.available();
+      this.busy = true;
+      try {
+        this.activeInput = input;
+        if (this.items.length && !this.sampleObjects)
+          throw new Error("Cannot mix raw LOC and sample-batch preparation");
+        if (this.objectCount >= this.options.maxObjects)
+          throw new Error("LOC preparation object budget exceeded");
+        const { groupId, objectId } = object;
+        checkId(groupId);
+        checkId(objectId);
+        this.current();
+        if (groupId !== this.preparingGroup)
+          throw new Error("LOC group changed without explicit closure");
+        if (this.lastObjectId !== null && objectId <= this.lastObjectId)
+          throw new Error("LOC inputs are not in decode Object order");
+        const owned = this.copyCarrier(object, { groupId, objectId });
+        const count = samples.length;
+        this.current();
+        if (!Number.isSafeInteger(count) || count < 0 || count > this.options.maxSamples - this.items.length)
+          throw new Error("LOC preparation sample budget exceeded");
+        const capturedSamples = [];
+        for (let index2 = 0; index2 < count; index2++) {
+          const sample = samples[index2];
+          this.current();
+          if (!sample || sample.sampleIndex !== index2)
+            throw new Error("Invalid flat sample index");
+          const captured = { sampleIndex: index2, headers: sample.headers, chunk: sample.chunk };
+          const item = this.copyInput(owned, captured.headers, input, captured, owned);
+          this.current();
+          this.admit(item);
+          capturedSamples.push(Object.freeze({ sampleIndex: index2, headers: item.headers, chunk: item.chunk }));
+        }
+        if (!count) {
+          this.lastObjectId = objectId;
+          this.lastSampleIndex = -1;
+          this.objectCount++;
+        }
+        (this.sampleObjects ??= []).push(Object.freeze({
+          object: owned,
+          samples: Object.freeze(capturedSamples),
+          ...input === void 0 ? {} : { input }
+        }));
+        this.activeInput = void 0;
+      } catch (error) {
+        this.retire("invalid media");
+        throw error;
+      } finally {
+        this.busy = false;
+      }
+    }
+    admit(item) {
+      this.current();
+      if (item.object.groupId !== this.preparingGroup)
+        throw new Error("LOC group changed without explicit closure");
+      const sameObject = item.object.objectId === this.lastObjectId;
+      if (this.lastObjectId !== null && (item.object.objectId < this.lastObjectId || sameObject && (item.sampleIndex === void 0 || item.sampleIndex !== this.lastSampleIndex + 1)))
+        throw new Error("LOC inputs are not in decode Object order");
+      const domain = this.anchor?.domain ?? this.options.resume?.source.domain ?? this.items[0]?.sourceTimestamp.domain;
+      if (this.options.placementMode && domain !== void 0 && item.sourceTimestamp.domain !== domain) {
+        throw new Error("LOC source domain changed within indexed placement");
+      }
+      if (!this.items.length) {
+        const independent = item.sampleIndex === void 0 ? this.evidence?.inspect(item.object, item.headers) : this.options.role === "audio" || item.chunk.type === "key" && (!this.options.codec || isKeyframePayload(this.options.codec, item.chunk.data) !== false);
+        if (!independent)
+          throw new Error("LOC retained prefix does not start with independently coded input");
+      }
+      this.current();
+      if (!this.inheritedAnchor && item.object.objectId === this.options.location.objectId && (item.sampleIndex === void 0 || item.sampleIndex === 0)) {
+        if (this.options.resume)
+          this.validateResumeAnchor(item.sourceTimestamp);
+        else if (!this.options.placementMode) {
+          const { ticks, ticksPerSecond } = item.sourceTimestamp;
+          const difference = ticks * 1000n - BigInt(this.options.mediaPts) * ticksPerSecond;
+          const matches = this.options.timestampRounding === "floor" ? difference >= 0n && difference < ticksPerSecond : 2n * (difference < 0n ? -difference : difference) <= ticksPerSecond;
+          if (!matches)
+            throw new Error("LOC indexed sample does not match its media timeline index");
+        }
+        this.anchor = item.sourceTimestamp;
+      } else if (!this.inheritedAnchor && this.anchor === null && item.object.objectId > this.options.location.objectId) {
+        throw new Error("LOC preparation omitted its exact indexed Object");
+      }
+      this.current();
+      this.items.push(item);
+      if (!sameObject)
+        this.objectCount++;
+      this.lastObjectId = item.object.objectId;
+      this.lastSampleIndex = item.sampleIndex ?? -1;
+    }
+    /** Caller-authoritative closure, never inferred from FIN or a sparse ObjectID. */
+    finishGroup(groupId) {
+      const anchor = this.closeGroup(groupId), placement = this.placementFor(anchor);
+      let selected;
+      for (const item of this.items) {
+        const source = item.sourceTimestamp;
+        const observed = this.options.resume?.source;
+        if (observed) {
+          if (source.ticks * observed.ticksPerSecond < observed.ticks * source.ticksPerSecond)
+            continue;
+        } else if (placement) {
+          const interval = locIndexedTime(placement, source);
+          if (interval.lowerUs.numerator * this.target.denominator < this.target.numerator * interval.lowerUs.denominator)
+            continue;
+        } else if (source.ticks * 1000000n * this.target.denominator < this.target.numerator * source.ticksPerSecond)
+          continue;
+        if (!selected || source.ticks * selected.sourceTimestamp.ticksPerSecond < selected.sourceTimestamp.ticks * source.ticksPerSecond)
+          selected = item;
+      }
+      if (!selected)
+        return Object.freeze({ kind: "need-more", reason: "target-not-in-closed-group" });
+      const result = Object.freeze({
+        kind: "ready",
+        anchor,
+        indexedLocation: this.options.location,
+        ...placement === void 0 ? {} : { placement },
+        selected: Object.freeze({
+          location: Object.freeze({ groupId: selected.object.groupId, objectId: selected.object.objectId }),
+          sourceTimestamp: selected.sourceTimestamp,
+          ...selected.sampleIndex === void 0 ? {} : { sampleIndex: selected.sampleIndex }
+        }),
+        items: Object.freeze(this.items),
+        ...this.sampleObjects ? { sampleObjects: Object.freeze(this.sampleObjects) } : {}
+      });
+      this.current();
+      this.clearPrefix();
+      this.anchor = null;
+      this.retired = true;
+      return result;
+    }
+    /**
+     * Transfer an entire closed encoded audio prefix, including preroll. Only
+     * the caller's actual decoded PCM can prove priming, trim and target coverage.
+     * Keep a live closed anchor context; push/finish require a successor helper.
+     */
+    finishAudioGroup(groupId) {
+      this.available();
+      if (this.options.role !== "audio")
+        throw new TypeError("LOC prefix transfer requires audio role");
+      const anchor = this.closeGroup(groupId), placement = this.placementFor(anchor);
+      const result = Object.freeze({
+        kind: "audio-prefix",
+        anchor,
+        indexedLocation: this.options.location,
+        ...placement === void 0 ? {} : { placement },
+        items: Object.freeze(this.items),
+        ...this.sampleObjects ? { sampleObjects: Object.freeze(this.sampleObjects) } : {}
+      });
+      this.current();
+      this.clearPrefix();
+      return result;
+    }
+    closeGroup(groupId) {
+      this.available();
+      if (groupId !== this.preparingGroup) {
+        this.retire("invalid media");
+        throw new Error("Wrong LOC group closure");
+      }
+      if (this.anchor === null || !this.items.length && !this.inheritedAnchor) {
+        this.retire("invalid media");
+        throw new Error("Closed LOC group has no exact indexed independent prefix");
+      }
+      this.closed = true;
+      return this.anchor;
+    }
+    placementFor(anchor) {
+      if (this.options.resume)
+        return this.options.resume.placement;
+      return this.options.placementMode ? Object.freeze({ sourceAnchor: anchor, mediaPts: this.options.mediaPts, timestampRounding: this.options.timestampRounding }) : void 0;
+    }
+    validateResumeAnchor(anchor) {
+      const predicted = locIndexedTime(this.options.resume.placement, anchor);
+      if (predicted === null)
+        throw new Error("LOC resume anchor source domain changed");
+      const indexed = locIndexedTime({
+        sourceAnchor: anchor,
+        mediaPts: this.options.mediaPts,
+        timestampRounding: this.options.timestampRounding
+      }, anchor);
+      const predictedEnd = predicted.upperUs.numerator * indexed.lowerUs.denominator - indexed.lowerUs.numerator * predicted.upperUs.denominator;
+      const indexedEnd = indexed.upperUs.numerator * predicted.lowerUs.denominator - predicted.lowerUs.numerator * indexed.upperUs.denominator;
+      if (predictedEnd < 0n || predictedEnd === 0n && !predicted.upperInclusive || indexedEnd < 0n || indexedEnd === 0n && !indexed.upperInclusive) {
+        throw new Error("LOC resume placement contradicts the new media timeline index");
+      }
+    }
+    /**
+     * Advance after need-more or transferred audio-prefix closure. The original
+     * indexed anchor/options survive, not a prefix or an invented later index.
+     * Each successor must establish its own independent prefix before readiness.
+     */
+    continueAt(groupId) {
+      this.current();
+      if (this.busy)
+        throw new Error("Reentrant LOC preparation is busy");
+      if (!this.closed || this.anchor === null)
+        throw new Error("LOC continuation requires a closed need-more or audio-prefix group");
+      checkId(groupId);
+      if (groupId <= this.preparingGroup)
+        throw new RangeError("LOC continuation group must increase");
+      const anchor = this.anchor;
+      this.retire("decoder reset");
+      if (this.cancelled)
+        throw new Error("LOC continuation was retired during cleanup");
+      const successor = new _LocSeekInput(this.options);
+      successor.preparingGroup = groupId;
+      successor.anchor = anchor;
+      successor.inheritedAnchor = true;
+      return successor;
+    }
+    /** Idempotent: only preparation-owned inputs are discarded. */
+    cancel() {
+      this.cancelled = true;
+      this.retire("decoder reset");
+    }
+    available() {
+      if (this.retired || this.closed)
+        throw new Error("LOC preparation is closed or retired");
+      if (this.busy)
+        throw new Error("Reentrant LOC preparation is busy");
+    }
+    current() {
+      if (this.retired)
+        throw new Error("LOC preparation was retired during input");
+    }
+    clearPrefix() {
+      this.items = [];
+      this.bytes = 0;
+      this.lastObjectId = null;
+      this.lastSampleIndex = -1;
+      this.objectCount = 0;
+      this.sampleObjects = void 0;
+      this.activeInput = void 0;
+      this.evidence = void 0;
+    }
+    copyInput(object, headers, input, sample, previous) {
+      const offered = previous ?? copyWireObject(object, (bytes) => bytes);
+      const scalar = {};
+      for (const key of ["captureTimestamp", "duration", "timestamp", "timescale", "timestampIsWallClock", "version"]) {
+        const value = headers[key];
+        if (value !== void 0)
+          Object.assign(scalar, { [key]: value });
+      }
+      const marking = headers.videoFrameMarking, level = headers.audioLevel;
+      const config = headers.videoConfig, audioConfig = headers.audioConfig, unknown = headers.unknown;
+      let cost = LOC_SEEK_PROOF_BYTES;
+      const charge = (amount) => {
+        if (!Number.isSafeInteger(amount) || amount < 0 || amount > this.options.maxBytes - this.bytes - cost) {
+          throw new Error("LOC preparation byte/proof budget exceeded");
+        }
+        cost += amount;
+      };
+      charge(0);
+      for (const value of [scalar.captureTimestamp, scalar.timestamp, scalar.timescale]) {
+        if (value !== void 0)
+          charge(bigintBytes(value));
+      }
+      const copyBytes2 = (data) => {
+        charge(typedByteLength2.call(data));
+        return new Uint8Array(data);
+      };
+      const owned = previous ?? copyWireObject(offered, copyBytes2);
+      if (!sample && !owned.payload.byteLength)
+        throw new Error("LOC input contains no coded payload");
+      const ownedConfig = config === void 0 ? void 0 : copyBytes2(config);
+      const ownedAudioConfig = audioConfig === void 0 ? void 0 : copyBytes2(audioConfig);
+      const extra = /* @__PURE__ */ new Map();
+      if (unknown)
+        for (const [id, value] of unknown) {
+          charge(32 + bigintBytes(id));
+          this.current();
+          if (typeof value === "bigint") {
+            charge(bigintBytes(value));
+            extra.set(id, value);
+          } else
+            extra.set(id, copyBytes2(value));
+        }
+      if (marking)
+        scalar.videoFrameMarking = Object.freeze({
+          startOfFrame: marking.startOfFrame,
+          endOfFrame: marking.endOfFrame,
+          independent: marking.independent,
+          discardable: marking.discardable,
+          baseLayerSync: marking.baseLayerSync,
+          temporalId: marking.temporalId,
+          ...marking.layerId === void 0 ? {} : { layerId: marking.layerId },
+          ...marking.tl0PicIdx === void 0 ? {} : { tl0PicIdx: marking.tl0PicIdx }
+        });
+      if (level)
+        scalar.audioLevel = Object.freeze({ voiceActivity: level.voiceActivity, level: level.level });
+      if (ownedConfig)
+        scalar.videoConfig = ownedConfig;
+      if (ownedAudioConfig)
+        scalar.audioConfig = ownedAudioConfig;
+      if (unknown)
+        scalar.unknown = extra;
+      const frozenHeaders = Object.freeze(scalar);
+      const supplied = sample?.chunk;
+      const base = supplied ? Object.freeze({
+        type: supplied.type,
+        timestamp: supplied.timestamp,
+        ...supplied.duration === void 0 ? {} : { duration: supplied.duration },
+        data: copyBytes2(supplied.data),
+        ...supplied.sourceTimestamp === void 0 ? {} : { sourceTimestamp: snapshotSource(supplied.sourceTimestamp) }
+      }) : this.options.role === "video" ? toVideoChunkInit(owned.payload, frozenHeaders) : toAudioChunkInit(owned.payload, frozenHeaders);
+      const source = base.sourceTimestamp;
+      const declaredMedia = source?.domain === "media" && scalar.timestamp !== void 0 && scalar.timescale !== void 0;
+      const placedUnix = this.options.placementMode === "indexed-relative" && source?.domain === "unix";
+      if (!source || !declaredMedia && !placedUnix) {
+        throw new Error("LOC readiness requires a consistent declared media source timestamp");
+      }
+      if (sample && (!base.data.byteLength || source.domain !== "media" || base.timestamp !== Number(source.ticks * 1000000n / source.ticksPerSecond) || scalar.timestamp !== source.ticks || scalar.timescale !== source.ticksPerSecond || scalar.captureTimestamp !== source.ticks * 1000000n / source.ticksPerSecond || this.options.role === "audio" && base.type !== "key" || this.options.role === "video" && scalar.videoFrameMarking?.independent !== (base.type === "key"))) {
+        throw new Error("Inconsistent coded sample timing or independence");
+      }
+      if (!Number.isSafeInteger(base.timestamp))
+        throw new Error("LOC decode timestamp is not safely representable");
+      if (base.duration !== void 0 && (!Number.isFinite(base.duration) || base.duration <= 0))
+        throw new Error("Invalid LOC duration");
+      this.current();
+      this.bytes += cost;
+      const chunk = Object.freeze({ ...base, ...!sample && this.options.role === "video" && !this.items.length ? { type: "key" } : {} });
+      return Object.freeze({
+        object: owned,
+        headers: frozenHeaders,
+        chunk,
+        sourceTimestamp: source,
+        ...sample === void 0 ? {} : { sampleIndex: sample.sampleIndex },
+        ...input === void 0 ? {} : { input }
+      });
+    }
+    copyCarrier(object, location3) {
+      let cost = LOC_SEEK_PROOF_BYTES;
+      const charge = (amount) => {
+        if (!Number.isSafeInteger(amount) || amount < 0 || amount > this.options.maxBytes - this.bytes - cost)
+          throw new Error("LOC preparation byte/proof budget exceeded");
+        cost += amount;
+      };
+      charge(0);
+      const owned = copyWireObject(object, (bytes) => {
+        charge(typedByteLength2.call(bytes));
+        return new Uint8Array(bytes);
+      }, location3);
+      this.current();
+      this.bytes += cost;
+      return owned;
+    }
+    retire(reason) {
+      if (this.retired)
+        return;
+      this.retired = true;
+      const items = this.items, carriers = this.sampleObjects, active = this.activeInput;
+      this.clearPrefix();
+      this.anchor = null;
+      const notify = this.options.onDiscard;
+      if (!notify)
+        return;
+      const inputs = new Set(items.flatMap((item) => item.input === void 0 ? [] : [item.input]));
+      if (carriers) {
+        for (const carrier of carriers)
+          if (carrier.input !== void 0)
+            inputs.add(carrier.input);
+      }
+      if (active !== void 0)
+        inputs.add(active);
+      for (const input of inputs) {
+        try {
+          const pending = notify(input, reason);
+          if (pending)
+            void Promise.resolve(pending).catch(() => {
+            });
+        } catch {
+        }
+      }
+    }
+  };
+  function copyWireObject(object, copy, location3) {
+    const groupId = location3?.groupId ?? object.groupId, objectId = location3?.objectId ?? object.objectId;
+    const { trackAlias, subgroupId, publisherPriority, payload, extensions, properties: properties2, subgroupContainsEndOfGroup, isFirstObjectInSubgroup } = object;
+    for (const id of [groupId, objectId, trackAlias, subgroupId])
+      checkId(id);
+    return Object.freeze({
+      kind: "data",
+      groupId,
+      objectId,
+      trackAlias,
+      subgroupId,
+      publisherPriority,
+      payload: copy(payload),
+      ...extensions === void 0 ? {} : { extensions: copy(extensions) },
+      ...properties2 === void 0 ? {} : { properties: copy(properties2) },
+      ...subgroupContainsEndOfGroup === void 0 ? {} : { subgroupContainsEndOfGroup },
+      ...isFirstObjectInSubgroup === void 0 ? {} : { isFirstObjectInSubgroup }
+    });
+  }
+  function checkId(value) {
+    if (typeof value !== "bigint" || value < 0n || value > MAX_ID)
+      throw new RangeError("Invalid LOC Location/identity integer");
+  }
+  function bigintBytes(value) {
+    if (typeof value !== "bigint")
+      throw new TypeError("Invalid LOC timestamp metadata");
+    return Math.max(1, Math.ceil((value < 0n ? -value : value).toString(16).length / 2));
+  }
+
+  // ../player/dist/live-position.js
+  var LivePosition = class {
+    anchors = [];
+    placements = [];
+    last = null;
+    mappedAnchor = null;
+    resetElement() {
+      this.placements.length = 0;
+    }
+    get position() {
+      return this.last;
+    }
+    frame(owner, track, group, object, timestampUs, source, indexed) {
+      this.anchors.push({ owner, track, group, object, timestampUs, source, indexed });
+      if (this.anchors.length > 512)
+        this.anchors.shift();
+    }
+    presented(timestampUs, entries, rounding) {
+      if (timestampUs === null)
+        return this.last;
+      let point;
+      for (const candidate of this.anchors) {
+        if (candidate.timestampUs !== timestampUs)
+          continue;
+        if (point && (candidate.owner !== point.owner || candidate.track !== point.track || candidate.group !== point.group || candidate.object !== point.object))
+          return this.last;
+        point = candidate;
+      }
+      if (!point)
+        return this.last;
+      let anchor, entry;
+      for (const candidate of entries) {
+        if (BigInt(candidate.location[0]) !== point.group || BigInt(candidate.location[1]) > point.object)
+          continue;
+        const matches = (item) => item.indexed && item.owner === point.owner && item.track === point.track && item.group === point.group && item.object === BigInt(candidate.location[1]) && item.timestampUs <= timestampUs;
+        const retained = this.mappedAnchor && matches(this.mappedAnchor) ? this.mappedAnchor : this.anchors.find(matches);
+        if (retained && (!anchor || retained.timestampUs > anchor.timestampUs || retained.timestampUs === anchor.timestampUs && retained.object > anchor.object)) {
+          anchor = retained;
+          entry = candidate;
+        }
+      }
+      if (!entry || !anchor)
+        return this.last;
+      this.mappedAnchor = anchor;
+      return this.retain(locIndexedPositionMs({
+        sourceAnchor: anchor.source,
+        mediaPts: entry.mediaPts,
+        timestampRounding: rounding
+      }, point.source));
+    }
+    appended(assembler, source, receipt) {
+      if (receipt?.state !== "emitted")
+        return;
+      let placement;
+      try {
+        placement = assembler.capturePresentationPlacement?.("video") ?? null;
+      } catch {
+        return;
+      }
+      const shift = placement?.toRebasedTimeUs(0n);
+      if (!placement || !shift || shift.denominator <= 0n || receipt.sourceDecodeTime?.placementToken !== placement.token)
+        return;
+      const offset = milliseconds(shift.numerator, shift.denominator), sourceStart = milliseconds(receipt.sourcePresentationTimeUs, 1n);
+      if (offset === null || sourceStart === null)
+        return;
+      const start = sourceStart + offset;
+      const prior = this.placements.find((item) => item.source === source && item.token === placement.token);
+      if (prior) {
+        prior.start = Math.min(prior.start, start);
+        return;
+      }
+      if (this.placements.at(-1)?.source !== source)
+        this.placements.length = 0;
+      this.placements.push({ source, token: placement.token, start, shift: offset });
+      if (this.placements.length > 64)
+        this.placements.shift();
+    }
+    element(source) {
+      const element = source.mediaElement;
+      let time;
+      try {
+        time = element?.currentTime;
+      } catch {
+        return this.last;
+      }
+      if (typeof time !== "number" || !Number.isFinite(time))
+        return this.last;
+      let placement, earliest;
+      for (const item of this.placements) {
+        if (item.source === source && (!earliest || item.start < earliest.start))
+          earliest = item;
+        if (item.source === source && item.start <= time * 1e3 + 1e-3 && (!placement || item.start >= placement.start))
+          placement = item;
+      }
+      placement ??= earliest;
+      return placement ? this.retain(time * 1e3 - placement.shift) : this.last;
+    }
+    retain(value) {
+      if (value !== null && Number.isFinite(value) && value >= 0)
+        this.last = value;
+      return this.last;
+    }
+  };
+  function milliseconds(numerator, denominator) {
+    const divisor = denominator * 1000n, whole = numerator / divisor;
+    if (whole > BigInt(Number.MAX_SAFE_INTEGER) || whole < -BigInt(Number.MAX_SAFE_INTEGER))
+      return null;
+    return Number(whole) + Number((numerator % divisor << 53n) / divisor) / 2 ** 53;
+  }
+
+  // ../player/dist/connection-failure.js
+  var failedConnections = /* @__PURE__ */ new WeakSet();
+
+  // ../player/dist/msf-payload.js
+  var MAX_EXPANDED = 8 * 1024 * 1024;
+  function compressionFormat(payload) {
+    try {
+      const value = JSON.parse(new TextDecoder().decode(payload));
+      if (value?.streamingFormat !== void 0 || typeof value?.version === "number")
+        return false;
+      if (value?.version !== void 0)
+        return ["1", "draft-01", "draft-02"].includes(value.version);
+    } catch {
+    }
+    return void 0;
+  }
+  async function gunzip(payload) {
+    const source = new ReadableStream({ start(controller) {
+      controller.enqueue(payload.slice());
+      controller.close();
+    } });
+    const reader = source.pipeThrough(new DecompressionStream("gzip")).getReader();
+    const chunks = [];
+    let size = 0;
+    try {
+      for (; ; ) {
+        const { done, value } = await reader.read();
+        if (done)
+          break;
+        size += value.byteLength;
+        if (size > MAX_EXPANDED)
+          throw new Error("expanded payload exceeds 8 MiB");
+        chunks.push(value);
+      }
+    } catch (error) {
+      await reader.cancel().catch(() => {
+      });
+      throw new Error(`MSF_COMPRESSION 1: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      reader.releaseLock();
+    }
+    const bytes = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return bytes;
+  }
+  function prepareMsfPayload(payload, properties2, track, draft, supported, catalog = false) {
+    const enabled = catalog ? compressionFormat(payload) ?? supported : supported;
+    if (enabled === false)
+      return payload;
+    const profile = locWireProfileForDraft(draft);
+    const value = track.get(0x78n)?.[0] ?? (properties2 ? decodePropertyBlock(properties2, 0, { profile }).entries.find((p) => p.id === 0x78n)?.value : void 0) ?? 0n;
+    if (value === 0n)
+      return payload;
+    if (value !== 1n)
+      throw new Error(`MSF_COMPRESSION ${String(value)} is unsupported`);
+    return gunzip(payload).then((bytes) => catalog && compressionFormat(bytes) === false ? payload : bytes);
+  }
+  var MsfPayloadQueue = class {
+    tasks = [];
+    busy = false;
+    replaying = false;
+    count = 0;
+    pumping = false;
+    defer(action) {
+      if (this.replaying || !this.busy && !this.tasks.length)
+        return false;
+      this.tasks.push(() => {
+        this.replaying = true;
+        try {
+          action();
+        } finally {
+          this.replaying = false;
+        }
+      });
+      return true;
+    }
+    run(prepare, consume, failure, current) {
+      if (this.count >= 256) {
+        failure(new Error("MSF_COMPRESSION preparation queue exceeded its bound"));
+        return;
+      }
+      this.count++;
+      const finish = (bytes, error) => {
+        this.count--;
+        this.busy = true;
+        try {
+          if (current()) {
+            if (error !== void 0)
+              failure(error instanceof Error ? error : new Error(String(error)));
+            else {
+              this.replaying = true;
+              try {
+                consume(bytes);
+              } catch (cause) {
+                if (current())
+                  failure(cause instanceof Error ? cause : new Error(String(cause)));
+              } finally {
+                this.replaying = false;
+              }
+            }
+          }
+        } finally {
+          this.busy = false;
+          this.pump();
+        }
+      };
+      this.tasks.push(() => {
+        if (!current()) {
+          finish();
+          return;
+        }
+        let result;
+        try {
+          result = prepare();
+        } catch (error) {
+          finish(void 0, error);
+          return;
+        }
+        if (result instanceof Promise) {
+          this.busy = true;
+          void result.then((b) => finish(b), (e) => finish(void 0, e));
+        } else
+          finish(result);
+      });
+      this.pump();
+    }
+    pump() {
+      if (this.pumping)
+        return;
+      this.pumping = true;
+      try {
+        while (!this.busy && this.tasks.length)
+          this.tasks.shift()();
+      } finally {
+        this.pumping = false;
+      }
+    }
+  };
+  var MsfPayloadSource = class {
+    draft;
+    refuse;
+    connectionTimeoutMs;
+    aliases = /* @__PURE__ */ new Map();
+    requests = /* @__PURE__ */ new Map();
+    streams = /* @__PURE__ */ new Map();
+    objects = /* @__PURE__ */ new WeakMap();
+    constructor(draft, refuse = () => {
+    }, connectionTimeoutMs = 5e3) {
+      this.draft = draft;
+      this.refuse = refuse;
+      this.connectionTimeoutMs = connectionTimeoutMs;
+    }
+    cell(map, key) {
+      let cell = map.get(key);
+      if (!cell) {
+        if (map.size >= 4096)
+          return { error: new Error("MSF_COMPRESSION property ownership exceeded 4096 entries") };
+        cell = {};
+        map.set(key, cell);
+      }
+      return cell;
+    }
+    accept(request, properties2, alias) {
+      for (const cell of [this.cell(this.requests, request), ...alias === void 0 ? [] : [this.cell(this.aliases, alias)]]) {
+        cell.subscription = alias !== void 0;
+        cell.request = request;
+        cell.value = properties2;
+        cell.resolve?.(properties2);
+        if (cell.closed && !cell.subscription)
+          this.requests.delete(request);
+      }
+    }
+    isFetch(id) {
+      return this.streams.has(id);
+    }
+    stream(id, request) {
+      const cell = this.cell(this.requests, request);
+      cell.request = request;
+      this.streams.set(id, cell);
+    }
+    closeStream(id) {
+      const cell = this.streams.get(id);
+      this.streams.delete(id);
+      if (cell) {
+        cell.closed = true;
+        if (cell.value && !cell.subscription && cell.request !== void 0)
+          this.requests.delete(cell.request);
+      }
+    }
+    forget(request, alias) {
+      if (request !== null)
+        this.requests.delete(request);
+      if (alias !== null)
+        this.aliases.delete(alias);
+    }
+    observe(payload, alias, stream) {
+      this.objects.set(payload, (stream === void 0 ? void 0 : this.streams.get(stream)) ?? this.cell(this.aliases, alias));
+    }
+    request(payload) {
+      return this.objects.get(payload)?.request;
+    }
+    copy(from, to) {
+      const cell = this.objects.get(from);
+      if (cell)
+        this.objects.set(to, cell);
+    }
+    header(payload) {
+      const value = this.objects.get(payload)?.value?.get(0x7bn)?.[0];
+      return value instanceof Uint8Array ? value.slice() : void 0;
+    }
+    properties(payload) {
+      if (this.draft < 18)
+        return /* @__PURE__ */ new Map();
+      const cell = this.objects.get(payload);
+      if (!cell)
+        return /* @__PURE__ */ new Map();
+      if (cell.error)
+        throw cell.error;
+      if (cell.value)
+        return cell.value;
+      if (!cell.promise)
+        cell.promise = new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error(`MSF_COMPRESSION track properties were not received within ${this.connectionTimeoutMs} ms`)), this.connectionTimeoutMs);
+          cell.resolve = (value) => {
+            clearTimeout(timer);
+            resolve(value);
+          };
+        });
+      return cell.promise;
+    }
+    read(payload, properties2, supported, catalog) {
+      if ((catalog ? compressionFormat(payload) ?? supported : supported) === false)
+        return payload;
+      const track = this.properties(payload);
+      const prepare = (value) => {
+        const compression = value.get(0x78n)?.[0], cell = this.objects.get(payload);
+        if (compression !== void 0 && compression !== 0n && compression !== 1n && cell?.request !== void 0 && !cell.refused) {
+          cell.refused = true;
+          this.refuse(cell.request, cell.subscription === true);
+        }
+        return prepareMsfPayload(payload, properties2, value, this.draft, supported, catalog);
+      };
+      return track instanceof Promise ? track.then(prepare) : prepare(track);
+    }
+  };
+
+  // ../player/dist/playback-position.js
+  var PlaybackPosition = class {
+    canSample;
+    owner = null;
+    playing = false;
+    intentRevision = 0;
+    constructor(canSample = () => true) {
+      this.canSample = canSample;
+    }
+    /** Use a fresh epoch per admission; the target holds until this seek proves its output. */
+    begin(epoch, targetMs) {
+      if (!Number.isFinite(targetMs) || targetMs < 0)
+        throw new RangeError("Expected a finite nonnegative position");
+      this.owner = { epoch, timeMs: targetMs, reader: null, revision: 0 };
+    }
+    owns(epoch) {
+      return this.owner?.epoch === epoch;
+    }
+    /** The caller supplies a producing-output witness, never an old sink's movement. */
+    activate(epoch, reader) {
+      const owner = this.owner;
+      if (!owner || owner.epoch !== epoch)
+        return false;
+      const revision = ++owner.revision;
+      let value;
+      try {
+        value = reader();
+      } catch {
+        return false;
+      }
+      if (this.owner !== owner || owner.revision !== revision || !this.valid(value))
+        return false;
+      owner.reader = reader;
+      owner.timeMs = value;
+      return true;
+    }
+    /** Null means no seek owns a content position; unavailable output holds its last observation. */
+    read(sampleOutput = true) {
+      const owner = this.owner;
+      if (!owner)
+        return null;
+      if (!sampleOutput || !this.playing || owner.reader === null)
+        return owner.timeMs;
+      const revision = ++owner.revision;
+      let value = null;
+      let permitted = false;
+      try {
+        if (!this.canSample() || this.owner !== owner || owner.revision !== revision)
+          return this.owner?.timeMs ?? null;
+        value = owner.reader();
+        permitted = this.canSample();
+      } catch {
+      }
+      if (permitted && this.playing && this.owner === owner && owner.revision === revision && this.valid(value))
+        owner.timeMs = value;
+      return this.owner?.timeMs ?? null;
+    }
+    /** Pause samples the owned output first; a newer reentrant intent wins. */
+    setPlaying(playing) {
+      const revision = ++this.intentRevision;
+      if (!playing && this.playing)
+        this.read();
+      if (this.intentRevision === revision)
+        this.playing = playing;
+    }
+    /** A superseded attempt may retire itself without clearing its successor. */
+    retire(epoch) {
+      if (epoch === void 0 || this.owner?.epoch === epoch)
+        this.owner = null;
+    }
+    valid(value) {
+      return value !== null && Number.isFinite(value) && value >= 0;
+    }
+  };
+
+  // ../player/dist/mse-seek-output.js
+  function emptyFrontier() {
+    return Object.freeze({ revision: {}, highestSubmittedGroup: null, maxSubmittedEndUs: null });
+  }
+  var MseSeekOutput = class _MseSeekOutput {
+    options;
+    // Application lookahead policy, enforced by pausing FETCH reads, never by dropping media.
+    static LOOKAHEAD_SECONDS = 5;
+    static PRE_COVERAGE_BYTES = 8 * 1024 * 1024;
+    roles = /* @__PURE__ */ new Map();
+    release = null;
+    closed = false;
+    positioning = false;
+    positioned = false;
+    playing;
+    constructor(options) {
+      this.options = options;
+      if (!Number.isFinite(options.targetMs) || options.targetMs < 0)
+        throw new RangeError("Invalid seek position");
+      if (!options.roles.length || options.roles.some((role) => role !== "video" && role !== "audio") || new Set(options.roles).size !== options.roles.length)
+        throw new Error("Expected distinct selected media roles");
+      for (const role of options.roles)
+        this.roles.set(role, { frontier: emptyFrontier(), covered: false, preCoverageBytes: 0, ended: false, pending: null, suspension: null, preparationCredit: null });
+      this.playing = options.playing;
+      let release = null;
+      try {
+        release = options.resource.observeAppends((observation) => this.observe(observation));
+        if (!this.current())
+          throw this.aborted();
+        this.release = release;
+      } catch (error) {
+        release?.();
+        throw error;
+      }
+    }
+    /** One outstanding input per FETCH; callers must await credit before reading its next Object. */
+    append(role, bytes, name, group, sourceKey, evidence, token, submission) {
+      if (!this.current()) {
+        this.cancel();
+        return Promise.reject(this.aborted());
+      }
+      const state = this.roles.get(role);
+      if (state?.suspension)
+        return Promise.reject(new Error("Seek media role is suspended"));
+      if (!state || state.ended)
+        return Promise.reject(new Error("Seek media role has ended or was not selected"));
+      if (state.pending !== null)
+        return Promise.reject(new Error("Concurrent seek input is already pending"));
+      if (!Number.isFinite(evidence.endTimeSeconds) || evidence.endTimeSeconds < 0) {
+        return Promise.reject(new Error("Seek append has no finite presentation end"));
+      }
+      return new Promise((resolve, reject) => {
+        if (submission) {
+          try {
+            if (!this.current()) {
+              this.cancel();
+              reject(this.aborted());
+              return;
+            }
+            const offset = this.options.resource.getTimestampOffset(role);
+            if (!this.current()) {
+              this.cancel();
+              reject(this.aborted());
+              return;
+            }
+            const admitted = submission.admitted();
+            if (!admitted || this.closed || this.roles.get(role) !== state || state.suspension || state.ended || state.pending) {
+              reject(this.aborted());
+              return;
+            }
+            if (!Number.isFinite(submission.timestampOffset) || !Object.is(offset, submission.timestampOffset) || submission.endUs.denominator <= 0n) {
+              reject(new Error("Seek native submission context changed"));
+              return;
+            }
+          } catch (error) {
+            reject(error);
+            return;
+          }
+        }
+        if (!state.covered && !evidence.coversTarget) {
+          if (bytes.length > _MseSeekOutput.PRE_COVERAGE_BYTES - state.preCoverageBytes) {
+            const error = new Error("Seek media before target coverage exceeds byte budget");
+            this.fail(error);
+            reject(error);
+            return;
+          }
+          state.preCoverageBytes += bytes.length;
+        }
+        const pending = { token: token ?? {}, ...evidence, resolve, reject, appended: false };
+        state.pending = pending;
+        if (submission) {
+          const prior = state.frontier, end = prior.maxSubmittedEndUs, value = submission.endUs;
+          state.frontier = Object.freeze({
+            revision: {},
+            highestSubmittedGroup: prior.highestSubmittedGroup === null || group > prior.highestSubmittedGroup ? group : prior.highestSubmittedGroup,
+            maxSubmittedEndUs: !end || value.numerator * end.denominator > end.numerator * value.denominator ? Object.freeze({ ...value }) : end
+          });
+        }
+        try {
+          this.options.resource.appendChunk(role, bytes, name, group, pending.token, sourceKey);
+          if (!this.current())
+            this.cancel();
+          else if (this.roles.get(role) === state)
+            this.options.onSubmitted?.(role);
+        } catch (error) {
+          this.fail(error);
+        }
+      });
+    }
+    /** Historical submission facts only; the actor separately checks current ownership. */
+    submissionFrontier(role) {
+      return this.roles.get(role)?.frontier ?? null;
+    }
+    /** The actor has charged this cut's current batch; native success is still required. */
+    enablePreparationReadCredit(role, owner, admitted) {
+      if (!this.current()) {
+        this.cancel();
+        return;
+      }
+      const state = this.roles.get(role);
+      if (!state || state.ended || state.suspension)
+        return;
+      const allowed2 = admitted();
+      if (!allowed2 || this.closed || this.roles.get(role) !== state || state.ended || state.suspension)
+        return;
+      if (state.preparationCredit && state.preparationCredit.owner !== owner)
+        return;
+      state.preparationCredit = { owner, admitted };
+      this.tick();
+    }
+    clearPreparationReadCredit(role, owner) {
+      const state = this.roles.get(role);
+      if (!state || state.preparationCredit?.owner !== owner)
+        return;
+      state.preparationCredit = null;
+      this.tick();
+    }
+    /** The input owner must also gate parsing/assembly before taking this native-output lease. */
+    suspendRole(role) {
+      const state = this.roles.get(role);
+      if (!state)
+        throw new Error("Seek media role was not selected");
+      if (!this.positioned)
+        throw new Error("Seek output has not been positioned");
+      if (state.suspension)
+        throw new Error("Seek media role is already suspended");
+      if (!this.current()) {
+        this.cancel();
+        throw this.aborted();
+      }
+      if (this.roles.get(role) !== state || state.suspension)
+        throw this.aborted();
+      let resolve, reject;
+      const nativeSettled = new Promise((yes, no) => {
+        resolve = yes;
+        reject = no;
+      });
+      void nativeSettled.catch(() => {
+      });
+      const suspension = {
+        pending: state.pending,
+        resolve,
+        reject,
+        nativeReady: state.pending === null || state.pending.appended
+      };
+      state.suspension = suspension;
+      if (suspension.nativeReady)
+        resolve();
+      const output = this;
+      return Object.freeze({
+        get current() {
+          return output.suspensionCurrent(role, state, suspension);
+        },
+        nativeSettled,
+        resume: () => {
+          if (!this.suspensionCurrent(role, state, suspension))
+            return;
+          state.suspension = null;
+          if (!suspension.nativeReady)
+            reject(this.aborted());
+          this.tick();
+        },
+        commit: () => {
+          if (!this.suspensionCurrent(role, state, suspension))
+            throw this.aborted();
+          if (!suspension.nativeReady || state.pending !== suspension.pending || state.pending !== null && !state.pending.appended)
+            throw new Error("Seek native append has not settled");
+          state.suspension = null;
+          const pending = state.pending;
+          state.pending = null;
+          this.roles.set(role, {
+            frontier: Object.freeze({ ...state.frontier, revision: {} }),
+            covered: true,
+            preCoverageBytes: 0,
+            ended: false,
+            pending: null,
+            suspension: null,
+            preparationCredit: null
+          });
+          pending?.reject(this.aborted());
+        }
+      });
+    }
+    suspensionCurrent(role, state, suspension) {
+      if (this.roles.get(role) !== state || state.suspension !== suspension)
+        return false;
+      if (!this.current()) {
+        this.cancel();
+        return false;
+      }
+      return this.roles.get(role) === state && state.suspension === suspension;
+    }
+    /** Engine ticks release read credit only from the current resource's observed position. */
+    tick() {
+      if (!this.current()) {
+        this.cancel();
+        return;
+      }
+      let head = this.options.targetMs / 1e3;
+      if (this.positioned) {
+        let sample;
+        try {
+          sample = this.options.resource.sample();
+        } catch (error) {
+          this.fail(error);
+          return;
+        }
+        if (!this.current()) {
+          this.cancel();
+          return;
+        }
+        if (!this.validSample(sample))
+          return;
+        head = sample.currentTime;
+      }
+      for (const [role, state] of this.roles) {
+        const pending = state.pending;
+        const permission = state.preparationCredit, preparation = permission?.admitted() === true;
+        if (this.closed || this.roles.get(role) !== state || state.pending !== pending || state.preparationCredit !== permission)
+          continue;
+        if (!state.suspension && pending?.appended && (preparation || !state.covered || pending.endTimeSeconds - head < _MseSeekOutput.LOOKAHEAD_SECONDS)) {
+          state.pending = null;
+          pending.resolve();
+        }
+      }
+    }
+    end(role) {
+      if (!this.current()) {
+        this.cancel();
+        return;
+      }
+      const state = this.roles.get(role);
+      if (state?.suspension)
+        throw new Error("Seek media role is suspended");
+      if (!state || state.ended)
+        return;
+      state.ended = true;
+      if (!state.covered)
+        this.fail(new Error(`Seek ${role} FETCH ended before target coverage`));
+    }
+    setPlaying(playing) {
+      if (!this.current()) {
+        this.cancel();
+        return;
+      }
+      this.playing = playing;
+      if (this.positioned) {
+        try {
+          this.options.resource.setPlaybackIntent(playing);
+        } catch (error) {
+          this.fail(error);
+        }
+      }
+    }
+    cancel() {
+      this.close(this.aborted());
+    }
+    observe(observation) {
+      if (!this.current()) {
+        this.cancel();
+        return;
+      }
+      for (const state of this.roles.values()) {
+        const pending = state.pending;
+        if (pending?.token !== observation.token || pending.appended)
+          continue;
+        if (observation.state !== "appended") {
+          this.fail(new Error(`Seek append ${observation.state}: ${observation.reason}`));
+          return;
+        }
+        pending.appended = true;
+        state.covered ||= pending.coversTarget;
+        if (state.covered)
+          state.preCoverageBytes = 0;
+        const suspension = state.suspension;
+        if (suspension?.pending === pending) {
+          suspension.nativeReady = true;
+          suspension.resolve();
+        }
+        this.maybePosition();
+        this.tick();
+        return;
+      }
+    }
+    maybePosition() {
+      if (this.positioning || ![...this.roles.values()].every((state) => state.covered))
+        return;
+      this.positioning = true;
+      let work;
+      try {
+        work = this.options.resource.position(this.options.targetMs / 1e3);
+      } catch (error) {
+        this.fail(error);
+        return;
+      }
+      void Promise.resolve(work).then((sample) => {
+        if (!this.current()) {
+          this.cancel();
+          return;
+        }
+        if (!this.validSample(sample)) {
+          this.fail(new Error("Seek returned an unrelated or unproven native position"));
+          return;
+        }
+        if (!this.current()) {
+          this.cancel();
+          return;
+        }
+        this.positioned = true;
+        this.options.onPosition(sample);
+        if (!this.current()) {
+          this.cancel();
+          return;
+        }
+        this.options.resource.setPlaybackIntent(this.playing);
+        this.tick();
+      }).catch((error) => this.fail(error));
+    }
+    validSample(sample) {
+      return sample !== null && sample.epoch === this.options.resource.epoch && sample.resource === this.options.resource.resource && Number.isFinite(sample.currentTime) && sample.currentTime >= 0 && Number.isFinite(sample.buffered.start) && Number.isFinite(sample.buffered.end) && sample.buffered.start <= sample.currentTime && sample.currentTime <= sample.buffered.end;
+    }
+    current() {
+      try {
+        return !this.closed && this.options.isCurrent() && !this.closed && this.options.resource.current && !this.closed && this.options.isCurrent() && !this.closed;
+      } catch {
+        return false;
+      }
+    }
+    fail(reason) {
+      if (this.closed)
+        return;
+      const report = this.current(), error = reason instanceof Error ? reason : new Error(String(reason));
+      this.close(error);
+      if (report && this.options.isCurrent())
+        this.options.onError(error);
+    }
+    close(error) {
+      if (this.closed)
+        return;
+      this.closed = true;
+      const release = this.release;
+      this.release = null;
+      const pending = [...this.roles.values()].flatMap((state) => {
+        state.preparationCredit = null;
+        const suspension = state.suspension;
+        state.suspension = null;
+        suspension?.reject(error);
+        const item = state.pending;
+        state.pending = null;
+        return item ? [item] : [];
+      });
+      for (const item of pending)
+        item.reject(error);
+      try {
+        release?.();
+      } finally {
+        this.options.retire();
+      }
+    }
+    aborted() {
+      return Object.assign(new Error("Seek output retired"), { name: "AbortError" });
+    }
+  };
 
   // ../player/dist/seek-cmaf-input.js
   var SEEK_INTERVAL_BYTES = 64;
@@ -18406,13 +22336,14 @@ var PlayaPlayer = (() => {
       this.options = options;
       if (!options.source.beginSeek)
         throw new Error("Media adapter cannot establish an owned seek resource");
-      if (!Number.isFinite(options.targetMs) || options.targetMs < options.mediaPts || !Number.isFinite(options.preparationTimeoutMs) || options.preparationTimeoutMs <= 0)
+      if (!Number.isFinite(options.targetMs) || [...options.index.values()].some((index2) => options.targetMs < index2.mediaPts) || !Number.isFinite(options.preparationTimeoutMs) || options.preparationTimeoutMs <= 0)
         throw new RangeError("Invalid seek target or preparation deadline");
       if (!options.tracks.length || options.tracks.length > 2)
         throw new Error("Seek requires selected media outputs");
       for (const track of options.tracks) {
         if (this.outputs.has(track.role))
           throw new Error("Seek requires distinct media roles");
+        const index2 = options.index.get(track.role);
         this.outputs.set(track.role, {
           track,
           work: inputWork(),
@@ -18440,8 +22371,8 @@ var PlayaPlayer = (() => {
             init: track.init,
             packaging: track.packaging,
             role: track.role,
-            location: options.location,
-            mediaPts: options.mediaPts,
+            location: index2.location,
+            mediaPts: index2.mediaPts,
             timestampRounding: options.timestampRounding,
             maxObjects: options.maxObjects,
             maxBytes: options.maxBytes,
@@ -21176,7 +25107,7 @@ var PlayaPlayer = (() => {
   // ../../node_modules/.pnpm/fast-json-patch@3.1.1/node_modules/fast-json-patch/module/duplex.mjs
   var duplex_exports = {};
   __export(duplex_exports, {
-    compare: () => compare,
+    compare: () => compare2,
     generate: () => generate,
     observe: () => observe,
     unobserve: () => unobserve
@@ -21334,7 +25265,7 @@ var PlayaPlayer = (() => {
       }
     }
   }
-  function compare(tree1, tree2, invertible) {
+  function compare2(tree1, tree2, invertible) {
     if (invertible === void 0) {
       invertible = false;
     }
@@ -22345,7 +26276,8 @@ var PlayaPlayer = (() => {
   function mergeTimelineEntries(state, newEntries) {
     return {
       ...state,
-      entries: mergeMediaTimeline(state.entries, newEntries)
+      // MSF-02 §7.1.1: history and live delivery can race; lookups require time order.
+      entries: mergeMediaTimeline(state.entries, newEntries).sort((a, b) => a.mediaPts - b.mediaPts || a.location[0] - b.location[0] || a.location[1] - b.location[1])
     };
   }
   function findSeekTarget(state, timeMs) {
@@ -22373,6 +26305,21 @@ var PlayaPlayer = (() => {
   }
   function timelineCovers(state, name, namespace) {
     return state.coverage === void 0 ? state.depends.includes(name) : namespace !== void 0 && state.coverage.some((t) => t.name === name && sameNamespaceFields(t.namespace, namespace));
+  }
+  function pickTimeline(catalog, name, namespace, defaultNamespace, allow) {
+    let picked, width = Infinity;
+    for (const track of catalog.tracks) {
+      if (track.packaging !== "mediatimeline" || allow?.(track) === false)
+        continue;
+      const declaringNamespace = namespaceFieldsOf(track) ?? defaultNamespace;
+      const identities = catalog.msfDraft === "draft-02" ? resolveTrackDependencies(track, catalog.tracks, catalog).map((t) => JSON.stringify([namespaceFieldsOf(t) ?? defaultNamespace, t.name])) : (track.depends ?? []).map((dependency) => JSON.stringify([declaringNamespace, dependency]));
+      const coverage = new Set(identities);
+      if (coverage.has(JSON.stringify([namespace, name])) && coverage.size < width) {
+        picked = track;
+        width = coverage.size;
+      }
+    }
+    return picked;
   }
 
   // ../player/dist/seek-fetch-pages.js
@@ -22404,7 +26351,7 @@ var PlayaPlayer = (() => {
     check(cut.objectId, max);
     return before2(cut.groupId, cut.objectId);
   }
-  function compare2(a, b) {
+  function compare3(a, b) {
     if (a.groupId !== b.groupId)
       return a.groupId < b.groupId ? -1 : 1;
     if (a.kind === "after-group")
@@ -22414,7 +26361,7 @@ var PlayaPlayer = (() => {
     return a.objectId === b.objectId ? 0 : a.objectId < b.objectId ? -1 : 1;
   }
   function compareLocations(a, b) {
-    return compare2(before2(a.groupId, a.objectId), before2(b.groupId, b.objectId));
+    return compare3(before2(a.groupId, a.objectId), before2(b.groupId, b.objectId));
   }
   function seekCutAfterLocation(draft, head) {
     const max = maximum(draft), { groupId, objectId } = head;
@@ -22432,7 +26379,7 @@ var PlayaPlayer = (() => {
     return object === 0n ? afterGroup(group, max) : before2(group, object);
   }
   function advanceSeekFetchCut(draft, previous, response) {
-    const cut = seekFetchResponseCut(draft, response), order = compare2(cut, normalize(draft, previous));
+    const cut = seekFetchResponseCut(draft, response), order = compare3(cut, normalize(draft, previous));
     if (order < 0)
       throw new RangeError("FETCH response cut precedes the current cut");
     if (typeof response.endOfTrack !== "boolean")
@@ -22486,7 +26433,7 @@ var PlayaPlayer = (() => {
     if (!tip)
       return { kind: "wait-for-index", reason: "no-index" };
     const prior = options.lastNonProgress;
-    const stalled = prior?.trackName === options.trackName && compare2(normalize(draft, prior.cut), cut) === 0 ? prior : void 0;
+    const stalled = prior?.trackName === options.trackName && compare3(normalize(draft, prior.cut), cut) === 0 ? prior : void 0;
     if (stalled) {
       check(stalled.publishedThrough.groupId, maximum(draft));
       check(stalled.publishedThrough.objectId, maximum(draft));
@@ -22495,14 +26442,14 @@ var PlayaPlayer = (() => {
     }
     let anchor;
     for (const item of entries) {
-      if (compare2(before2(item.groupId, item.objectId), cut) <= 0)
+      if (compare3(before2(item.groupId, item.objectId), cut) <= 0)
         anchor = item;
       else
         break;
     }
     if (!anchor)
       return { kind: "wait-for-index", reason: "cursor-not-indexed" };
-    const tipOrder = compare2(cut, before2(tip.groupId, tip.objectId));
+    const tipOrder = compare3(cut, before2(tip.groupId, tip.objectId));
     if (tipOrder > 0)
       return { kind: "wait-for-index", reason: "index-behind-cursor" };
     const proof = { trackName: options.trackName, cut, publishedThrough: { groupId: tip.groupId, objectId: tip.objectId } };
@@ -22522,7 +26469,7 @@ var PlayaPlayer = (() => {
     const previousEnd = stalled?.requestedThrough ? normalize(draft, stalled.requestedThrough) : void 0;
     const candidates = entries.filter((item) => {
       const at = before2(item.groupId, item.objectId);
-      return compare2(at, cut) > 0 && (!previousEnd || compare2(at, previousEnd) > 0);
+      return compare3(at, cut) > 0 && (!previousEnd || compare3(at, previousEnd) > 0);
     });
     if (!candidates.length)
       return { kind: "wait-for-index", reason: "no-new-indexed-range" };
@@ -22538,7 +26485,7 @@ var PlayaPlayer = (() => {
     if (preparingGroup !== void 0 && boundary.groupId > preparingGroup) {
       const higher = entries.find((item) => item.groupId > preparingGroup);
       const through2 = seekCutAfterLocation(draft, higher);
-      if (compare2(through2, cut) <= 0 || previousEnd && compare2(through2, previousEnd) <= 0) {
+      if (compare3(through2, cut) <= 0 || previousEnd && compare3(through2, previousEnd) <= 0) {
         return { kind: "wait-for-index", reason: "no-new-indexed-range" };
       }
       return {
@@ -23312,7 +27259,7 @@ var PlayaPlayer = (() => {
       liveTrackProperties: copyProperties(boundary.liveTrackProperties)
     });
   }
-  var compare3 = (a, b) => a.groupId === b.groupId ? a.objectId === b.objectId ? 0 : a.objectId < b.objectId ? -1 : 1 : a.groupId < b.groupId ? -1 : 1;
+  var compare4 = (a, b) => a.groupId === b.groupId ? a.objectId === b.objectId ? 0 : a.objectId < b.objectId ? -1 : 1 : a.groupId < b.groupId ? -1 : 1;
   var location2 = (object) => ({ groupId: BigInt(object.groupId), objectId: BigInt(object.objectId) });
   var aborted2 = () => Object.assign(new Error("Seek live bridge retired"), { name: "AbortError" });
   var SeekLiveBridge = class {
@@ -23374,14 +27321,14 @@ var PlayaPlayer = (() => {
         ...options.capture ? { capture: (object) => options.capture(this.datagramInputs?.get(object) ?? object) } : {},
         onDiscard: options.onDiscard,
         consumePrefix: async (object, input, current) => {
-          if (compare3(location2(object), this.startLocation) < 0) {
+          if (compare4(location2(object), this.startLocation) < 0) {
             await this.discard(input);
             return;
           }
           await options.consumePrefix(object, input, current);
         },
         consumeLive: async (object, input, current) => {
-          if (!this.boundary || compare3(location2(object), this.boundary.head) <= 0) {
+          if (!this.boundary || compare4(location2(object), this.boundary.head) <= 0) {
             await this.discard(input);
             return;
           }
@@ -23580,7 +27527,7 @@ var PlayaPlayer = (() => {
       }
       if (initial && this.options.newest)
         this.startLocation = { groupId: initial.groupId, objectId: 0n };
-      if (!initial || compare3(initial, this.startLocation) < 0) {
+      if (!initial || compare4(initial, this.startLocation) < 0) {
         this.defer();
         return;
       }
@@ -23632,7 +27579,7 @@ var PlayaPlayer = (() => {
     }
     captureLiveReceipt(event) {
       const boundary = this.boundary, receipts = this.liveReceipts;
-      if (!boundary || !receipts || this.acceptedLiveSubscription !== boundary.subscription || event.origin !== "subgroup" && event.origin !== "datagram" || event.objectStatus !== 0n || event.trackAlias !== boundary.subscription.trackAlias || compare3(event, boundary.head) <= 0)
+      if (!boundary || !receipts || this.acceptedLiveSubscription !== boundary.subscription || event.origin !== "subgroup" && event.origin !== "datagram" || event.objectStatus !== 0n || event.trackAlias !== boundary.subscription.trackAlias || compare4(event, boundary.head) <= 0)
         return;
       const captured = this.options.liveObservation?.capture(event);
       if (captured !== void 0 && this.liveReceipts === receipts && this.boundary === boundary && this.acceptedLiveSubscription === boundary.subscription)
@@ -24235,3154 +28182,6 @@ var PlayaPlayer = (() => {
       return Object.freeze({ sampleIndex: index2, headers, chunk });
     }));
   }
-
-  // ../playback/dist/jitter-buffer.js
-  function compare4(a, b) {
-    if (a.groupId < b.groupId)
-      return -1;
-    if (a.groupId > b.groupId)
-      return 1;
-    if (a.objectId < b.objectId)
-      return -1;
-    if (a.objectId > b.objectId)
-      return 1;
-    return 0;
-  }
-  var JitterBuffer = class {
-    heap = [];
-    maxDepth;
-    constructor(maxDepth) {
-      this.maxDepth = maxDepth;
-    }
-    /** Number of objects currently buffered. */
-    get size() {
-      return this.heap.length;
-    }
-    /**
-     * Insert an object into the buffer.
-     * @returns true if accepted, false if buffer is full.
-     */
-    insert(obj) {
-      if (this.heap.length >= this.maxDepth)
-        return false;
-      this.heap.push(obj);
-      this.bubbleUp(this.heap.length - 1);
-      return true;
-    }
-    /**
-     * Peek at the minimum object without removing it.
-     */
-    peek() {
-      return this.heap[0];
-    }
-    /**
-     * Remove and return the minimum object.
-     */
-    extract() {
-      if (this.heap.length === 0)
-        return void 0;
-      const min = this.heap[0];
-      const last = this.heap.pop();
-      if (this.heap.length > 0) {
-        this.heap[0] = last;
-        this.sinkDown(0);
-      }
-      return min;
-    }
-    /**
-     * Check if the object at (groupId, objectId) is the minimum in the buffer.
-     */
-    hasContiguous(groupId, objectId) {
-      if (this.heap.length === 0)
-        return false;
-      const top = this.heap[0];
-      return top.groupId === groupId && top.objectId === objectId;
-    }
-    /**
-     * Remove and return all objects for a given group, in sorted order.
-     */
-    drainGroup(groupId) {
-      const result = [];
-      const remaining = [];
-      for (const obj of this.heap) {
-        if (obj.groupId === groupId) {
-          result.push(obj);
-        } else {
-          remaining.push(obj);
-        }
-      }
-      result.sort(compare4);
-      this.heap.length = 0;
-      for (const obj of remaining) {
-        this.heap.push(obj);
-      }
-      this.rebuild();
-      return result;
-    }
-    /**
-     * Remove all objects with groupId less than the given threshold.
-     * @returns Number of objects removed.
-     */
-    discardBefore(groupId) {
-      const remaining = [];
-      let removed = 0;
-      for (const obj of this.heap) {
-        if (obj.groupId < groupId) {
-          removed++;
-        } else {
-          remaining.push(obj);
-        }
-      }
-      this.heap.length = 0;
-      for (const obj of remaining) {
-        this.heap.push(obj);
-      }
-      this.rebuild();
-      return removed;
-    }
-    /**
-     * Evict the least-important object from the buffer.
-     *
-     * Finds the data object with the highest publisherPriority number
-     * (= lowest importance per §7: "lower priority number indicates higher
-     * priority"). Tiebreaker: oldest group (lowest groupId).
-     *
-     * Gap objects and objects with undefined priority are not evictable.
-     *
-     * @returns The evicted object, or undefined if no candidate exists.
-     * @see draft-ietf-moq-transport-16 §7 (Priority-based dropping)
-     */
-    evictLowestImportance() {
-      if (this.heap.length === 0)
-        return void 0;
-      let worstIdx = -1;
-      let worstPriority = -1;
-      let worstGroupId = -1n;
-      for (let i = 0; i < this.heap.length; i++) {
-        const obj = this.heap[i];
-        if (obj.kind !== "data" || obj.publisherPriority === void 0)
-          continue;
-        const p = obj.publisherPriority;
-        if (p > worstPriority || p === worstPriority && obj.groupId < worstGroupId) {
-          worstIdx = i;
-          worstPriority = p;
-          worstGroupId = obj.groupId;
-        }
-      }
-      if (worstIdx === -1)
-        return void 0;
-      const evicted = this.heap[worstIdx];
-      const last = this.heap.pop();
-      if (worstIdx < this.heap.length) {
-        this.heap[worstIdx] = last;
-        this.rebuild();
-      }
-      return evicted;
-    }
-    /**
-     * Clear all buffered objects.
-     */
-    clear() {
-      this.heap.length = 0;
-    }
-    // ─── Heap internals ─────────────────────────────────────────────
-    bubbleUp(index2) {
-      while (index2 > 0) {
-        const parentIdx = index2 - 1 >> 1;
-        if (compare4(this.heap[index2], this.heap[parentIdx]) >= 0)
-          break;
-        this.swap(index2, parentIdx);
-        index2 = parentIdx;
-      }
-    }
-    sinkDown(index2) {
-      const length = this.heap.length;
-      while (true) {
-        let smallest = index2;
-        const left = 2 * index2 + 1;
-        const right = 2 * index2 + 2;
-        if (left < length && compare4(this.heap[left], this.heap[smallest]) < 0) {
-          smallest = left;
-        }
-        if (right < length && compare4(this.heap[right], this.heap[smallest]) < 0) {
-          smallest = right;
-        }
-        if (smallest === index2)
-          break;
-        this.swap(index2, smallest);
-        index2 = smallest;
-      }
-    }
-    swap(i, j) {
-      const tmp = this.heap[i];
-      this.heap[i] = this.heap[j];
-      this.heap[j] = tmp;
-    }
-    /** Rebuild the heap from an unordered array (O(n)). */
-    rebuild() {
-      for (let i = (this.heap.length >> 1) - 1; i >= 0; i--) {
-        this.sinkDown(i);
-      }
-    }
-  };
-
-  // ../playback/dist/gap-detector.js
-  var GapAction = {
-    /** Continue waiting for the missing group. */
-    WAIT: "wait",
-    /** Skip forward to the next available group with a keyframe. */
-    SKIP_FORWARD: "skip_forward",
-    /** Track has ended. */
-    TRACK_ENDED: "track_ended"
-  };
-  var GapDetector = class {
-    _gapTimeoutUs;
-    clock;
-    /** Set of group IDs explicitly terminated via END_OF_GROUP. */
-    endedGroups = /* @__PURE__ */ new Set();
-    /** Whether END_OF_TRACK has been received. */
-    trackEnded = false;
-    /** Earliest observation time for each group. */
-    groupFirstSeenUs = /* @__PURE__ */ new Map();
-    constructor(config) {
-      this._gapTimeoutUs = config.gapTimeoutUs;
-      this.clock = config.clock;
-    }
-    /** Current gap timeout in microseconds. Mutable for adaptive tolerance. */
-    get gapTimeoutUs() {
-      return this._gapTimeoutUs;
-    }
-    set gapTimeoutUs(value) {
-      this._gapTimeoutUs = value;
-    }
-    /**
-     * Notify that an object has been received for a group.
-     * Records the observation time for timeout calculations.
-     */
-    observeGroup(groupId) {
-      if (!this.groupFirstSeenUs.has(groupId)) {
-        this.groupFirstSeenUs.set(groupId, this.clock.now());
-      }
-    }
-    /**
-     * Notify that an END_OF_GROUP status was received.
-     * @see draft-ietf-moq-transport-16 §10.2.1.1 — ObjectStatus 0x3
-     */
-    observeEndOfGroup(groupId) {
-      this.endedGroups.add(groupId);
-    }
-    /**
-     * Notify that an END_OF_TRACK status was received.
-     * @see draft-ietf-moq-transport-16 §10.2.1.1 — ObjectStatus 0x4
-     */
-    observeEndOfTrack() {
-      this.trackEnded = true;
-    }
-    /** Whether the track has ended. */
-    get isTrackEnded() {
-      return this.trackEnded;
-    }
-    /** Reset all state — used when resuming after pause on a live stream. */
-    reset() {
-      this.endedGroups.clear();
-      this.trackEnded = false;
-      this.groupFirstSeenUs.clear();
-    }
-    /**
-     * Evaluate the current gap state.
-     *
-     * @param lastConsumedGroupId The last group fully consumed by the decoder
-     * @param availableGroupIds Groups currently buffered (sorted ascending)
-     * @returns Decision: WAIT, SKIP_FORWARD, or TRACK_ENDED
-     */
-    evaluate(lastConsumedGroupId, availableGroupIds) {
-      if (this.trackEnded && availableGroupIds.length === 0) {
-        return { action: GapAction.TRACK_ENDED };
-      }
-      if (availableGroupIds.length === 0) {
-        return { action: GapAction.WAIT };
-      }
-      const nextExpected = lastConsumedGroupId + 1n;
-      const sorted = [...availableGroupIds].sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
-      const firstAvailable = sorted[0];
-      if (firstAvailable <= nextExpected) {
-        return { action: GapAction.WAIT };
-      }
-      let allEnded = true;
-      for (let g = nextExpected; g < firstAvailable; g++) {
-        if (!this.endedGroups.has(g)) {
-          allEnded = false;
-          break;
-        }
-      }
-      if (allEnded) {
-        return { action: GapAction.SKIP_FORWARD, targetGroupId: firstAvailable };
-      }
-      const now = this.clock.now();
-      const firstSeenAt = this.groupFirstSeenUs.get(firstAvailable);
-      if (firstSeenAt !== void 0) {
-        const elapsed = now - firstSeenAt;
-        if (elapsed >= this.gapTimeoutUs) {
-          return { action: GapAction.SKIP_FORWARD, targetGroupId: firstAvailable };
-        }
-      }
-      return { action: GapAction.WAIT };
-    }
-    hasObservedGroup(groupId) {
-      return this.groupFirstSeenUs.has(groupId);
-    }
-  };
-
-  // ../playback/dist/decoder-state.js
-  var DecoderState = {
-    /** Not yet configured. */
-    IDLE: "idle",
-    /** Configured but waiting for a keyframe. */
-    NEEDS_KEYFRAME: "needs_keyframe",
-    /** Actively decoding. */
-    DECODING: "decoding",
-    /** Track ended. */
-    ENDED: "ended"
-  };
-  var DecoderStateMachine = class {
-    _state = DecoderState.IDLE;
-    _mediaType;
-    lastConfig = null;
-    constructor(mediaType) {
-      this._mediaType = mediaType;
-    }
-    get state() {
-      return this._state;
-    }
-    get mediaType() {
-      return this._mediaType;
-    }
-    /**
-     * Provide codec configuration.
-     *
-     * If the config is identical to the last one, skip reconfiguration
-     * (stay in current state). This avoids resetting to NEEDS_KEYFRAME
-     * on every group boundary when the server sends videoConfig on
-     * every group's first object with unchanged codec parameters.
-     *
-     * Transitions IDLE/DECODING → NEEDS_KEYFRAME (video) or DECODING (audio)
-     * only when the config actually changes.
-     */
-    configure(config) {
-      if (this.lastConfig !== null && this.configEquals(this.lastConfig, config)) {
-        return { action: "skip", reason: "config unchanged" };
-      }
-      this.lastConfig = config;
-      if (this._mediaType === "audio") {
-        this._state = DecoderState.DECODING;
-      } else {
-        this._state = DecoderState.NEEDS_KEYFRAME;
-      }
-      return { action: "configure", config };
-    }
-    /** Byte-level config comparison. */
-    configEquals(a, b) {
-      if (a.length !== b.length)
-        return false;
-      for (let i = 0; i < a.length; i++) {
-        if (a[i] !== b[i])
-          return false;
-      }
-      return true;
-    }
-    /**
-     * Process a video chunk.
-     * @see draft-ietf-moq-loc-01 §2.3.2.2 (VideoFrameMarking)
-     */
-    processVideoChunk(chunk, marking) {
-      if (this._state === DecoderState.IDLE || this._state === DecoderState.ENDED) {
-        return { action: "skip", reason: `decoder is ${this._state}` };
-      }
-      if (this._state === DecoderState.NEEDS_KEYFRAME) {
-        const isKeyframe = marking?.independent === true;
-        if (!isKeyframe) {
-          return { action: "skip", reason: "waiting for keyframe" };
-        }
-        this._state = DecoderState.DECODING;
-        return { action: "decode", chunk };
-      }
-      return { action: "decode", chunk };
-    }
-    /**
-     * Process an audio chunk. Audio codecs (Opus, AAC-LC) produce
-     * independently decodable frames — no keyframe gating needed.
-     */
-    processAudioChunk(chunk) {
-      if (this._state === DecoderState.IDLE || this._state === DecoderState.ENDED) {
-        return { action: "skip", reason: `decoder is ${this._state}` };
-      }
-      this._state = DecoderState.DECODING;
-      return { action: "decode", chunk };
-    }
-    /**
-     * Signal a gap — decoder needs to wait for next keyframe (video only).
-     * Audio: stays in DECODING since all chunks are independently decodable.
-     */
-    notifyGap() {
-      if (this._mediaType === "audio") {
-        return { action: "reset", reason: "gap detected (audio will resume immediately)" };
-      }
-      this._state = DecoderState.NEEDS_KEYFRAME;
-      return { action: "reset", reason: "gap detected" };
-    }
-    /** Start a different track without reconfiguring identical codec bytes. */
-    notifyTrackSwitch() {
-      this._state = this.lastConfig === null ? DecoderState.IDLE : this._mediaType === "audio" ? DecoderState.DECODING : DecoderState.NEEDS_KEYFRAME;
-      return { action: "reset", reason: "track changed" };
-    }
-    /**
-     * Signal track ended.
-     * @see draft-ietf-moq-transport-16 §10.2.1.1
-     */
-    notifyTrackEnded() {
-      this._state = DecoderState.ENDED;
-      return { action: "flush" };
-    }
-  };
-
-  // ../playback/dist/sync.js
-  var DEFAULT_DROP_THRESHOLD_US = 5e5;
-  var DEFAULT_WALL_CLOCK = { now: () => Date.now() * 1e3 };
-  var SyncController = class {
-    _driftThresholdUs;
-    dropThresholdUs;
-    clock;
-    /** Local clock time when audio reference was set. */
-    localBaselineUs;
-    referenceRevision = 0;
-    /** CaptureTimestamp of the audio reference sample. */
-    captureBaselineUs;
-    /** Accumulated drift measurement. */
-    _currentDriftUs = 0;
-    /**
-     * Video join offset — shifts video render times forward during live join.
-     *
-     * When joining a live stream, video starts from the GOP boundary
-     * (which has an older CaptureTimestamp than the current audio).
-     * This offset shifts video render times forward so the first frames
-     * render in the future instead of the past, preventing startup stutter.
-     *
-     * Snaps to zero when the video timeline catches up to the audio live edge.
-     * Audio render times are unaffected.
-     */
-    _videoJoinOffsetUs = 0;
-    // ── Capture-age diagnostics ─────────────────────────────────────────
-    wallClock;
-    _captureTimestampAgeUs = null;
-    /** Latest age per timestamp source whose latest observation was measurable,
-     *  in measurement order (the last entry is the most recent). */
-    _captureTimestampAgeBySource = /* @__PURE__ */ new Map();
-    constructor(config) {
-      this._driftThresholdUs = config.driftThresholdUs;
-      this.dropThresholdUs = config.dropThresholdUs ?? DEFAULT_DROP_THRESHOLD_US;
-      this.clock = config.clock;
-      this.wallClock = config.wallClock ?? DEFAULT_WALL_CLOCK;
-    }
-    /** Whether a sync reference has been established. */
-    get hasReference() {
-      return this.localBaselineUs !== void 0;
-    }
-    /** Current drift magnitude in microseconds. */
-    get currentDriftUs() {
-      return this._currentDriftUs;
-    }
-    /** Current drift threshold in microseconds. Mutable for adaptive tolerance. */
-    get driftThresholdUs() {
-      return this._driftThresholdUs;
-    }
-    set driftThresholdUs(value) {
-      this._driftThresholdUs = value;
-    }
-    /**
-     * Whether PRESENTATION SCHEDULE drift exceeds the threshold.
-     *
-     * Deliberately has NO live-join suppression. The exact queued schedule
-     * already contains the join offset, so missing that schedule during a join
-     * is a real miss. (The legacy PTS-era metric needed the suppression because
-     * the offset itself showed up as drift; see {@link needsResync}.)
-     */
-    get presentationDriftExceeded() {
-      return Math.abs(this._currentDriftUs) >= this._driftThresholdUs;
-    }
-    /**
-     * @deprecated Threshold check for the legacy {@link reportActualRenderTime}
-     * metric, retaining its live-join suppression. Use
-     * {@link presentationDriftExceeded} with schedule-based measurement.
-     */
-    get needsResync() {
-      if (this._videoJoinOffsetUs > 0)
-        return false;
-      return Math.abs(this._currentDriftUs) >= this._driftThresholdUs;
-    }
-    /**
-     * Legacy numeric alias for captureTimestampAgeUs; 0 also means unavailable.
-     * This uncorrected clock difference is not verified presentation latency.
-     * @see draft-ietf-moq-loc-01 §2.3.1.1
-     */
-    get latencyUs() {
-      return this._captureTimestampAgeUs ?? 0;
-    }
-    /** Latest receiver-wall-clock minus capture timestamp, in microseconds.
-     * Null before a wall-clock observation, after reset, and while no source's
-     * latest observation is measurable (see observeCaptureTimestamp).
-     * May be zero or negative; no sender/receiver clock correction is implied.
-     */
-    get captureTimestampAgeUs() {
-      return this._captureTimestampAgeUs;
-    }
-    /**
-     * Establish sync reference from an audio sample.
-     * Maps captureTimestamp to the current local clock time.
-     * Resets drift measurement.
-     *
-     * @param captureTimestampUs CaptureTimestamp in microseconds
-     */
-    setAudioReference(captureTimestampUs) {
-      const revision = ++this.referenceRevision;
-      const now = this.clock.now();
-      if (revision !== this.referenceRevision)
-        return;
-      this.localBaselineUs = now;
-      this.captureBaselineUs = captureTimestampUs;
-      this._currentDriftUs = 0;
-    }
-    /**
-     * Establish sync reference from a video frame (video-only mode).
-     * No-op if a reference already exists — audio has priority.
-     *
-     * @param captureTimestampUs CaptureTimestamp of the first video frame
-     */
-    setVideoReference(captureTimestampUs) {
-      if (this.hasReference)
-        return;
-      const revision = ++this.referenceRevision;
-      const now = this.clock.now();
-      if (revision !== this.referenceRevision)
-        return;
-      this.localBaselineUs = now;
-      this.captureBaselineUs = captureTimestampUs;
-      this._currentDriftUs = 0;
-    }
-    /** Move the shared reference later by positive finite microseconds, preserving drift.
-     * No-op without a reference or for other amounts. Retire old queued output before resuming. */
-    slipReference(byUs) {
-      if (this.localBaselineUs === void 0 || !Number.isFinite(byUs) || byUs <= 0)
-        return;
-      this.localBaselineUs += byUs;
-    }
-    /** Move the shared reference earlier for audio and video, giving back playout latency.
-     * Positive finite microseconds only; otherwise, or without a reference, a no-op.
-     * Preserves drift; the caller must retire output scheduled on the old timeline. */
-    advanceReference(byUs) {
-      if (this.localBaselineUs === void 0 || !Number.isFinite(byUs) || byUs <= 0)
-        return;
-      this.localBaselineUs -= byUs;
-    }
-    /** Current video join offset in microseconds. 0 = no offset active. */
-    get videoJoinOffsetUs() {
-      return this._videoJoinOffsetUs;
-    }
-    /**
-     * Apply video join re-anchor for live stream join.
-     *
-     * Called when the first video keyframe is decoded after a live join.
-     * Computes an offset that shifts video render times forward so the
-     * first frame renders at `now + cushion` instead of in the past.
-     *
-     * The offset is a constant added to all video render times. It preserves
-     * inter-frame timing (33ms spacing) while shifting the whole timeline.
-     * Snaps to zero when video catches up to the live edge.
-     *
-     * @param firstKeyframeCaptureUs CaptureTimestamp of the first keyframe
-     * @param cushionUs Extra future cushion (default: 16ms ≈ 1 rAF tick)
-     */
-    onVideoJoin(firstKeyframeCaptureUs, cushionUs = 16e3) {
-      if (this.localBaselineUs === void 0 || this.captureBaselineUs === void 0)
-        return;
-      const revision = this.referenceRevision;
-      const naiveRenderTimeUs = this.localBaselineUs + Number(firstKeyframeCaptureUs - this.captureBaselineUs);
-      const nowUs = this.clock.now();
-      if (revision !== this.referenceRevision)
-        return;
-      const gapUs = nowUs + cushionUs - naiveRenderTimeUs;
-      if (gapUs > 0) {
-        this._videoJoinOffsetUs = gapUs;
-      }
-    }
-    /**
-     * Compute render timing for a video frame.
-     *
-     * @param captureTimestampUs CaptureTimestamp in microseconds
-     */
-    computeVideoRenderTime(captureTimestampUs) {
-      const revision = this.referenceRevision;
-      const timing = this.computeRenderTime(captureTimestampUs);
-      if (timing === null)
-        return null;
-      if (this._videoJoinOffsetUs > 0) {
-        const adjustedRenderTimeUs = timing.renderTimeUs + this._videoJoinOffsetUs;
-        const nowUs = this.clock.now();
-        if (revision !== this.referenceRevision)
-          return null;
-        if (timing.renderTimeUs > nowUs) {
-          this._videoJoinOffsetUs = 0;
-          return timing;
-        }
-        const offsetUs = adjustedRenderTimeUs - nowUs;
-        return {
-          renderTimeUs: adjustedRenderTimeUs,
-          offsetUs,
-          shouldDrop: offsetUs < -this.dropThresholdUs
-        };
-      }
-      return timing;
-    }
-    /**
-     * Compute render timing for an audio sample.
-     *
-     * @param captureTimestampUs CaptureTimestamp in microseconds
-     * @param outputDelayUs Downstream delay used only for late admission.
-     * Returned render time and offset stay nominal; callers add the delay once.
-     */
-    computeAudioRenderTime(captureTimestampUs, outputDelayUs = 0) {
-      if (!Number.isFinite(outputDelayUs) || outputDelayUs < 0) {
-        throw new RangeError("Audio output delay must be finite and nonnegative");
-      }
-      return this.computeRenderTime(captureTimestampUs, outputDelayUs);
-    }
-    /**
-     * Record PRESENTATION SCHEDULE drift: did the renderer present the frame
-     * when it was told to?
-     *
-     * `scheduledUs` must be the EXACT timestamp stored with the rendered frame.
-     * It already accounts for the playout cushion actually applied to that
-     * frame, the live-join offset, decode-output recomputation and late-frame
-     * handling — none of which may be recomputed or subtracted later, because an
-     * adaptive cushion can move between enqueue and presentation.
-     *
-     * The schedule is REQUIRED here. Optionality lives at
-     * `FrameRenderedFeedback`, where the pipeline suppresses the whole
-     * measurement/event transaction cleanly: missing evidence is not drift.
-     *
-     * Actual audio/video skew is measured separately as `sync_skew`.
-     */
-    reportPresentationTiming(scheduledUs, actualUs) {
-      this._currentDriftUs = actualUs - scheduledUs;
-    }
-    /**
-     * @deprecated Compares against the UNCUSHIONED PTS-anchored time, so a
-     * stream presenting exactly on its intended schedule reports the whole
-     * playout cushion as drift. Retained as a compatibility path only; use
-     * {@link reportPresentationTiming}.
-     */
-    reportActualRenderTime(captureTimestampUs, actualLocalUs) {
-      if (this.localBaselineUs === void 0 || this.captureBaselineUs === void 0)
-        return;
-      const expectedRenderUs = this.localBaselineUs + Number(captureTimestampUs - this.captureBaselineUs);
-      this._currentDriftUs = actualLocalUs - expectedRenderUs;
-    }
-    // ─── Capture-age diagnostics ──────────────────────────────────────────────
-    /**
-     * Measure uncorrected receiver-wall-clock minus capture timestamp.
-     *
-     * Compares the publisher's wall-clock timestamp to the subscriber's
-     * wall clock, both in Unix epoch microseconds. A media-time timestamp
-     * (LOC-04 with Timescale) has no wall-clock meaning, so latency is
-     * unmeasurable and this returns null.
-     *
-     * @param captureTimestampUs Timestamp in microseconds
-     * @param isWallClock False when the timestamp is media time. Undefined means wall clock.
-     * @returns Signed clock difference in microseconds, or null if unmeasurable.
-     * This does not measure presentation or establish clock synchronization.
-     * @see draft-ietf-moq-loc-01 §2.3.1.1
-     * @see draft-ietf-moq-loc-04 §2.3.1.2
-     */
-    measureLatency(captureTimestampUs, isWallClock) {
-      if (captureTimestampUs === 0n || isWallClock === false)
-        return null;
-      const ageUs = this.wallClock.now() - Number(captureTimestampUs);
-      return Number.isFinite(ageUs) ? ageUs : null;
-    }
-    /**
-     * Record the capture-age diagnostic for a timestamp source.
-     *
-     * @param captureTimestampUs CaptureTimestamp in microseconds (Unix epoch)
-     * @param isWallClock False when the timestamp is media time. Undefined means wall clock.
-     * @param source Media role, or the empty source for legacy two-argument callers.
-     *   An unmeasurable timestamp invalidates only its own source's age, so a
-     *   media-time track cannot null out a wall-clock track's measurement.
-     */
-    observeCaptureTimestamp(captureTimestampUs, isWallClock, source = "") {
-      if (source !== "" && source !== "audio" && source !== "video") {
-        throw new TypeError("Capture timestamp source must be audio, video, or the legacy empty source");
-      }
-      const ageUs = this.measureLatency(captureTimestampUs, isWallClock);
-      const ages = this._captureTimestampAgeBySource;
-      ages.delete(source);
-      if (ageUs !== null)
-        ages.set(source, ageUs);
-      let latest = null;
-      for (const age of ages.values())
-        latest = age;
-      this._captureTimestampAgeUs = latest;
-    }
-    /**
-     * Reset the sync reference (e.g., after a skip-forward).
-     */
-    reset() {
-      this.referenceRevision++;
-      this._captureTimestampAgeUs = null;
-      this._captureTimestampAgeBySource.clear();
-      this.localBaselineUs = void 0;
-      this.captureBaselineUs = void 0;
-      this._currentDriftUs = 0;
-      this._videoJoinOffsetUs = 0;
-    }
-    // ─── Internal ───────────────────────────────────────────────────
-    computeRenderTime(captureTimestampUs, outputDelayUs = 0) {
-      if (this.localBaselineUs === void 0 || this.captureBaselineUs === void 0) {
-        return null;
-      }
-      const revision = this.referenceRevision;
-      const now = this.clock.now();
-      if (revision !== this.referenceRevision)
-        return null;
-      const renderTimeUs = this.localBaselineUs + Number(captureTimestampUs - this.captureBaselineUs);
-      const offsetUs = renderTimeUs - now;
-      const shouldDrop = offsetUs + outputDelayUs < -this.dropThresholdUs;
-      return { renderTimeUs, offsetUs, shouldDrop };
-    }
-  };
-
-  // ../playback/dist/recovery.js
-  var DefaultRecoveryController = class {
-    gapEscalationThreshold;
-    maxDecodeErrors;
-    windowedThreshold;
-    windowedWindowUs;
-    stallThresholdMs;
-    clock;
-    /** Consecutive gap events without a successful decode. */
-    consecutiveGaps = 0;
-    /**
-     * True after reduce_quality fires — gates further escalation until
-     * notifySuccess() confirms the quality reduction helped.
-     */
-    qualityReductionPending = false;
-    /** Number of decode errors seen (for escalation). */
-    decodeErrorCount = 0;
-    /** Timestamps (µs) of recent gap events for windowed escalation. */
-    gapTimestamps = [];
-    constructor(config) {
-      this.gapEscalationThreshold = config?.gapEscalationThreshold ?? 3;
-      this.maxDecodeErrors = config?.maxDecodeErrors ?? 2;
-      this.windowedThreshold = config?.windowedEscalationThreshold ?? 5;
-      this.windowedWindowUs = (config?.windowedEscalationWindowMs ?? 3e4) * 1e3;
-      this.stallThresholdMs = config?.stallThresholdMs ?? 300;
-      this.clock = null;
-    }
-    /**
-     * Attach a clock source for windowed escalation. Without a clock
-     * the windowed path is silently disabled (consecutive-only policy).
-     * Kept as a setter rather than a constructor param so existing
-     * callers that don't need windowed escalation don't break.
-     */
-    setClock(clock) {
-      this.clock = clock;
-    }
-    evaluate(trigger) {
-      switch (trigger.type) {
-        case "gap":
-          return this.handleGap();
-        case "stall":
-          return this.handleStall(trigger.durationMs);
-        case "buffer_overflow":
-          return this.escalateOrSkip("jitter buffer overflow");
-        case "too_far_behind":
-          return this.escalateOrSkip("server reported TOO_FAR_BEHIND");
-        case "delivery_timeout":
-          return { type: "resubscribe" };
-        case "decode_error":
-          return this.handleDecodeError(trigger.message);
-      }
-    }
-    /**
-     * Signal that a frame was successfully decoded/rendered.
-     *
-     * Resets the consecutive gap counter and re-arms quality escalation.
-     * This closes the feedback loop: gaps → reduce_quality → better frames
-     * arrive → notifySuccess → ready for next escalation if needed.
-     */
-    notifySuccess() {
-      this.consecutiveGaps = 0;
-      this.qualityReductionPending = false;
-    }
-    /** Reset all state — e.g., after pause→resume. */
-    reset() {
-      this.consecutiveGaps = 0;
-      this.qualityReductionPending = false;
-      this.decodeErrorCount = 0;
-      this.gapTimestamps.length = 0;
-    }
-    // ─── Internal ───────────────────────────────────────────────────
-    /**
-     * Request quality reduction, gated by the pending flag.
-     * If a reduce_quality is already pending (waiting for notifySuccess),
-     * return skip_forward instead to prevent spam.
-     */
-    escalateOrSkip(reason) {
-      if (this.qualityReductionPending) {
-        return { type: "skip_forward" };
-      }
-      this.qualityReductionPending = true;
-      return { type: "reduce_quality", reason };
-    }
-    handleGap() {
-      this.consecutiveGaps++;
-      if (this.consecutiveGaps >= this.gapEscalationThreshold) {
-        this.consecutiveGaps = 0;
-        this.gapTimestamps.length = 0;
-        return this.escalateOrSkip("repeated gaps detected");
-      }
-      if (this.clock) {
-        const now = this.clock.now();
-        this.gapTimestamps.push(now);
-        const cutoff = now - this.windowedWindowUs;
-        while (this.gapTimestamps.length > 0 && this.gapTimestamps[0] < cutoff) {
-          this.gapTimestamps.shift();
-        }
-        if (this.gapTimestamps.length >= this.windowedThreshold) {
-          this.gapTimestamps.length = 0;
-          this.consecutiveGaps = 0;
-          return this.escalateOrSkip("repeated stalls within window");
-        }
-      }
-      return { type: "skip_forward" };
-    }
-    /**
-     * Relay signals overload via PUBLISH_DONE/TOO_FAR_BEHIND (§9.13);
-     * network bottlenecks produce no server signal, so the player must
-     * self-detect via stall rate.
-     */
-    handleStall(durationMs) {
-      if (durationMs < this.stallThresholdMs) {
-        return { type: "skip_forward" };
-      }
-      if (this.clock) {
-        const now = this.clock.now();
-        this.gapTimestamps.push(now);
-        const cutoff = now - this.windowedWindowUs;
-        while (this.gapTimestamps.length > 0 && this.gapTimestamps[0] < cutoff) {
-          this.gapTimestamps.shift();
-        }
-        if (this.gapTimestamps.length >= this.windowedThreshold) {
-          this.gapTimestamps.length = 0;
-          return this.escalateOrSkip("sustained stalls within window");
-        }
-      }
-      return { type: "skip_forward" };
-    }
-    handleDecodeError(message) {
-      this.decodeErrorCount++;
-      if (this.decodeErrorCount >= this.maxDecodeErrors) {
-        return { type: "terminate", reason: `repeated decode error: ${message}` };
-      }
-      return { type: "resubscribe" };
-    }
-  };
-
-  // ../playback/dist/adaptive-tolerance.js
-  var RecoveryPhase = {
-    /** Baseline — no active jitter issues. */
-    Normal: "normal",
-    /** Gap detected, observing whether transient or persistent. */
-    Monitoring: "monitoring",
-    /** Persistent gap — waiting with extended timeout before skipping. */
-    ExtendedWait: "extended_wait"
-  };
-  var DEFAULT_TOLERANCE_CONFIG = {
-    emaAlpha: 0.125,
-    // 1/8 — RFC 6298 gain
-    varianceAlpha: 0.25,
-    // 1/4 — RFC 6298 gain
-    slidingWindowSize: 128,
-    // ~4s at 30fps
-    jitterMultiplier: 4,
-    // μ + 4σ ≈ 99.99% of Gaussian
-    minGapTimeoutMs: 50,
-    // floor: ~1.5 video frames
-    maxGapTimeoutMs: 2e3,
-    // ceiling
-    minDriftThresholdMs: 80,
-    driftThresholdMultiplier: 3,
-    stallIncrementMs: 33,
-    // 1 video frame interval
-    maxStallIncrements: 3,
-    // max 3 × 33ms = ~100ms added
-    monitorWindowMs: 500,
-    // observe before escalating
-    monitorCleanFrames: 60,
-    // 1s at 60fps tick rate
-    monitorCleanDurationMs: 1e3,
-    maxExtendedWaitMs: 2e3,
-    skipFrequencyThreshold: 3,
-    // 3 skips in window → quality reduce
-    skipFrequencyWindowMs: 3e4,
-    decayMinCleanFrames: 120,
-    // 2s at 60fps
-    decayMinCleanDurationMs: 2e3,
-    decayFactor: 0.9
-    // 10% reduction per decay step
-  };
-  var TICK_NO_SKIP = { shouldSkip: false };
-  var TICK_SKIP = { shouldSkip: true };
-  var SlidingMax = class {
-    buf;
-    deq;
-    capacity;
-    writePos = 0;
-    count = 0;
-    dHead = 0;
-    dTail = 0;
-    constructor(capacity) {
-      this.capacity = capacity;
-      this.buf = new Float64Array(capacity);
-      this.deq = new Uint32Array(capacity);
-    }
-    push(value) {
-      const cap = this.capacity;
-      const wIdx = this.writePos % cap;
-      if (this.count === cap && this.dHead !== this.dTail && this.deq[this.dHead % cap] === wIdx) {
-        this.dHead++;
-      }
-      while (this.dHead !== this.dTail && this.buf[this.deq[(this.dTail - 1) % cap] % cap] <= value) {
-        this.dTail--;
-      }
-      this.deq[this.dTail % cap] = wIdx;
-      this.dTail++;
-      this.buf[wIdx] = value;
-      this.writePos++;
-      if (this.count < cap)
-        this.count++;
-    }
-    get max() {
-      if (this.dHead === this.dTail)
-        return 0;
-      return this.buf[this.deq[this.dHead % this.capacity] % this.capacity];
-    }
-    reset() {
-      this.writePos = 0;
-      this.count = 0;
-      this.dHead = 0;
-      this.dTail = 0;
-    }
-  };
-  var AdaptiveToleranceController = class {
-    cfg;
-    // ── Jitter estimation ──
-    _jitterEma = 0;
-    _jitterVar = 0;
-    _lastTransitMs = 0;
-    _hasLastTransit = false;
-    _hasMeasuredJitter = false;
-    _slidingMax;
-    // ── Phase state ──
-    _phase = RecoveryPhase.Normal;
-    _phaseEnteredMs = 0;
-    _monitorGapCount = 0;
-    _stallCount = 0;
-    _stallEscalationMs = 0;
-    // ── Skip frequency tracking ──
-    _skipTimestamps = [];
-    // ── Clean streak tracking (for monitoring exit + decay) ──
-    _cleanFrameCount = 0;
-    _cleanStreakStartMs = 0;
-    // ── Quality reduction ──
-    _shouldReduceQuality = false;
-    // ── Protocol signals ──
-    _deliveryTimeoutMs = 0;
-    // ── Capture timestamp jitter (for drift threshold) ──
-    _lastCaptureUs = 0;
-    _hasCaptureRef = false;
-    _captureJitterEma = 0;
-    constructor(config) {
-      this.cfg = config;
-      this._slidingMax = new SlidingMax(config.slidingWindowSize);
-    }
-    // ─── Read-only state ──────────────────────────────────────────
-    /** Whether a transit difference has been measured since the last reset. */
-    get hasMeasuredJitter() {
-      return this._hasMeasuredJitter;
-    }
-    get phase() {
-      return this._phase;
-    }
-    get jitterEmaMs() {
-      return this._jitterEma;
-    }
-    get jitterVarMs() {
-      return this._jitterVar;
-    }
-    get slidingMaxMs() {
-      return this._slidingMax.max;
-    }
-    get stallCount() {
-      return this._stallCount;
-    }
-    get shouldReduceQuality() {
-      return this._shouldReduceQuality;
-    }
-    /**
-     * Auto-calibrated gap timeout in milliseconds.
-     *
-     * baseline = max(minGap, EMA + K × variance, slidingMax)
-     * effective = min(baseline + stallEscalation, maxGap, deliveryTimeout)
-     */
-    get effectiveGapTimeoutMs() {
-      const adaptive = Math.max(this.cfg.minGapTimeoutMs, this._jitterEma + this.cfg.jitterMultiplier * this._jitterVar, this._slidingMax.max);
-      const withStall = adaptive + this._stallEscalationMs;
-      let capped = Math.min(withStall, this.cfg.maxGapTimeoutMs);
-      if (this._deliveryTimeoutMs > 0) {
-        capped = Math.min(capped, this._deliveryTimeoutMs);
-      }
-      return capped;
-    }
-    /**
-     * Auto-calibrated drift threshold in milliseconds.
-     *
-     * Based on observed CaptureTimestamp interarrival jitter.
-     */
-    get effectiveDriftThresholdMs() {
-      if (!this._hasCaptureRef || this._captureJitterEma === 0) {
-        return this.cfg.minDriftThresholdMs;
-      }
-      return Math.max(this.cfg.minDriftThresholdMs, this._captureJitterEma * this.cfg.driftThresholdMultiplier);
-    }
-    // ─── Events IN ────────────────────────────────────────────────
-    /**
-     * Notify that a frame arrived.
-     *
-     * @param nowMs Current time in milliseconds
-     * @param captureUs CaptureTimestamp in microseconds
-     * @param arrivalMs Arrival time in milliseconds
-     */
-    onFrameArrived(nowMs, captureUs, arrivalMs) {
-      const transitMs = arrivalMs - captureUs * 1e-3;
-      if (this._hasLastTransit) {
-        const d = transitMs - this._lastTransitMs;
-        const absD = d < 0 ? -d : d;
-        this._hasMeasuredJitter = true;
-        const emaErr = absD - this._jitterEma;
-        this._jitterEma += this.cfg.emaAlpha * emaErr;
-        this._jitterVar += this.cfg.varianceAlpha * (absD - this._jitterVar);
-        this._slidingMax.push(absD);
-      }
-      this._lastTransitMs = transitMs;
-      this._hasLastTransit = true;
-      if (this._hasCaptureRef) {
-        const captureIntervalUs = captureUs - this._lastCaptureUs;
-        const captureJitterMs = Math.abs(captureIntervalUs) * 1e-3;
-        if (this._captureJitterEma === 0) {
-          this._captureJitterEma = captureJitterMs;
-        } else {
-          this._captureJitterEma += this.cfg.emaAlpha * (captureJitterMs - this._captureJitterEma);
-        }
-      }
-      this._lastCaptureUs = captureUs;
-      this._hasCaptureRef = true;
-      this._cleanFrameCount++;
-      if (this._cleanFrameCount === 1) {
-        this._cleanStreakStartMs = nowMs;
-      }
-    }
-    /**
-     * Notify that a gap was detected.
-     *
-     * @param nowMs Current time in milliseconds
-     * @param groupId The group ID where the gap was detected
-     */
-    onGapDetected(nowMs, _groupId) {
-      this._cleanFrameCount = 0;
-      switch (this._phase) {
-        case RecoveryPhase.Normal:
-          this._phase = RecoveryPhase.Monitoring;
-          this._phaseEnteredMs = nowMs;
-          this._monitorGapCount = 1;
-          break;
-        case RecoveryPhase.Monitoring:
-          this._monitorGapCount++;
-          if (this._monitorGapCount >= 2 && nowMs - this._phaseEnteredMs <= this.cfg.monitorWindowMs) {
-            this._phase = RecoveryPhase.ExtendedWait;
-            this._phaseEnteredMs = nowMs;
-          }
-          break;
-        case RecoveryPhase.ExtendedWait:
-          break;
-      }
-    }
-    /**
-     * Periodic tick — evaluate phase transitions and decay.
-     *
-     * @param nowMs Current time in milliseconds
-     * @returns TickResult indicating whether caller should skip forward
-     */
-    tick(nowMs) {
-      switch (this._phase) {
-        case RecoveryPhase.Monitoring: {
-          if (nowMs - this._phaseEnteredMs > this.cfg.monitorWindowMs) {
-            if (this._cleanFrameCount >= this.cfg.monitorCleanFrames && nowMs - this._cleanStreakStartMs >= this.cfg.monitorCleanDurationMs) {
-              this._phase = RecoveryPhase.Normal;
-              return TICK_NO_SKIP;
-            }
-          }
-          break;
-        }
-        case RecoveryPhase.ExtendedWait: {
-          if (nowMs - this._phaseEnteredMs >= this.cfg.maxExtendedWaitMs) {
-            this._stallCount++;
-            this._stallEscalationMs = Math.min(this._stallCount * this.cfg.stallIncrementMs, this.cfg.maxStallIncrements * this.cfg.stallIncrementMs);
-            this._skipTimestamps.push(nowMs);
-            this._pruneSkipTimestamps(nowMs);
-            if (this._skipTimestamps.length >= this.cfg.skipFrequencyThreshold) {
-              this._shouldReduceQuality = true;
-            }
-            this._phase = RecoveryPhase.Normal;
-            this._cleanFrameCount = 0;
-            return TICK_SKIP;
-          }
-          break;
-        }
-        case RecoveryPhase.Normal: {
-          if (this._stallEscalationMs > 0 && this._cleanFrameCount >= this.cfg.decayMinCleanFrames && this._cleanStreakStartMs > 0 && nowMs - this._cleanStreakStartMs >= this.cfg.decayMinCleanDurationMs) {
-            this._stallEscalationMs *= this.cfg.decayFactor;
-            if (this._stallEscalationMs < 1) {
-              this._stallEscalationMs = 0;
-              this._stallCount = 0;
-            }
-            this._cleanFrameCount = 0;
-            this._cleanStreakStartMs = nowMs;
-          }
-          if (this._shouldReduceQuality) {
-            this._pruneSkipTimestamps(nowMs);
-            if (this._skipTimestamps.length < this.cfg.skipFrequencyThreshold) {
-              this._shouldReduceQuality = false;
-            }
-          }
-          break;
-        }
-      }
-      return TICK_NO_SKIP;
-    }
-    /**
-     * Set DELIVERY_TIMEOUT from protocol negotiation.
-     * Caps the effective gap timeout.
-     *
-     * @see draft-ietf-moq-transport-16 §9.2.2.2
-     */
-    setDeliveryTimeout(timeoutMs) {
-      this._deliveryTimeoutMs = timeoutMs;
-    }
-    /** Reset all state (seek, pause→resume). */
-    reset() {
-      this._jitterEma = 0;
-      this._jitterVar = 0;
-      this._lastTransitMs = 0;
-      this._hasLastTransit = false;
-      this._hasMeasuredJitter = false;
-      this._slidingMax.reset();
-      this._phase = RecoveryPhase.Normal;
-      this._phaseEnteredMs = 0;
-      this._monitorGapCount = 0;
-      this._stallCount = 0;
-      this._stallEscalationMs = 0;
-      this._skipTimestamps = [];
-      this._cleanFrameCount = 0;
-      this._cleanStreakStartMs = 0;
-      this._shouldReduceQuality = false;
-      this._deliveryTimeoutMs = 0;
-      this._lastCaptureUs = 0;
-      this._hasCaptureRef = false;
-      this._captureJitterEma = 0;
-    }
-    // ─── Internal ─────────────────────────────────────────────────
-    _pruneSkipTimestamps(nowMs) {
-      const windowStart = nowMs - this.cfg.skipFrequencyWindowMs;
-      this._skipTimestamps = this._skipTimestamps.filter((t) => t >= windowStart);
-    }
-  };
-
-  // ../playback/dist/keyframe-validator.js
-  function isKeyframePayload(codec, payload) {
-    const codecBase = codec.split(".")[0].toLowerCase();
-    switch (codecBase) {
-      case "avc1":
-      case "avc3":
-        return isH264Keyframe(payload);
-      case "hvc1":
-      case "hev1":
-        return isH265Keyframe(payload);
-      case "av01":
-        return isAV1Keyframe(payload);
-      default:
-        return null;
-    }
-  }
-  var MAX_NAL_UNITS_PER_AU = 256;
-  function isH264Keyframe(payload) {
-    if (payload.length < 5)
-      return null;
-    let pos = 0;
-    let iterations = 0;
-    while (pos + 4 < payload.length) {
-      if (++iterations > MAX_NAL_UNITS_PER_AU)
-        return null;
-      const nalLen = payload[pos] << 24 | payload[pos + 1] << 16 | payload[pos + 2] << 8 | payload[pos + 3];
-      pos += 4;
-      if (nalLen <= 0 || pos >= payload.length)
-        break;
-      const nalType = payload[pos] & 31;
-      if (nalType === 5)
-        return true;
-      if (nalType === 7)
-        return true;
-      if (nalType === 6 || nalType === 8 || nalType === 9) {
-        pos += nalLen;
-        continue;
-      }
-      return false;
-    }
-    return null;
-  }
-  function isH265Keyframe(payload) {
-    if (payload.length < 6)
-      return null;
-    let pos = 0;
-    let iterations = 0;
-    while (pos + 4 < payload.length) {
-      if (++iterations > MAX_NAL_UNITS_PER_AU)
-        return null;
-      const nalLen = payload[pos] << 24 | payload[pos + 1] << 16 | payload[pos + 2] << 8 | payload[pos + 3];
-      pos += 4;
-      if (nalLen <= 0 || pos + 1 >= payload.length)
-        break;
-      const nalType = payload[pos] >> 1 & 63;
-      if (nalType === 19 || nalType === 20)
-        return true;
-      if (nalType === 21)
-        return true;
-      if (nalType === 32 || nalType === 33 || nalType === 34) {
-        pos += nalLen;
-        continue;
-      }
-      if (nalType === 35 || nalType === 39 || nalType === 40) {
-        pos += nalLen;
-        continue;
-      }
-      return false;
-    }
-    return null;
-  }
-  function isAV1Keyframe(payload) {
-    if (payload.length < 2)
-      return null;
-    const obuType = payload[0] >> 3 & 15;
-    if (obuType === 1)
-      return true;
-    if (obuType === 2 && payload.length >= 3) {
-      const nextObuType = payload[2] >> 3 & 15;
-      if (nextObuType === 1)
-        return true;
-    }
-    if (obuType === 3 || obuType === 6)
-      return false;
-    return null;
-  }
-
-  // ../playback/dist/pipeline-inputs.js
-  var PipelineInputs = class {
-    observer;
-    live;
-    entries = /* @__PURE__ */ new Map();
-    refused = 0;
-    get lossCount() {
-      return this.refused;
-    }
-    constructor(observer, live) {
-      this.observer = observer;
-      this.live = live;
-    }
-    remember(key, input) {
-      if (!input || !this.live())
-        return;
-      if (this.entries.size >= 1024) {
-        if (this.refused < Number.MAX_SAFE_INTEGER)
-          this.refused++;
-        return;
-      }
-      this.entries.set(key, input);
-    }
-    take(key) {
-      const input = this.entries.get(key);
-      this.entries.delete(key);
-      return input;
-    }
-    clear() {
-      const inputs = [...this.entries.values()];
-      this.entries.clear();
-      return inputs;
-    }
-    report(input, reason) {
-      if (!input || !this.live())
-        return;
-      try {
-        const pending = this.observer(input, reason);
-        if (pending)
-          void Promise.resolve(pending).catch(() => {
-          });
-      } catch {
-      }
-    }
-    reportAll(inputs, reason) {
-      if (inputs)
-        for (const input of inputs)
-          this.report(input, reason);
-    }
-  };
-
-  // ../playback/dist/pipeline.js
-  var typedArrayPrototype2 = Object.getPrototypeOf(Uint8Array.prototype);
-  var typedBuffer = Object.getOwnPropertyDescriptor(typedArrayPrototype2, "buffer").get;
-  var typedByteLength = Object.getOwnPropertyDescriptor(typedArrayPrototype2, "byteLength").get;
-  var bufferByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get;
-  var sharedByteLength = typeof SharedArrayBuffer === "undefined" ? void 0 : Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength").get;
-  function sampleBatchByteCharge(obj, samples, limit) {
-    const buffers = /* @__PURE__ */ new Set();
-    const retain = (bytes) => {
-      if (bytes === void 0)
-        return;
-      if (!(bytes instanceof Uint8Array))
-        throw new TypeError("Expected sample byte view");
-      buffers.add(typedBuffer.call(bytes));
-    };
-    retain(obj.payload);
-    retain(obj.extensions);
-    for (const sample of samples) {
-      retain(sample.chunk.data);
-      retain(sample.headers.videoConfig);
-      retain(sample.headers.audioConfig);
-      if (sample.headers.unknown)
-        for (const value of sample.headers.unknown.values()) {
-          if (typeof value !== "bigint")
-            retain(value);
-        }
-    }
-    let total = 0;
-    for (const buffer of buffers) {
-      let length;
-      try {
-        length = bufferByteLength.call(buffer);
-      } catch {
-        if (!sharedByteLength)
-          throw new TypeError("Invalid sample backing");
-        length = sharedByteLength.call(buffer);
-      }
-      if (length > limit - total)
-        return void 0;
-      total += length;
-    }
-    return total;
-  }
-  function snapshotSample(value, index2, mediaType) {
-    const { sampleIndex, headers: rawHeaders, chunk: rawChunk } = value;
-    if (sampleIndex !== index2)
-      throw new RangeError("Sample indexes must be 0..length-1");
-    if (!rawHeaders || typeof rawHeaders !== "object" || !rawChunk || typeof rawChunk !== "object")
-      throw new TypeError("Expected sample headers and chunk");
-    const headers = { ...rawHeaders };
-    if (headers.videoFrameMarking)
-      headers.videoFrameMarking = Object.freeze({ ...headers.videoFrameMarking });
-    if (headers.audioLevel)
-      headers.audioLevel = Object.freeze({ ...headers.audioLevel });
-    if (headers.unknown)
-      headers.unknown = new Map(headers.unknown);
-    const { type, timestamp, duration: duration2, data, sourceTimestamp: rawSource } = rawChunk;
-    if (type !== "key" && type !== "delta" || mediaType === "audio" && type !== "key" || !Number.isFinite(timestamp) || !(data instanceof Uint8Array) || typedByteLength.call(data) === 0 || duration2 !== void 0 && (!Number.isFinite(duration2) || duration2 < 0)) {
-      throw new TypeError("Invalid coded sample");
-    }
-    if (headers.captureTimestamp !== void 0 && typeof headers.captureTimestamp !== "bigint")
-      throw new TypeError("Invalid sample time");
-    if (headers.videoConfig !== void 0 && !(headers.videoConfig instanceof Uint8Array) || headers.audioConfig !== void 0 && !(headers.audioConfig instanceof Uint8Array) || headers.timestampIsWallClock !== void 0 && typeof headers.timestampIsWallClock !== "boolean") {
-      throw new TypeError("Invalid sample headers");
-    }
-    const marking = headers.videoFrameMarking;
-    if (marking && (typeof marking.startOfFrame !== "boolean" || typeof marking.endOfFrame !== "boolean" || typeof marking.independent !== "boolean" || typeof marking.discardable !== "boolean" || typeof marking.baseLayerSync !== "boolean" || !Number.isInteger(marking.temporalId) || marking.temporalId < 0 || marking.temporalId > 7))
-      throw new TypeError("Invalid sample marking");
-    if (mediaType === "video" && headers.videoFrameMarking && headers.videoFrameMarking.independent !== (type === "key"))
-      throw new TypeError("Conflicting sample marking");
-    let sourceTimestamp2;
-    if (rawSource !== void 0) {
-      const { ticks, ticksPerSecond, domain } = rawSource;
-      if (typeof ticks !== "bigint" || typeof ticksPerSecond !== "bigint" || ticksPerSecond <= 0n || domain !== "media" && domain !== "unix" && domain !== "unknown")
-        throw new TypeError("Invalid sample source time");
-      sourceTimestamp2 = Object.freeze({ ticks, ticksPerSecond, domain });
-    }
-    return Object.freeze({ sampleIndex, headers: Object.freeze(headers), chunk: Object.freeze({
-      type,
-      timestamp,
-      data,
-      ...duration2 !== void 0 ? { duration: duration2 } : {},
-      ...sourceTimestamp2 ? { sourceTimestamp: sourceTimestamp2 } : {}
-    }) });
-  }
-  var PlaybackPipeline = class {
-    mediaType;
-    clock;
-    sync;
-    audioTimingSource;
-    videoTimingSource;
-    onCommand;
-    onEvent;
-    recovery;
-    getAudioPlayoutDelayUs;
-    buffer;
-    gapDetector;
-    decoderState;
-    /** Headers stored alongside objects, keyed by "groupId:objectId". */
-    headerMap = /* @__PURE__ */ new Map();
-    /** Allocated only for backfilled inputs; ownership follows the jitter buffer. */
-    backfillObjects;
-    /** Absent on the ordinary LOC path. Keys are original wire G/O only. */
-    sampleBatches;
-    pendingBatch;
-    pendingSamples = 0;
-    maxPendingSamples;
-    pendingSampleBytes = 0;
-    maxPendingSampleBytes;
-    /** One-shot startup cursor retained until its admitted carrier is extracted/discarded. */
-    initialSampleKey;
-    ticking = false;
-    /**
-     * Pending optional sample units across queued Objects and the active batch,
-     * including a unit currently in a command callback. Pure observation: zero
-     * means this seam has no encoded suffix awaiting tick/native feedback. The
-     * host must wait for zero before native flush; it is not output readiness.
-     * Ordinary LOC Objects remain governed by the existing jitter-buffer policy.
-     */
-    get pendingSampleCount() {
-      return this.pendingSamples;
-    }
-    /**
-     * Retained backing-byte charges of queued/active optional batches. Shared
-     * backing is charged once within each batch, conservatively again across
-     * batches; no partial-unit refund. This is not native/output readiness.
-     */
-    get pendingSampleByteCount() {
-      return this.pendingSampleBytes;
-    }
-    _lateAudioHandler;
-    /** For original-timeline, non-backfill audio, receives negative lateness
-     * past the output cushion, or zero for an on-time frame, and the borrowed wire Object.
-     * Do not mutate the Object. A thrown handler discards the frame as decoder policy.
-     * Return true after moving the shared clock to retry admission. Omission preserves dropping.
-     * Assignment replaces the handler; undefined removes it. Non-functions throw TypeError. */
-    get lateAudioHandler() {
-      return this._lateAudioHandler;
-    }
-    set lateAudioHandler(handler) {
-      if (handler !== void 0 && typeof handler !== "function")
-        throw new TypeError("Expected a late audio handler");
-      this._lateAudioHandler = handler;
-    }
-    inputState;
-    playbackRevision = 0;
-    /** Refused diagnostic associations, not rejected media or missing Objects. */
-    get inputEvidenceLossCount() {
-      return this.inputState?.lossCount ?? 0;
-    }
-    /**
-     * Each assignment begins a new evidence lifetime without changing buffered
-     * media. Ending observation forgets buffered identities without inventing
-     * media discards; a successor observes only newly admitted identities.
-     */
-    get inputObserver() {
-      return this.inputState?.observer;
-    }
-    set inputObserver(observer) {
-      if (observer !== void 0 && typeof observer !== "function")
-        throw new TypeError("Expected a pipeline input observer");
-      this.inputState?.clear();
-      if (this.pendingBatch) {
-        this.pendingBatch.inputs = void 0;
-        this.pendingBatch.input = void 0;
-      }
-      if (!observer) {
-        this.inputState = void 0;
-        return;
-      }
-      let state;
-      state = new PipelineInputs(observer, () => this.inputState === state);
-      this.inputState = state;
-    }
-    /** Group reference counts for queued and extracted unfinished wire Objects. */
-    bufferedGroupCounts = /* @__PURE__ */ new Map();
-    /** Next expected objectId within the current group for contiguity check. */
-    nextExpectedObjectId = 0n;
-    /** Highest group from which at least one object was consumed. -1n = nothing consumed yet. */
-    lastConsumedGroupId = -1n;
-    /** Groups for which END_OF_GROUP has been observed. */
-    endedGroups = /* @__PURE__ */ new Set();
-    /** Timestamp when we first started waiting for active group completion. */
-    activeGroupWaitStartUs = null;
-    /** One missing LOC dependency; unrelated arrivals cannot renew its deadline. */
-    objectWait;
-    /** Earliest locally discarded Object, retained only for queued/active Groups. */
-    locallyDroppedObjects = /* @__PURE__ */ new Map();
-    /**
-    * Minimum group ID accepted by pushObject().
-    * Set after SKIP_FORWARD to reject stale objects from pre-skip groups
-    * that arrive late due to async QUIC stream delivery.
-    */
-    minAcceptGroupId = -1n;
-    /** Last group for which keyframe_waiting was emitted (dedup). */
-    lastKeyframeWaitingGroupId = -1n;
-    /**
-    * When true, the first tick syncs to whatever group is available
-    * without gap detection — avoids cascading recovery on initial
-    * live join or after pause→resume on a live stream.
-    *
-    * Starts `true` so the first arriving group is accepted as the
-    * starting point (joining mid-broadcast is not a gap).
-    */
-    resetPending = true;
-    /** True once track_ended has been emitted — prevents re-emission on every tick. */
-    _trackEnded = false;
-    trackEndHolds = 0;
-    /** Terminal delivery is draining, or EOT has been observed; absence of new frames is not a live stall. */
-    get isEnding() {
-      return this.trackEndHolds > 0 || this.gapDetector.isTrackEnded || this._trackEnded;
-    }
-    /** A known terminal delivery window may still supply media below the EOT boundary. Reset retires the hold. */
-    holdTrackEnd() {
-      const revision = this.playbackRevision;
-      this.trackEndHolds++;
-      let released = false;
-      return (completeTrack = false) => {
-        if (released)
-          return;
-        released = true;
-        if (this.playbackRevision === revision) {
-          this.trackEndHolds--;
-          if (completeTrack)
-            this.gapDetector.observeEndOfTrack();
-        }
-      };
-    }
-    /**
-    * Throttle flag — set by decoder feedback when queue depth is high.
-    * While true, tick() evaluates gaps but does NOT drain the buffer.
-    * Objects still enter the jitter buffer (needed for gap detection).
-    */
-    _throttled = false;
-    /** Adaptive jitter tolerance controller (null if disabled). */
-    adaptiveTolerance;
-    /** Max LOC Objects or explicit samples per tick (video only). 0 = unlimited. */
-    maxReleasePerTick;
-    /** Max groups before shedding old ones. 0 = unlimited. */
-    maxBacklogGroups;
-    /** Video codec string from catalog (e.g., 'avc1.42c01f'). Used for keyframe validation. */
-    _videoCodec;
-    _videoOnly;
-    constructor(opts) {
-      const getAudioPlayoutDelayUs = opts.getAudioPlayoutDelayUs;
-      if (getAudioPlayoutDelayUs !== void 0 && typeof getAudioPlayoutDelayUs !== "function") {
-        throw new TypeError("Expected an audio playout delay query");
-      }
-      this.getAudioPlayoutDelayUs = getAudioPlayoutDelayUs;
-      const maxPendingSamples = opts.maxPendingSamples ?? 1024;
-      if (!Number.isSafeInteger(maxPendingSamples) || maxPendingSamples <= 0)
-        throw new RangeError("maxPendingSamples must be a positive safe integer");
-      this.maxPendingSamples = maxPendingSamples;
-      const maxPendingSampleBytes = opts.maxPendingSampleBytes ?? 8 * 1024 * 1024;
-      if (!Number.isSafeInteger(maxPendingSampleBytes) || maxPendingSampleBytes <= 0)
-        throw new RangeError("maxPendingSampleBytes must be a positive safe integer");
-      this.maxPendingSampleBytes = maxPendingSampleBytes;
-      this.mediaType = opts.mediaType;
-      this.clock = opts.clock;
-      this.sync = opts.sync;
-      this.audioTimingSource = opts.sync;
-      this.videoTimingSource = opts.sync;
-      this.onCommand = opts.onCommand;
-      this.onEvent = opts.onEvent;
-      this.recovery = opts.recovery;
-      this._videoOnly = opts.videoOnly ?? false;
-      const liveVideo = opts.mediaType === "video" && (opts.isLive ?? true);
-      this.maxReleasePerTick = liveVideo ? opts.config.maxReleasePerTick ?? 5 : 0;
-      this.maxBacklogGroups = liveVideo ? opts.config.maxBacklogGroups ?? 3 : 0;
-      this.buffer = new JitterBuffer(opts.config.maxBufferDepth);
-      this.gapDetector = new GapDetector({
-        gapTimeoutUs: opts.config.gapTimeoutUs,
-        clock: opts.clock
-      });
-      this.decoderState = new DecoderStateMachine(opts.mediaType);
-      this.adaptiveTolerance = opts.config.adaptiveTolerance ? new AdaptiveToleranceController(DEFAULT_TOLERANCE_CONFIG) : null;
-    }
-    /**
-    * Set the video codec string for keyframe payload validation.
-    *
-    * @param codec Codec string from catalog (e.g., 'avc1.42c01f', 'hvc1', 'av01.0.08M.10')
-    * @see draft-ietf-moq-loc-01 §4.2 (decode order)
-    */
-    setCodec(codec) {
-      this._videoCodec = codec;
-    }
-    /**
-     * Install engine-owned audio timing without changing raw decoder timestamps.
-     * A provider distinct from shared sync uses a mapped source domain, so it
-     * cannot control the shared reference, capture age or drift
-     * threshold. Undefined restores the original timeline. The engine owns mapping composition and
-     * must drain or retire buffered inputs before replacing this provider.
-     * Emitted commands retain their already captured absolute render times.
-     */
-    setAudioTimingSource(source) {
-      if (this.mediaType !== "audio")
-        throw new Error("Audio timing requires an audio pipeline");
-      const next = source ?? this.sync;
-      if (next === this.audioTimingSource)
-        return;
-      this.audioTimingSource = next;
-      this.adaptiveTolerance?.reset();
-    }
-    /**
-     * Install engine-owned video timing without changing source metadata or shared
-     * sync control. The engine must retire buffered old inputs before replacement.
-     * Each emitted mapped decode retains its producing provider for native output.
-     * Undefined restores the ordinary shared timeline.
-     */
-    setVideoTimingSource(source) {
-      if (this.mediaType !== "video")
-        throw new Error("Video timing requires a video pipeline");
-      const next = source ?? this.sync;
-      if (next === this.videoTimingSource)
-        return;
-      this.videoTimingSource = next;
-      this.adaptiveTolerance?.reset();
-    }
-    /**
-    * Current effective gap timeout in microseconds.
-    * When adaptive tolerance is enabled, this is auto-calibrated from jitter.
-    * Otherwise, returns the fixed configured value.
-    */
-    get effectiveGapTimeoutUs() {
-      if (this.adaptiveTolerance) {
-        return this.adaptiveTolerance.effectiveGapTimeoutMs * 1e3;
-      }
-      return this.gapDetector.gapTimeoutUs;
-    }
-    /** Last consumed group ID — for track switch subscription filters. */
-    get currentGroupId() {
-      return this.lastConsumedGroupId;
-    }
-    /** Earliest group admitted after reset, retirement or buffer shedding. */
-    get minimumAcceptedGroupId() {
-      return this.minAcceptGroupId;
-    }
-    countEndedGroups = /* @__PURE__ */ new Set();
-    discardedObjects = {
-      "stale group": 0,
-      "treated as a replay": 0,
-      "buffer full": 0,
-      "buffer eviction": 0,
-      "backlog shed": 0,
-      "skipped": 0,
-      "awaiting keyframe": 0,
-      "late frame": 0,
-      "track superseded": 0,
-      "decoder reset": 0,
-      "decoder policy": 0
-    };
-    /** Instance lifetime pre-decode discards by their first discard reason, in wire Objects,
-     * including skipped, late, reset and superseded Objects and duplicate arrivals.
-     * This includes all stale Objects; staleObjectsDiscardedFromSkippedGroups identifies
-     * the viewer-loss subset. Survives reset and track switches.
-     * Optional for consumers; absence contributes zero. Snapshots are immutable. */
-    get objectsDiscardedBeforeDecodeByReason() {
-      return Object.freeze({ ...this.discardedObjects });
-    }
-    skippedGroups = /* @__PURE__ */ new Map();
-    _staleObjectsDiscardedFromSkippedGroups = 0;
-    /** Instance lifetime subset of 'stale group' at or beyond the first unplayed Object
-     * in one of the 32 most recently skipped Groups. Played-frame duplicates are excluded;
-     * another copy of an unplayed skipped frame can count again. A late-filled hole
-     * in the played prefix is rejected as a replay and excluded.
-     * Reset/track switch clear the record, not this count. Very late arrivals from
-     * forgotten Groups are omitted. Optional for consumers; absence contributes zero. */
-    get staleObjectsDiscardedFromSkippedGroups() {
-      return this._staleObjectsDiscardedFromSkippedGroups;
-    }
-    rememberSkippedGroup(groupId) {
-      if (this.skippedGroups.has(groupId))
-        return;
-      this.skippedGroups.set(groupId, groupId === this.lastConsumedGroupId ? this.nextExpectedObjectId : 0n);
-      if (this.skippedGroups.size > 32)
-        this.skippedGroups.delete(this.skippedGroups.keys().next().value);
-    }
-    countStaleObject(obj) {
-      this.discardedObjects["stale group"]++;
-      const firstUnplayed = this.skippedGroups.get(obj.groupId);
-      if (firstUnplayed !== void 0 && obj.objectId >= firstUnplayed)
-        this._staleObjectsDiscardedFromSkippedGroups++;
-    }
-    /** Current jitter in milliseconds, measured per frame from capture timestamps,
-     * not per-packet RTP jitter. Restarts on reset() and when a timing source is installed;
-     * continues across resetForTrackSwitch().
-     * Undefined when adaptive tolerance is off or before the first transit difference. */
-    get jitterEmaMs() {
-      return this.adaptiveTolerance?.hasMeasuredJitter ? this.adaptiveTolerance.jitterEmaMs : void 0;
-    }
-    /** Current faster-gain average of absolute transit differences in milliseconds, not statistical variance.
-     * Measured per frame from capture timestamps, not per-packet RTP jitter.
-     * Restarts on reset() and when a timing source is installed; continues across resetForTrackSwitch().
-     * Undefined when adaptive tolerance is off or before the first transit difference. */
-    get jitterVarMs() {
-      return this.adaptiveTolerance?.hasMeasuredJitter ? this.adaptiveTolerance.jitterVarMs : void 0;
-    }
-    _keyframesSubmitted = 0;
-    /** Instance lifetime video keyframes submitted to the decoder, not decoded; submission can still fail.
-     * Survives reset(); unavailable for audio pipelines. */
-    get keyframesSubmitted() {
-      return this.mediaType === "video" ? this._keyframesSubmitted : void 0;
-    }
-    _gapCount = 0;
-    /** Instance lifetime missing-group skip decisions, including decisions interrupted by callbacks; survives reset. */
-    get gapCount() {
-      return this._gapCount;
-    }
-    /** Distinct Groups with queued Objects or an unfinished sample cursor. */
-    get bufferedGroupCount() {
-      return this.bufferedGroupCounts.size;
-    }
-    /** Whether draining is throttled due to decoder backpressure. */
-    get throttled() {
-      return this._throttled;
-    }
-    /**
-    * Handle feedback from browser adapters (decoder queue, errors, drift).
-    *
-    * @see draft-ietf-moq-loc-01 §2.3.1.1 (drift detection)
-    */
-    handleFeedback(fb) {
-      switch (fb.type) {
-        case "queue_pressure":
-          this._throttled = fb.depth >= fb.maxRecommended;
-          break;
-        case "decode_error":
-          this._throttled = false;
-          {
-            const decision = this.decoderState.notifyGap();
-            this.emitFsmDecision(decision);
-          }
-          if (this.recovery) {
-            const action = this.recovery.evaluate({ type: "decode_error", message: fb.message });
-            this.onEvent({ type: "recovery", action });
-          }
-          break;
-        case "frame_rendered":
-          if (fb.scheduledRenderUs !== void 0) {
-            this.sync.reportPresentationTiming(fb.scheduledRenderUs, fb.actualRenderUs);
-            const drift = this.sync.currentDriftUs;
-            if (this.sync.presentationDriftExceeded) {
-              this.onEvent({ type: "sync_drift", driftUs: drift });
-            }
-          }
-          break;
-        case "audio_timing_unavailable":
-          break;
-        case "flush_complete":
-          break;
-      }
-    }
-    /**
-    * Provide codec configuration (from catalog or initial headers).
-    *
-    * This is also triggered automatically when a LOC object carries the
-    * matching config property: Video Config for video, Audio Config for
-    * audio.
-    *
-    * @param config Codec-specific configuration bytes
-    */
-    configure(config) {
-      const decision = this.decoderState.configure(config);
-      if (decision.action === "configure") {
-        this.onCommand({
-          type: "configure",
-          mediaType: this.mediaType,
-          config
-        });
-      }
-    }
-    /**
-    * Push an object into the pipeline.
-    *
-    * Data objects are buffered. Gap objects notify the gap detector.
-    *
-    * @param obj The MoqtObject (data or gap)
-    * @param headers Parsed LocHeaders (only meaningful for data objects)
-    * @param delivery Backfilled objects are excluded from arrival-jitter estimation.
-    */
-    pushObject(obj, headers, input, delivery) {
-      this.admitObject(obj, headers, input, delivery);
-    }
-    /**
-     * Optional host-parsed batch on the original wire Object. Invalid records
-     * throw before ownership/admission; capacity refusal reports 'buffer full'
-     * and returns void. A refused suffix cannot establish host readiness.
-     * One receipt/token follows the Object, shared by its decode commands;
-     * discarding any untransferred suffix reports that receipt at most once.
-     * The host must keep the wire Object, borrowed bytes and their backing sizes
-     * immutable until consumed/discarded. Distinct backing buffers of the Object
-     * payload/extensions and sample data/config/unknown headers are charged once
-     * per batch, held through final retirement, and bounded across this pipeline.
-     * An empty batch advances wire contiguity without media readiness or sync.
-     * allowIndependentGap is host permission for parsed container input to resume
-     * at an independently coded first sample, never a claim about metadata fullness.
-     */
-    pushSampleObject(obj, samples, input, delivery) {
-      const revision = this.playbackRevision, inputs = this.inputState;
-      const backfill = delivery?.backfill === true, requestedRecovery = delivery?.allowIndependentGap === true;
-      if (obj.kind !== "data" || !Array.isArray(samples))
-        throw new TypeError("Expected wire DATA and sample array");
-      const length = samples.length;
-      if (length > this.maxPendingSamples) {
-        this.discardedObjects["buffer full"]++;
-        if (revision === this.playbackRevision && inputs === this.inputState)
-          inputs?.report(input, "buffer full");
-        return;
-      }
-      const snapshot = [];
-      for (let i = 0; i < length; i++)
-        snapshot.push(snapshotSample(samples[i], i, this.mediaType));
-      const byteCharge = sampleBatchByteCharge(obj, snapshot, this.maxPendingSampleBytes);
-      if (revision !== this.playbackRevision)
-        return;
-      if (byteCharge === void 0) {
-        this.discardedObjects["buffer full"]++;
-        if (inputs === this.inputState)
-          inputs?.report(input, "buffer full");
-        return;
-      }
-      const first = snapshot[0];
-      const allowIndependentGap = requestedRecovery && this.mediaType === "video" && first?.chunk.type === "key";
-      if (revision !== this.playbackRevision)
-        return;
-      this.admitObject(obj, void 0, inputs === this.inputState ? input : void 0, { backfill, allowIndependentGap }, snapshot, byteCharge);
-    }
-    admitObject(obj, headers, input, delivery, samples, byteCharge = 0) {
-      const inputs = this.inputState;
-      const token = inputs ? input : void 0;
-      if (obj.kind === "gap") {
-        if (obj.status === ObjectStatus.END_OF_GROUP) {
-          this.endGroup(obj.groupId);
-        } else if (obj.status === ObjectStatus.END_OF_TRACK) {
-          this.gapDetector.observeEndOfTrack();
-        }
-        return;
-      }
-      if (obj.groupId < this.minAcceptGroupId) {
-        this.countStaleObject(obj);
-        inputs?.report(token, "stale group");
-        return;
-      }
-      if (this.lastConsumedGroupId >= 0n && obj.groupId < this.lastConsumedGroupId) {
-        this.countStaleObject(obj);
-        inputs?.report(token, "stale group");
-        return;
-      }
-      if (this.pendingBatch && obj.groupId < this.pendingBatch.wireObject.groupId) {
-        this.countStaleObject(obj);
-        inputs?.report(token, "stale group");
-        return;
-      }
-      const initialObject = this.initialSampleKey === void 0 ? void 0 : this.sampleBatches?.get(this.initialSampleKey)?.wireObject;
-      if (initialObject && obj.groupId < initialObject.groupId) {
-        this.countStaleObject(obj);
-        inputs?.report(token, "stale group");
-        return;
-      }
-      if (initialObject && obj.groupId === initialObject.groupId && obj.objectId < initialObject.objectId) {
-        this.discardedObjects["treated as a replay"]++;
-        inputs?.report(token, "treated as a replay");
-        return;
-      }
-      if (obj.groupId === this.lastConsumedGroupId && obj.objectId < this.nextExpectedObjectId) {
-        this.discardedObjects["treated as a replay"]++;
-        inputs?.report(token, "treated as a replay");
-        return;
-      }
-      const key = `${obj.groupId}:${obj.objectId}`;
-      if (this.headerMap.has(key) || this.pendingBatch?.wireObject.groupId === obj.groupId && this.pendingBatch.wireObject.objectId === obj.objectId) {
-        this.discardedObjects["treated as a replay"]++;
-        inputs?.report(token, "treated as a replay");
-        return;
-      }
-      if (samples && samples.length > this.maxPendingSamples - this.pendingSamples) {
-        this.discardedObjects["buffer full"]++;
-        inputs?.report(token, "buffer full");
-        return;
-      }
-      if (samples && byteCharge > this.maxPendingSampleBytes - this.pendingSampleBytes) {
-        this.discardedObjects["buffer full"]++;
-        inputs?.report(token, "buffer full");
-        return;
-      }
-      let discarded, refused = false;
-      if (this.buffer.insert(obj)) {
-        this.headerMap.set(key, headers ?? {});
-        inputs?.remember(key, token);
-        const count = this.bufferedGroupCounts.get(obj.groupId) ?? 0;
-        this.bufferedGroupCounts.set(obj.groupId, count + 1);
-      } else if (obj.publisherPriority !== void 0) {
-        if (inputs)
-          discarded = [];
-        refused = !this.tryEvictAndInsert(obj, headers, inputs, token, discarded);
-      } else {
-        refused = true;
-      }
-      if (!refused && samples) {
-        (this.sampleBatches ??= /* @__PURE__ */ new Map()).set(key, {
-          wireObject: obj,
-          samples,
-          cursor: 0,
-          processing: false,
-          submitted: 0,
-          inputs: void 0,
-          input: void 0,
-          discardReported: false,
-          backfill: delivery?.backfill === true,
-          allowIndependentGap: delivery?.allowIndependentGap === true,
-          byteCharge
-        });
-        this.pendingSamples += samples.length;
-        this.pendingSampleBytes += byteCharge;
-      }
-      if (!refused && delivery?.backfill && this.headerMap.has(key)) {
-        (this.backfillObjects ??= /* @__PURE__ */ new Set()).add(key);
-      }
-      if (refused) {
-        this.discardedObjects["buffer full"]++;
-        this.rememberDroppedObject(obj);
-      } else if (this.locallyDroppedObjects.get(obj.groupId) === obj.objectId) {
-        this.locallyDroppedObjects.delete(obj.groupId);
-      }
-      this.pruneDroppedObjects();
-      if (this.adaptiveTolerance && headers?.captureTimestamp !== void 0 && delivery?.backfill !== true) {
-        const nowMs = this.clock.now() / 1e3;
-        const captureUs = Number(headers.captureTimestamp);
-        this.adaptiveTolerance.onFrameArrived(nowMs, captureUs, nowMs);
-      }
-      this.gapDetector.observeGroup(obj.groupId);
-      inputs?.reportAll(discarded, "buffer eviction");
-      if (refused) {
-        try {
-          if (this.recovery) {
-            const revision = this.playbackRevision;
-            const action = this.recovery.evaluate({ type: "buffer_overflow" });
-            if (revision === this.playbackRevision)
-              this.onEvent({ type: "recovery", action });
-          }
-        } finally {
-          inputs?.report(token, "buffer full");
-        }
-      }
-    }
-    /** Caller-established Group closure, without inventing a wire Object Location. */
-    endGroup(groupId) {
-      this.gapDetector.observeEndOfGroup(groupId);
-      this.endedGroups.add(groupId);
-      this.countEndedGroups.add(groupId);
-      if (groupId === this.lastConsumedGroupId)
-        this.activeGroupWaitStartUs = null;
-    }
-    /** Intake has settled: close observed groups without releasing TrackEnd holds. */
-    endBufferedGroups() {
-      if (this.lastConsumedGroupId >= 0n && this.gapDetector.hasObservedGroup(this.lastConsumedGroupId)) {
-        this.endGroup(this.lastConsumedGroupId);
-      }
-      for (const groupId of this.bufferedGroupCounts.keys())
-        this.endGroup(groupId);
-    }
-    /**
-    * Reset pipeline state for pause→resume or seek.
-    *
-    * Clears the jitter buffer, gap detector, and decoder FSM so the first
-    * arriving group after resume is accepted cleanly without cascading
-    * gap-recovery escalation from the stale pre-pause position.
-    *
-    * Emits a decoder 'reset' command so the WebCodecs decoder clears its
-    * queue and waits for the next keyframe (video) or resumes immediately
-    * (audio — Opus/AAC-LC frames are independently decodable).
-    *
-    * @param targetGroupId When seeking, set this to the target group ID.
-    *   Objects from groups before this ID are rejected — prevents stale
-    *   in-flight objects from corrupting the post-seek decoder state.
-    *   @see draft-ietf-moq-transport-16 §9.11.1 — "it might still receive
-    *   Objects outside the new range if the publisher sent them before the
-    *   update was processed."
-    */
-    /**
-    * Start a different track: clear old encoded inputs and group tracking,
-    * then reset the decoder gate while retaining its codec configuration.
-    * Video waits for an independent frame; audio may decode immediately,
-    * including after the previous track ended. The shared clock is retained.
-    *
-    * @param firstGroupId The first group ID from the new track — sets
-    *   lastConsumedGroupId to firstGroupId-1 so the gap detector doesn't
-    *   see a gap and trigger skip_forward (which would reset sync).
-    */
-    resetForTrackSwitch(firstGroupId) {
-      this.playbackRevision++;
-      this.trackEndHolds = 0;
-      this._trackEnded = false;
-      const inputs = this.inputState, dropped = inputs?.clear();
-      const pending = this.pendingBatch;
-      const pendingInput = pending?.inputs === inputs && !pending?.discardReported ? pending?.input : void 0;
-      if (pendingInput)
-        dropped?.push(pendingInput);
-      this.discardedObjects["track superseded"] += this.buffer.size + (pending && !pending.discardReported && pending.submitted < pending.samples.length ? 1 : 0);
-      if (pending)
-        pending.discardReported = true;
-      this.clearSampleBatches();
-      this.buffer.clear();
-      this.headerMap.clear();
-      this.backfillObjects = void 0;
-      this.bufferedGroupCounts.clear();
-      this.lastConsumedGroupId = firstGroupId - 1n;
-      this.endedGroups.add(this.lastConsumedGroupId);
-      this.nextExpectedObjectId = 0n;
-      this.minAcceptGroupId = firstGroupId;
-      this.lastKeyframeWaitingGroupId = -1n;
-      if (this.mediaType === "video")
-        this.resetPending = true;
-      this._throttled = false;
-      this.activeGroupWaitStartUs = null;
-      this.objectWait = void 0;
-      this.locallyDroppedObjects.clear();
-      this.skippedGroups.clear();
-      this.gapDetector.reset();
-      this.countEndedGroups.clear();
-      const decision = this.decoderState.notifyTrackSwitch();
-      try {
-        this.emitFsmDecision(decision);
-      } finally {
-        inputs?.reportAll(dropped, "track superseded");
-      }
-    }
-    reset(targetGroupId) {
-      this.playbackRevision++;
-      const inputs = this.inputState, dropped = inputs?.clear();
-      const pending = this.pendingBatch;
-      const pendingInput = pending?.inputs === inputs && !pending?.discardReported ? pending?.input : void 0;
-      if (pendingInput)
-        dropped?.push(pendingInput);
-      this.discardedObjects["decoder reset"] += this.buffer.size + (pending && !pending.discardReported && pending.submitted < pending.samples.length ? 1 : 0);
-      if (pending)
-        pending.discardReported = true;
-      this.clearSampleBatches();
-      this.buffer.clear();
-      this.headerMap.clear();
-      this.backfillObjects = void 0;
-      this.bufferedGroupCounts.clear();
-      this.lastConsumedGroupId = -1n;
-      this.nextExpectedObjectId = 0n;
-      this.minAcceptGroupId = targetGroupId ?? -1n;
-      this.lastKeyframeWaitingGroupId = -1n;
-      this.resetPending = true;
-      this._throttled = false;
-      this._trackEnded = false;
-      this.trackEndHolds = 0;
-      this.endedGroups.clear();
-      this.activeGroupWaitStartUs = null;
-      this.objectWait = void 0;
-      this.locallyDroppedObjects.clear();
-      this.skippedGroups.clear();
-      this.gapDetector.reset();
-      this.countEndedGroups.clear();
-      this.adaptiveTolerance?.reset();
-      const decision = this.decoderState.notifyGap();
-      try {
-        this.emitFsmDecision(decision);
-      } finally {
-        inputs?.reportAll(dropped, "decoder reset");
-      }
-    }
-    /**
-    * Process buffered objects: evaluate gaps, feed decoder FSM, emit commands.
-    *
-    * Call this on a regular interval (e.g., requestAnimationFrame or timer).
-    */
-    tick() {
-      if (this.ticking)
-        return;
-      this.ticking = true;
-      try {
-        this.tickInternal();
-      } finally {
-        this.ticking = false;
-      }
-    }
-    tickInternal() {
-      const revision = this.playbackRevision;
-      let released = 0;
-      const budget = this.maxReleasePerTick;
-      if (this.pendingBatch) {
-        released = this.drainPendingBatch(budget);
-        if (revision !== this.playbackRevision || this.pendingBatch || this._throttled)
-          return;
-        if (budget > 0 && released >= budget)
-          return;
-      }
-      if (this.adaptiveTolerance) {
-        const nowMs = this.clock.now() / 1e3;
-        this.adaptiveTolerance.tick(nowMs);
-        this.gapDetector.gapTimeoutUs = this.adaptiveTolerance.effectiveGapTimeoutMs * 1e3;
-        if (this.audioTimingSource === this.sync && this.videoTimingSource === this.sync) {
-          this.sync.driftThresholdUs = this.adaptiveTolerance.effectiveDriftThresholdMs * 1e3;
-        }
-      }
-      if (this.resetPending && this.buffer.size > 0) {
-        const top = this.buffer.peek();
-        const initialBatch = this.sampleBatches?.has(`${top.groupId}:${top.objectId}`) === true;
-        if (!initialBatch && top.objectId !== 0n) {
-          if (this.mediaType === "audio") {
-            this.discardedObjects["awaiting keyframe"]++;
-            this.buffer.extract();
-            this.decrementGroupCount(top.groupId);
-            const key = `${top.groupId}:${top.objectId}`;
-            this.forgetHeaders(key);
-            this.inputState?.report(this.inputState.take(key), "awaiting keyframe");
-            return;
-          }
-          const wait = this.waitForVideoObject(top, 0n, revision);
-          if (wait === "expired")
-            this.abandonVideoGroup(top.groupId);
-          return;
-        }
-        this.objectWait = void 0;
-        this.lastConsumedGroupId = top.groupId - 1n;
-        this.endedGroups.add(this.lastConsumedGroupId);
-        if (initialBatch) {
-          this.initialSampleKey = `${top.groupId}:${top.objectId}`;
-          this.nextExpectedObjectId = top.objectId;
-        }
-        this.resetPending = false;
-      }
-      const availableGroupIds = [...this.bufferedGroupCounts.keys()];
-      const gapDecision = this.gapDetector.evaluate(this.lastConsumedGroupId, availableGroupIds);
-      if (revision !== this.playbackRevision)
-        return;
-      if (gapDecision.action === GapAction.TRACK_ENDED && this.buffer.size === 0 && !this.pendingBatch) {
-        if (this.trackEndHolds > 0)
-          return;
-        if (!this._trackEnded) {
-          this._trackEnded = true;
-          const decision = this.decoderState.notifyTrackEnded();
-          this.emitFsmDecision(decision);
-          if (revision !== this.playbackRevision)
-            return;
-          this.onEvent({ type: "track_ended" });
-        }
-        return;
-      }
-      if (gapDecision.action === GapAction.SKIP_FORWARD && gapDecision.targetGroupId !== void 0) {
-        const target = gapDecision.targetGroupId;
-        let missing = this.lastConsumedGroupId + 1n;
-        while (missing < target && this.countEndedGroups.has(missing))
-          missing++;
-        if (missing < target)
-          this._gapCount++;
-        if (this.mediaType === "video" && this.lastConsumedGroupId >= 0n && !this.endedGroups.has(this.lastConsumedGroupId)) {
-          this.onEvent({
-            type: "partial_group_abandoned",
-            fromGroupId: this.lastConsumedGroupId,
-            toGroupId: target,
-            reason: "gap timeout"
-          });
-          if (revision !== this.playbackRevision)
-            return;
-        }
-        for (const gid of this.endedGroups) {
-          if (gid < target)
-            this.endedGroups.delete(gid);
-        }
-        this.onEvent({
-          type: "skip_forward",
-          fromGroupId: this.lastConsumedGroupId,
-          toGroupId: target
-        });
-        if (revision !== this.playbackRevision)
-          return;
-        if (this.recovery) {
-          const action = this.recovery.evaluate({ type: "gap", groupId: target });
-          if (revision !== this.playbackRevision)
-            return;
-          this.onEvent({ type: "recovery", action });
-          if (revision !== this.playbackRevision)
-            return;
-        }
-        const skipped = [];
-        for (let group = target - 1n; group >= this.lastConsumedGroupId && group >= 0n && skipped.length < 32; group--)
-          skipped.push(group);
-        for (const group of skipped.reverse())
-          this.rememberSkippedGroup(group);
-        this.minAcceptGroupId = target;
-        this.discardBefore(target);
-        if (revision !== this.playbackRevision)
-          return;
-        const decision = this.decoderState.notifyGap();
-        this.emitFsmDecision(decision);
-        if (revision !== this.playbackRevision)
-          return;
-        this.lastConsumedGroupId = target - 1n;
-        for (const group of this.countEndedGroups)
-          if (group < target)
-            this.countEndedGroups.delete(group);
-        this.endedGroups.add(this.lastConsumedGroupId);
-        this.nextExpectedObjectId = 0n;
-        this.activeGroupWaitStartUs = null;
-      }
-      if (this.maxBacklogGroups > 0 && this.bufferedGroupCounts.size > this.maxBacklogGroups) {
-        this.shedBacklog();
-        if (revision !== this.playbackRevision)
-          return;
-      }
-      if (this._throttled)
-        return;
-      if (this.mediaType === "video" && this.activeGroupWaitStartUs !== null) {
-        const started = this.activeGroupWaitStartUs, groupId = this.lastConsumedGroupId;
-        const front = this.buffer.peek(), now = this.clock.now();
-        if (revision !== this.playbackRevision)
-          return;
-        if (started === this.activeGroupWaitStartUs && groupId === this.lastConsumedGroupId && front === this.buffer.peek() && !this.endedGroups.has(groupId) && now - started > this.gapDetector.gapTimeoutUs) {
-          const nextGroupId = this.lastConsumedGroupId + 1n;
-          this.onEvent({
-            type: "partial_group_abandoned",
-            fromGroupId: this.lastConsumedGroupId,
-            toGroupId: nextGroupId,
-            reason: "intra-group timeout"
-          });
-          if (revision !== this.playbackRevision)
-            return;
-          this.rememberSkippedGroup(this.lastConsumedGroupId);
-          this.endedGroups.add(this.lastConsumedGroupId);
-          const decision = this.decoderState.notifyGap();
-          this.emitFsmDecision(decision);
-          if (revision !== this.playbackRevision)
-            return;
-          this.activeGroupWaitStartUs = null;
-        }
-      }
-      while (this.buffer.size > 0) {
-        if (budget > 0 && released >= budget)
-          break;
-        if (this._throttled)
-          break;
-        const top = this.buffer.peek();
-        if (!top)
-          break;
-        const nextExpectedGroup = this.lastConsumedGroupId + 1n;
-        if (top.groupId > nextExpectedGroup) {
-          break;
-        }
-        if (top.groupId > this.lastConsumedGroupId && this.lastConsumedGroupId >= 0n) {
-          if (this.mediaType === "video" && !this.endedGroups.has(this.lastConsumedGroupId)) {
-            if (this.activeGroupWaitStartUs === null) {
-              const groupId = this.lastConsumedGroupId, now = this.clock.now();
-              if (revision !== this.playbackRevision || groupId !== this.lastConsumedGroupId || this.buffer.peek() !== top || this.endedGroups.has(groupId))
-                return;
-              this.activeGroupWaitStartUs = now;
-            }
-            break;
-          }
-        }
-        const expectedObjectId = top.groupId > this.lastConsumedGroupId ? this.initialSampleKey === `${top.groupId}:${top.objectId}` ? top.objectId : 0n : this.nextExpectedObjectId;
-        if (this.mediaType === "video" && top.objectId > expectedObjectId) {
-          const recovery = this.resumeIndependentSample(top, revision);
-          if (recovery === "changed")
-            return;
-          if (recovery === "ready")
-            continue;
-          const wait = this.waitForVideoObject(top, expectedObjectId, revision);
-          if (wait === "expired")
-            this.abandonVideoGroup(top.groupId);
-          break;
-        }
-        this.objectWait = void 0;
-        if (top.groupId > this.lastConsumedGroupId) {
-          this.activeGroupWaitStartUs = null;
-          this.endedGroups.delete(this.lastConsumedGroupId);
-          this.countEndedGroups.delete(this.lastConsumedGroupId);
-          this.nextExpectedObjectId = expectedObjectId;
-        }
-        const obj = this.buffer.extract();
-        if (obj.kind === "data") {
-          const batch = this.sampleBatches ? this.takeSampleBatch(`${obj.groupId}:${obj.objectId}`) : void 0;
-          if (batch) {
-            const key = `${obj.groupId}:${obj.objectId}`;
-            this.forgetHeaders(key);
-            batch.inputs = this.inputState;
-            batch.input = batch.inputs?.take(key);
-            this.pendingBatch = batch;
-            released += this.drainPendingBatch(budget > 0 ? budget - released : 0);
-            if (revision !== this.playbackRevision || this.pendingBatch)
-              return;
-            continue;
-          }
-          this.decrementGroupCount(obj.groupId);
-          this.processDataObject(obj);
-          if (revision !== this.playbackRevision)
-            return;
-        } else
-          this.decrementGroupCount(obj.groupId);
-        this.nextExpectedObjectId = obj.objectId + 1n;
-        released++;
-        if (obj.groupId > this.lastConsumedGroupId) {
-          this.lastConsumedGroupId = obj.groupId;
-        }
-        this.pruneDroppedObjects();
-      }
-    }
-    // ─── Internal ───────────────────────────────────────────────────
-    /** Parsed container input may explicitly resume at an independently coded
-     * carrier. Ordinary LOC never opts in; full container metadata alone is not
-     * permission. Keep earlier queued media and other Groups intact. */
-    resumeIndependentSample(top, revision) {
-      const batches = this.sampleBatches;
-      if (!batches)
-        return "none";
-      let recovery;
-      for (const batch of batches.values()) {
-        if (!batch.allowIndependentGap || batch.wireObject.groupId !== top.groupId || batch.wireObject.objectId < top.objectId)
-          continue;
-        if (!recovery || batch.wireObject.objectId < recovery.wireObject.objectId)
-          recovery = batch;
-      }
-      if (!recovery)
-        return "none";
-      const objectId = recovery.wireObject.objectId;
-      if (top.groupId === this.lastConsumedGroupId)
-        this.nextExpectedObjectId = objectId;
-      else
-        this.initialSampleKey = `${top.groupId}:${objectId}`;
-      this.objectWait = void 0;
-      const loss = this.locallyDroppedObjects.get(top.groupId);
-      if (loss !== void 0 && loss < objectId)
-        this.locallyDroppedObjects.delete(top.groupId);
-      const inputs = this.inputState, dropped = inputs ? [] : void 0;
-      while (this.buffer.peek()?.groupId === top.groupId && this.buffer.peek().objectId < objectId) {
-        this.discardedObjects["awaiting keyframe"]++;
-        const old = this.buffer.extract(), key = `${old.groupId}:${old.objectId}`;
-        this.forgetHeaders(key);
-        this.decrementGroupCount(old.groupId);
-        const input = inputs?.take(key);
-        if (input)
-          dropped?.push(input);
-      }
-      inputs?.reportAll(dropped, "awaiting keyframe");
-      return revision === this.playbackRevision ? "ready" : "changed";
-    }
-    waitForVideoObject(top, objectId, revision) {
-      if (this.locallyDroppedObjects.get(top.groupId) === objectId)
-        return "expired";
-      const now = this.clock.now();
-      if (revision !== this.playbackRevision || this.buffer.peek() !== top)
-        return "changed";
-      const wait = this.objectWait;
-      if (!wait || wait.groupId !== top.groupId || wait.objectId !== objectId) {
-        this.objectWait = { groupId: top.groupId, objectId, sinceUs: now };
-      }
-      return now - this.objectWait.sinceUs >= this.gapDetector.gapTimeoutUs ? "expired" : "waiting";
-    }
-    abandonVideoGroup(groupId) {
-      this.rememberSkippedGroup(groupId);
-      if (this.minAcceptGroupId <= groupId)
-        this.minAcceptGroupId = groupId + 1n;
-      this.objectWait = void 0;
-      this.locallyDroppedObjects.delete(groupId);
-      const inputs = this.inputState, dropped = inputs ? [] : void 0;
-      while (this.buffer.peek()?.groupId === groupId) {
-        this.discardedObjects["skipped"]++;
-        const obj = this.buffer.extract();
-        const key = `${obj.groupId}:${obj.objectId}`;
-        this.forgetHeaders(key);
-        const input = inputs?.take(key);
-        if (input)
-          dropped?.push(input);
-        this.decrementGroupCount(groupId);
-      }
-      this.lastConsumedGroupId = groupId;
-      this.nextExpectedObjectId = 0n;
-      this.endedGroups.add(groupId);
-      this.activeGroupWaitStartUs = null;
-      this.pruneDroppedObjects();
-      const decision = this.decoderState.notifyGap();
-      try {
-        this.emitFsmDecision(decision);
-      } finally {
-        inputs?.reportAll(dropped, "skipped");
-      }
-    }
-    rememberDroppedObject(obj) {
-      if (this.mediaType !== "video" || !this.bufferedGroupCounts.has(obj.groupId) && obj.groupId !== this.lastConsumedGroupId)
-        return;
-      const previous = this.locallyDroppedObjects.get(obj.groupId);
-      if (previous === void 0 || obj.objectId < previous)
-        this.locallyDroppedObjects.set(obj.groupId, obj.objectId);
-    }
-    pruneDroppedObjects() {
-      for (const groupId of this.locallyDroppedObjects.keys()) {
-        if (groupId < this.minAcceptGroupId || !this.bufferedGroupCounts.has(groupId) && groupId !== this.lastConsumedGroupId) {
-          this.locallyDroppedObjects.delete(groupId);
-        }
-      }
-    }
-    takeSampleBatch(key) {
-      const batches = this.sampleBatches, batch = batches?.get(key);
-      batches?.delete(key);
-      if (batches?.size === 0)
-        this.sampleBatches = void 0;
-      return batch;
-    }
-    releaseBatchSamples(batch) {
-      this.pendingSampleBytes -= batch.byteCharge;
-      batch.byteCharge = 0;
-      this.pendingSamples -= batch.samples.length - batch.cursor + (batch.processing ? 1 : 0);
-      batch.processing = false;
-      batch.samples.length = 0;
-      batch.cursor = 0;
-    }
-    clearSampleBatches() {
-      this.initialSampleKey = void 0;
-      if (this.pendingBatch) {
-        this.releaseBatchSamples(this.pendingBatch);
-        this.pendingBatch.input = void 0;
-        this.pendingBatch.inputs = void 0;
-      }
-      if (this.sampleBatches)
-        for (const batch of this.sampleBatches.values())
-          this.releaseBatchSamples(batch);
-      this.pendingBatch = void 0;
-      this.sampleBatches = void 0;
-    }
-    reportBatch(batch, reason) {
-      if (batch.discardReported)
-        return;
-      this.discardedObjects[reason]++;
-      batch.discardReported = true;
-      const input = batch.input;
-      batch.inputs?.report(input, reason);
-    }
-    advanceWireObject(obj) {
-      this.decrementGroupCount(obj.groupId);
-      this.nextExpectedObjectId = obj.objectId + 1n;
-      if (obj.groupId > this.lastConsumedGroupId)
-        this.lastConsumedGroupId = obj.groupId;
-    }
-    drainPendingBatch(budget) {
-      const batch = this.pendingBatch;
-      const revision = this.playbackRevision;
-      let released = 0;
-      try {
-        while (batch.cursor < batch.samples.length && !this._throttled && (budget === 0 || released < budget)) {
-          const sample = batch.samples[batch.cursor];
-          batch.samples[batch.cursor++] = void 0;
-          batch.processing = true;
-          released++;
-          const inputs = batch.inputs === this.inputState ? batch.inputs : void 0;
-          this.processSample(batch.wireObject, sample.headers, batch.backfill, inputs, inputs ? batch.input : void 0, sample.chunk, batch);
-          if (batch.processing) {
-            batch.processing = false;
-            this.pendingSamples--;
-          }
-          if (revision !== this.playbackRevision || this.pendingBatch !== batch)
-            return released;
-        }
-      } catch (error) {
-        if (revision === this.playbackRevision && this.pendingBatch === batch) {
-          this.releaseBatchSamples(batch);
-          this.pendingBatch = void 0;
-          this.advanceWireObject(batch.wireObject);
-          this.decoderState.notifyGap();
-          this.reportBatch(batch, "decoder policy");
-        }
-        throw error;
-      }
-      if (batch.cursor === batch.samples.length) {
-        this.pendingBatch = void 0;
-        this.releaseBatchSamples(batch);
-        this.advanceWireObject(batch.wireObject);
-        batch.input = void 0;
-        batch.inputs = void 0;
-      }
-      return released;
-    }
-    /**
-    * Drop oldest whole groups when backlog exceeds maxBacklogGroups.
-    * Keeps the newest maxBacklogGroups groups, discards the rest.
-    * After shedding, notifies decoder that a gap occurred (needs keyframe).
-    */
-    shedBacklog() {
-      const revision = this.playbackRevision;
-      const inputs = this.inputState, dropped = inputs ? [] : void 0;
-      const groupIds = [...this.bufferedGroupCounts.keys()].sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
-      const excess = groupIds.length - this.maxBacklogGroups;
-      if (excess <= 0)
-        return;
-      const groupsToShed = groupIds.slice(0, excess);
-      const cutoff = groupsToShed[groupsToShed.length - 1] + 1n;
-      this.discardedObjects["backlog shed"] += this.buffer.discardBefore(cutoff);
-      for (const gid of groupsToShed) {
-        this.rememberSkippedGroup(gid);
-        this.bufferedGroupCounts.delete(gid);
-      }
-      for (const key of this.headerMap.keys()) {
-        const groupId = BigInt(key.split(":")[0]);
-        if (groupId < cutoff) {
-          this.forgetHeaders(key);
-          const input = inputs?.take(key);
-          if (input)
-            dropped?.push(input);
-        }
-      }
-      const lastShed = groupsToShed[groupsToShed.length - 1];
-      if (lastShed >= this.lastConsumedGroupId) {
-        this.lastConsumedGroupId = lastShed;
-      }
-      this.minAcceptGroupId = lastShed + 1n;
-      this.objectWait = void 0;
-      this.pruneDroppedObjects();
-      const decision = this.decoderState.notifyGap();
-      try {
-        this.emitFsmDecision(decision);
-        if (revision !== this.playbackRevision)
-          return;
-        this.onEvent({
-          type: "backlog_shed",
-          droppedGroups: excess,
-          remainingGroups: this.bufferedGroupCounts.size,
-          reason: `backlog exceeded ${this.maxBacklogGroups} groups`
-        });
-      } finally {
-        inputs?.reportAll(dropped, "backlog shed");
-      }
-    }
-    /**
-    * Whether late encoded VIDEO may be discarded before it reaches the decoder.
-    *
-    * Only explicitly discardable, non-independent frames may be. Everything
-    * else is NOT PROVEN SAFE TO DISCARD and is therefore preserved
-    * conservatively: RFC 9626 §3.1 defines D=1 as the sender asserting the
-    * frame can be removed while the stream stays decodable, so D=0 does not
-    * prove the frame is a reference — it means the receiver has no assurance
-    * that discarding it is safe. Absent marking is treated the same way, and
-    * an independent frame is preserved even if it also claims to be
-    * discardable.
-    *
-    * Lateness of decoded OUTPUT remains the output stage's decision.
-    *
-    * @see draft-ietf-moq-loc-01 §2.3.2.2 (Video Frame Marking)
-    */
-    isPreDecodeDroppable(marking) {
-      if (marking === void 0)
-        return false;
-      if (marking.independent)
-        return false;
-      return marking.discardable === true;
-    }
-    /**
-    * Attempt to evict a lower-importance object to make room.
-    * @returns true if the incoming object was inserted.
-    * @see draft-ietf-moq-transport-16 §7 (Priority-based dropping)
-    */
-    tryEvictAndInsert(obj, headers, inputs, token, dropped) {
-      const evicted = this.buffer.evictLowestImportance();
-      if (!evicted)
-        return false;
-      if (evicted.publisherPriority > obj.publisherPriority) {
-        this.discardedObjects["buffer eviction"]++;
-        this.decrementGroupCount(evicted.groupId);
-        const evictedKey = `${evicted.groupId}:${evicted.objectId}`;
-        this.forgetHeaders(evictedKey);
-        const evictedInput = inputs?.take(evictedKey);
-        if (evictedInput)
-          dropped?.push(evictedInput);
-        this.buffer.insert(obj);
-        const key = `${obj.groupId}:${obj.objectId}`;
-        this.headerMap.set(key, headers ?? {});
-        inputs?.remember(key, token);
-        const count = this.bufferedGroupCounts.get(obj.groupId) ?? 0;
-        this.bufferedGroupCounts.set(obj.groupId, count + 1);
-        this.rememberDroppedObject(evicted);
-        return true;
-      } else {
-        this.buffer.insert(evicted);
-        return false;
-      }
-    }
-    forgetHeaders(key) {
-      if (this.initialSampleKey === key)
-        this.initialSampleKey = void 0;
-      this.headerMap.delete(key);
-      const batch = this.takeSampleBatch(key);
-      if (batch)
-        this.releaseBatchSamples(batch);
-      const backfill = this.backfillObjects;
-      backfill?.delete(key);
-      if (backfill?.size === 0)
-        this.backfillObjects = void 0;
-    }
-    processDataObject(obj) {
-      const key = `${obj.groupId}:${obj.objectId}`;
-      const headers = this.headerMap.get(key) ?? {};
-      const backfill = this.backfillObjects?.has(key) === true;
-      this.forgetHeaders(key);
-      const inputs = this.inputState, input = inputs?.take(key);
-      this.processSample(obj, headers, backfill, inputs, input);
-    }
-    reportSample(inputs, input, batch, reason) {
-      if (batch)
-        this.reportBatch(batch, reason);
-      else {
-        this.discardedObjects[reason]++;
-        inputs?.report(input, reason);
-      }
-    }
-    /** The one sync/timing/decoder/FSM path for LOC and explicit coded units. */
-    processSample(obj, headers, backfill, inputs, input, codedChunk, batch) {
-      const revision = this.playbackRevision;
-      const config = this.mediaType === "video" ? headers.videoConfig : headers.audioConfig;
-      if (config) {
-        const configDecision = this.decoderState.configure(config);
-        if (configDecision.action === "configure") {
-          this.onCommand({
-            type: "configure",
-            mediaType: this.mediaType,
-            config
-          });
-        }
-      }
-      if (revision !== this.playbackRevision) {
-        this.reportSample(inputs, input, batch, "decoder reset");
-        return;
-      }
-      const videoTimingSource = this.videoTimingSource;
-      const audioTimingSource = this.audioTimingSource;
-      const captureTimestamp = headers.captureTimestamp;
-      let audioRenderTiming;
-      if (this.mediaType === "audio") {
-        try {
-          const capture = audioTimingSource.captureOutputTiming;
-          if (capture !== void 0) {
-            const captured = captureTimestamp === void 0 ? null : capture.call(audioTimingSource, captureTimestamp);
-            if (revision !== this.playbackRevision || audioTimingSource !== this.audioTimingSource) {
-              this.reportSample(inputs, input, batch, "decoder reset");
-              return;
-            }
-            if (captured == null) {
-              this.reportSample(inputs, input, batch, "decoder policy");
-              return;
-            }
-            audioRenderTiming = captured;
-          }
-        } catch {
-          this.reportSample(inputs, input, batch, revision === this.playbackRevision ? "decoder policy" : "decoder reset");
-          return;
-        }
-      }
-      const originalTimeline = this.mediaType === "video" ? videoTimingSource === this.sync : audioTimingSource === this.sync;
-      let videoRenderTiming;
-      if (this.mediaType === "video" && !originalTimeline) {
-        try {
-          const capture = videoTimingSource.captureVideoOutputTiming;
-          if (capture !== void 0) {
-            const captured = captureTimestamp === void 0 ? null : capture.call(videoTimingSource, captureTimestamp);
-            if (revision !== this.playbackRevision || this.videoTimingSource !== videoTimingSource) {
-              this.reportSample(inputs, input, batch, "decoder reset");
-              return;
-            }
-            if (captured == null) {
-              this.reportSample(inputs, input, batch, "decoder policy");
-              return;
-            }
-            const recompute = captured.recomputeRenderTimeUs;
-            if (revision !== this.playbackRevision || this.videoTimingSource !== videoTimingSource) {
-              this.reportSample(inputs, input, batch, "decoder reset");
-              return;
-            }
-            if (typeof recompute !== "function") {
-              this.reportSample(inputs, input, batch, "decoder policy");
-              return;
-            }
-            videoRenderTiming = captured;
-          }
-        } catch {
-          this.reportSample(inputs, input, batch, revision !== this.playbackRevision || this.videoTimingSource !== videoTimingSource ? "decoder reset" : "decoder policy");
-          return;
-        }
-      }
-      if (originalTimeline && headers.captureTimestamp !== void 0 && !this.sync.hasReference) {
-        if (this.mediaType === "audio") {
-          this.sync.setAudioReference(headers.captureTimestamp);
-        } else if (this._videoOnly) {
-          this.sync.setVideoReference(headers.captureTimestamp);
-        }
-      }
-      if (!originalTimeline && captureTimestamp !== void 0 && !this.sync.hasReference) {
-        if (this.mediaType === "audio")
-          audioTimingSource.establishReference?.(captureTimestamp);
-        else
-          videoTimingSource.establishReference?.(captureTimestamp);
-      }
-      if (revision !== this.playbackRevision) {
-        this.reportSample(inputs, input, batch, "decoder reset");
-        return;
-      }
-      if (audioRenderTiming !== void 0 && audioTimingSource !== this.audioTimingSource) {
-        this.reportSample(inputs, input, batch, "decoder reset");
-        return;
-      }
-      const videoMarking = this.mediaType === "video" ? headers.videoFrameMarking ?? ((codedChunk ? codedChunk.type === "key" : obj.objectId === 0n) ? {
-        independent: true,
-        startOfFrame: true,
-        endOfFrame: true,
-        discardable: false,
-        baseLayerSync: false,
-        temporalId: 0
-      } : void 0) : void 0;
-      let renderTimeUs;
-      if (headers.captureTimestamp !== void 0) {
-        let outputDelayUs = 0;
-        if (this.mediaType === "audio" && originalTimeline && this.getAudioPlayoutDelayUs) {
-          try {
-            outputDelayUs = this.getAudioPlayoutDelayUs();
-            if (!Number.isFinite(outputDelayUs) || outputDelayUs < 0)
-              throw new RangeError("Invalid audio playout delay");
-          } catch {
-            this.reportSample(inputs, input, batch, revision === this.playbackRevision ? "decoder policy" : "decoder reset");
-            return;
-          }
-          if (revision !== this.playbackRevision || audioTimingSource !== this.audioTimingSource) {
-            this.reportSample(inputs, input, batch, "decoder reset");
-            return;
-          }
-        }
-        let timing = this.mediaType === "video" ? videoTimingSource.computeVideoRenderTime(headers.captureTimestamp) : originalTimeline && this.getAudioPlayoutDelayUs ? this.sync.computeAudioRenderTime(headers.captureTimestamp, outputDelayUs) : (audioRenderTiming === void 0 ? this.audioTimingSource : audioTimingSource).computeAudioRenderTime(headers.captureTimestamp);
-        if (this.mediaType === "audio" && (originalTimeline && this.getAudioPlayoutDelayUs || audioRenderTiming !== void 0) && (revision !== this.playbackRevision || audioTimingSource !== this.audioTimingSource)) {
-          this.reportSample(inputs, input, batch, "decoder reset");
-          return;
-        }
-        let absorbed = false;
-        if (this.mediaType === "audio" && originalTimeline && !backfill && timing) {
-          try {
-            absorbed = this._lateAudioHandler?.(timing.shouldDrop ? timing.offsetUs + outputDelayUs : 0, obj) === true;
-          } catch {
-            this.reportSample(inputs, input, batch, "decoder policy");
-            return;
-          }
-          if (revision !== this.playbackRevision || audioTimingSource !== this.audioTimingSource) {
-            this.reportSample(inputs, input, batch, "decoder reset");
-            return;
-          }
-        }
-        if (absorbed)
-          timing = this.sync.computeAudioRenderTime(headers.captureTimestamp, outputDelayUs);
-        if (timing === null) {
-          if (!originalTimeline) {
-            this.reportSample(inputs, input, batch, "decoder policy");
-            return;
-          }
-          renderTimeUs = 0;
-        } else if (timing.shouldDrop) {
-          if (originalTimeline && timing.offsetUs < -5e6) {
-            renderTimeUs = this.clock.now();
-          } else if (this.mediaType === "video" && !this.isPreDecodeDroppable(videoMarking)) {
-            renderTimeUs = originalTimeline ? this.clock.now() : timing.renderTimeUs;
-          } else {
-            if (revision !== this.playbackRevision || audioTimingSource !== this.audioTimingSource) {
-              this.reportSample(inputs, input, batch, "decoder reset");
-              return;
-            }
-            const retimed = absorbed ? this.sync.computeAudioRenderTime(headers.captureTimestamp, outputDelayUs) : null;
-            if (retimed === null || retimed.shouldDrop) {
-              this.reportSample(inputs, input, batch, "late frame");
-              return;
-            }
-            renderTimeUs = retimed.renderTimeUs;
-          }
-        } else if (originalTimeline && timing.offsetUs > 5e6) {
-          renderTimeUs = this.clock.now();
-        } else {
-          renderTimeUs = timing.renderTimeUs;
-        }
-      } else {
-        if (!originalTimeline) {
-          this.reportSample(inputs, input, batch, "decoder policy");
-          return;
-        }
-        renderTimeUs = this.clock.now();
-      }
-      if (originalTimeline && !backfill && headers.captureTimestamp !== void 0) {
-        this.sync.observeCaptureTimestamp(headers.captureTimestamp, headers.timestampIsWallClock, this.mediaType);
-      }
-      if (revision !== this.playbackRevision) {
-        this.reportSample(inputs, input, batch, "decoder reset");
-        return;
-      }
-      if (this.mediaType === "video") {
-        const marking = videoMarking;
-        const payload = codedChunk?.data ?? obj.payload;
-        if (marking?.independent && this._videoCodec && payload.length > 5) {
-          const isKeyframe = isKeyframePayload(this._videoCodec, payload);
-          if (isKeyframe === false) {
-            this.onEvent({
-              type: "keyframe_validation_failed",
-              groupId: obj.groupId,
-              objectId: obj.objectId,
-              codec: this._videoCodec
-            });
-          }
-        }
-        const headersWithMarking = marking !== void 0 ? { ...headers, videoFrameMarking: marking } : headers;
-        const chunk = codedChunk ?? toVideoChunkInit(obj.payload, headersWithMarking);
-        if (revision !== this.playbackRevision) {
-          this.reportSample(inputs, input, batch, "decoder reset");
-          return;
-        }
-        if (originalTimeline && !backfill && this.decoderState.state === "needs_keyframe" && marking?.independent === true && headers.captureTimestamp !== void 0) {
-          this.sync.onVideoJoin(headers.captureTimestamp);
-          const recomputed = this.sync.computeVideoRenderTime(headers.captureTimestamp);
-          if (recomputed)
-            renderTimeUs = recomputed.renderTimeUs;
-        }
-        if (revision !== this.playbackRevision || this.videoTimingSource !== videoTimingSource) {
-          this.reportSample(inputs, input, batch, "decoder reset");
-          return;
-        }
-        const decision = this.decoderState.processVideoChunk(chunk, marking);
-        if (decision.action === "decode") {
-          if (revision !== this.playbackRevision || this.videoTimingSource !== videoTimingSource) {
-            this.reportSample(inputs, input, batch, "decoder reset");
-            return;
-          }
-          const renderTiming = videoRenderTiming ?? (!originalTimeline && captureTimestamp !== void 0 ? Object.freeze({ recomputeRenderTimeUs: () => videoTimingSource.computeVideoRenderTime(captureTimestamp)?.renderTimeUs ?? null }) : void 0);
-          const command = {
-            type: "decode_video",
-            ...input && inputs === this.inputState ? { inputToken: input } : {},
-            chunk: decision.chunk,
-            renderTimeUs,
-            ...headers.captureTimestamp !== void 0 ? { captureTimestampUs: headers.captureTimestamp } : {}
-          };
-          if (batch)
-            batch.submitted++;
-          if (decision.chunk.type === "key")
-            this._keyframesSubmitted++;
-          this.onCommand(renderTiming ? { ...command, renderTiming } : command);
-        } else if (decision.action === "skip") {
-          this.reportSample(inputs, input, batch, decision.reason === "waiting for keyframe" ? "awaiting keyframe" : "decoder policy");
-          if (revision !== this.playbackRevision)
-            return;
-          if (decision.reason === "waiting for keyframe" && obj.groupId !== this.lastKeyframeWaitingGroupId) {
-            this.lastKeyframeWaitingGroupId = obj.groupId;
-            this.onEvent({ type: "keyframe_waiting", groupId: obj.groupId });
-          }
-        }
-      } else {
-        const chunk = codedChunk ?? toAudioChunkInit(obj.payload, headers);
-        if (revision !== this.playbackRevision) {
-          this.reportSample(inputs, input, batch, "decoder reset");
-          return;
-        }
-        const decision = this.decoderState.processAudioChunk(chunk);
-        if (decision.action === "decode") {
-          if (batch)
-            batch.submitted++;
-          this.onCommand({
-            type: "decode_audio",
-            ...audioRenderTiming ? { renderTiming: audioRenderTiming } : {},
-            ...input && inputs === this.inputState ? { inputToken: input } : {},
-            chunk: decision.chunk,
-            renderTimeUs
-          });
-        } else {
-          this.reportSample(inputs, input, batch, "decoder policy");
-        }
-      }
-    }
-    emitFsmDecision(decision) {
-      if (decision.action === "reset") {
-        this.onCommand({
-          type: "reset",
-          mediaType: this.mediaType,
-          reason: decision.reason ?? "gap"
-        });
-      } else if (decision.action === "flush") {
-        this.onCommand({
-          type: "flush",
-          mediaType: this.mediaType
-        });
-      }
-    }
-    discardBefore(groupId) {
-      this.objectWait = void 0;
-      const inputs = this.inputState, dropped = inputs ? [] : void 0;
-      this.discardedObjects["skipped"] += this.buffer.discardBefore(groupId);
-      for (const [gid] of this.bufferedGroupCounts) {
-        if (gid < groupId) {
-          this.bufferedGroupCounts.delete(gid);
-        }
-      }
-      for (const [key] of this.headerMap) {
-        const colonIdx = key.indexOf(":");
-        const gid = BigInt(key.slice(0, colonIdx));
-        if (gid < groupId) {
-          this.forgetHeaders(key);
-          const input = inputs?.take(key);
-          if (input)
-            dropped?.push(input);
-        }
-      }
-      this.pruneDroppedObjects();
-      inputs?.reportAll(dropped, "skipped");
-    }
-    decrementGroupCount(groupId) {
-      const count = this.bufferedGroupCounts.get(groupId);
-      if (count !== void 0) {
-        if (count <= 1) {
-          this.bufferedGroupCounts.delete(groupId);
-        } else {
-          this.bufferedGroupCounts.set(groupId, count - 1);
-        }
-      }
-    }
-  };
-
-  // ../playback/dist/delivery-lag-detector.js
-  var BUCKET_US = 1e6;
-  var MAX_SAMPLES = 4096;
-  var MAX_BUCKETS = 64;
-  function finite(value) {
-    if (!Number.isFinite(value))
-      throw new RangeError("Delivery lag values and arithmetic must be finite");
-    return value;
-  }
-  function duration(value) {
-    if (finite(value) < 0)
-      throw new RangeError("Delivery lag configuration must be nonnegative");
-    return value;
-  }
-  var DeliveryLagDetector = class {
-    windowUs;
-    retentionUs;
-    excessThresholdUs;
-    baseHistoryUs;
-    discontinuityUs;
-    samples = [];
-    buckets = [];
-    latestCaptureUs = null;
-    lastClockUs = null;
-    /** Latest observation refused when an evidence epoch exceeded capacity. */
-    refusedThroughUs = null;
-    constructor(config) {
-      this.windowUs = duration(config?.windowUs ?? 5e5);
-      this.retentionUs = finite(2 * this.windowUs);
-      this.excessThresholdUs = duration(config?.excessThresholdUs ?? 3e5);
-      this.baseHistoryUs = duration(config?.baseHistoryUs ?? 6e7);
-      this.discontinuityUs = duration(config?.discontinuityUs ?? 1e6);
-    }
-    /**
-     * Record capture/arrival microseconds. Invalid inputs, backward receiver
-     * time or overflowing arithmetic throw RangeError before state changes.
-     * Capacity refusal discards evidence without throwing.
-     */
-    record(captureUs, arrivalUs) {
-      finite(captureUs);
-      this.validateClock(arrivalUs);
-      const lagUs = finite(arrivalUs - captureUs);
-      const keepFrom = finite(arrivalUs - this.retentionUs);
-      const baseFrom = finite(arrivalUs - this.baseHistoryUs);
-      const bucketStart = finite(Math.floor(arrivalUs / BUCKET_US) * BUCKET_US);
-      finite(bucketStart + BUCKET_US);
-      const captureReset = this.latestCaptureUs !== null && captureUs < finite(this.latestCaptureUs - this.discontinuityUs);
-      this.lastClockUs = arrivalUs;
-      if (captureReset)
-        this.clearEvidence();
-      this.expireRefusal(keepFrom);
-      if (this.windowUs === 0 || this.baseHistoryUs === 0)
-        return;
-      this.expireSamples(keepFrom);
-      this.expireBuckets(baseFrom);
-      const last = this.buckets[this.buckets.length - 1];
-      const newBucket = last === void 0 || last.startUs !== bucketStart;
-      if (this.samples.length >= MAX_SAMPLES || newBucket && this.buckets.length >= MAX_BUCKETS) {
-        this.clearEvidence();
-        this.refusedThroughUs = arrivalUs;
-        return;
-      }
-      this.latestCaptureUs = this.latestCaptureUs === null ? captureUs : Math.max(this.latestCaptureUs, captureUs);
-      this.samples.push({ arrivalUs, lagUs });
-      if (newBucket)
-        this.buckets.push({ startUs: bucketStart, minLagUs: lagUs });
-      else
-        last.minLagUs = Math.min(last.minLagUs, lagUs);
-    }
-    /**
-     * Recent minimum minus the approximate baseline (µs). Null means unknown:
-     * no recent arrivals, zero window/history, or incomplete overflow coverage.
-     */
-    excessLagUs(nowUs) {
-      return this.query(nowUs).excess;
-    }
-    /** A rising excess above threshold. False also includes unknown evidence. */
-    isCongested(nowUs) {
-      const { excess, rising } = this.query(nowUs);
-      return excess !== null && excess > this.excessThresholdUs && rising;
-    }
-    /** Release all evidence and begin a new receiver-clock epoch. */
-    reset() {
-      this.clearEvidence();
-      this.lastClockUs = null;
-      this.refusedThroughUs = null;
-    }
-    query(nowUs) {
-      this.validateClock(nowUs);
-      const recentFrom = finite(nowUs - this.windowUs);
-      const keepFrom = finite(nowUs - this.retentionUs);
-      const baseFrom = finite(nowUs - this.baseHistoryUs);
-      const unavailable = this.windowUs === 0 || this.baseHistoryUs === 0 || this.refusedThroughUs !== null && keepFrom < this.refusedThroughUs;
-      const recent = this.windowMin(recentFrom, nowUs);
-      const previous = this.windowMin(keepFrom, recentFrom);
-      let excess = null;
-      if (!unavailable && recent !== null && this.buckets.length > 0) {
-        let base = this.buckets[0].minLagUs;
-        for (const bucket of this.buckets)
-          base = Math.min(base, bucket.minLagUs);
-        excess = finite(recent - base);
-      }
-      this.lastClockUs = nowUs;
-      this.expireRefusal(keepFrom);
-      this.expireSamples(keepFrom);
-      if (recent === null)
-        this.expireBuckets(baseFrom);
-      return { excess, rising: recent !== null && previous !== null && recent > previous };
-    }
-    validateClock(nowUs) {
-      finite(nowUs);
-      if (this.lastClockUs !== null && nowUs < this.lastClockUs) {
-        throw new RangeError("Delivery lag receiver time must be nondecreasing until reset");
-      }
-    }
-    clearEvidence() {
-      this.samples = [];
-      this.buckets = [];
-      this.latestCaptureUs = null;
-    }
-    expireRefusal(keepFrom) {
-      if (this.refusedThroughUs !== null && keepFrom >= this.refusedThroughUs)
-        this.refusedThroughUs = null;
-    }
-    expireSamples(keepFrom) {
-      let drop = 0;
-      while (drop < this.samples.length && this.samples[drop].arrivalUs <= keepFrom)
-        drop++;
-      if (drop > 0)
-        this.samples = this.samples.slice(drop);
-    }
-    expireBuckets(baseFrom) {
-      while (this.buckets.length > 0 && this.buckets[0].startUs + BUCKET_US <= baseFrom)
-        this.buckets.shift();
-    }
-    windowMin(fromUs, toUs) {
-      let min = null;
-      for (const sample of this.samples) {
-        if (sample.arrivalUs <= fromUs || sample.arrivalUs > toUs)
-          continue;
-        if (min === null || sample.lagUs < min)
-          min = sample.lagUs;
-      }
-      return min;
-    }
-  };
-
-  // ../playback/dist/buffer-based-controller.js
-  var BufferBasedController = class {
-    ladder;
-    lowThresholdUs;
-    /** Kept for future temporal-buffer mode (playout buffer, not jitter buffer). */
-    highThresholdUs;
-    upshiftMultiple;
-    currentIndex;
-    constructor(config) {
-      this.ladder = config.ladder;
-      this.lowThresholdUs = config.lowThresholdUs;
-      this.highThresholdUs = config.highThresholdUs;
-      this.upshiftMultiple = config.upshiftBandwidthMultiple ?? 2.25;
-      this.currentIndex = config.initialIndex;
-    }
-    /** Current ladder index. */
-    get index() {
-      return this.currentIndex;
-    }
-    /** Current track. */
-    get currentTrack() {
-      return this.ladder[this.currentIndex];
-    }
-    /**
-     * Evaluate buffer depth + bandwidth and return an ABR decision.
-     *
-     * Called periodically (e.g., every tick or every group arrival).
-     */
-    /**
-     * Evaluate buffer depth + bandwidth and return an ABR recommendation.
-     *
-     * Does NOT mutate internal state — the caller must call
-     * {@link commitDownshift} or {@link commitUpshift} after a
-     * confirmed switch. This prevents index drift when async switches
-     * fail or are aborted.
-     */
-    evaluate(signals) {
-      if (signals.bufferDepthUs < this.lowThresholdUs) {
-        if (this.currentIndex < this.ladder.length - 1) {
-          return { action: "downshift", targetIndex: this.currentIndex + 1 };
-        }
-        return { action: "hold" };
-      }
-      if (this.currentIndex > 0 && signals.bufferDepthUs >= this.highThresholdUs) {
-        const higherTrack = this.ladder[this.currentIndex - 1];
-        const targetBitrate = higherTrack.bitrateKbps;
-        if (Number.isFinite(targetBitrate) && targetBitrate > 0 && signals.bandwidthEstimateKbps > targetBitrate * this.upshiftMultiple) {
-          return { action: "upshift", targetIndex: this.currentIndex - 1 };
-        }
-      }
-      return { action: "hold" };
-    }
-    /** Confirm a downshift — advances index to the lower track. */
-    commitDownshift() {
-      if (this.currentIndex < this.ladder.length - 1)
-        this.currentIndex++;
-    }
-    /** Confirm an upshift — moves index to the higher track. */
-    commitUpshift() {
-      if (this.currentIndex > 0)
-        this.currentIndex--;
-    }
-    /** Reset to a specific ladder index (e.g., after manual selection). */
-    setIndex(index2) {
-      this.currentIndex = Math.max(0, Math.min(index2, this.ladder.length - 1));
-    }
-  };
 
   // ../player/dist/command-dispatcher.js
   var QUEUE_HIGH_THRESHOLD = 8;
@@ -29428,679 +30227,11 @@ var PlayaPlayer = (() => {
     }
   }
 
-  // ../player/dist/prepared-output-evidence.js
-  var PreparedOutputEvidence = class {
-    packaging;
-    role;
-    codec;
-    sourcePresentationTimeUs = null;
-    firstPresentationTimeUs = null;
-    /** First retained object needed for the usable chunk, including a split moof. */
-    firstUsableLocation = null;
-    context;
-    decoder;
-    moofs = /* @__PURE__ */ new Map();
-    usable(timeUs, groupId, objectId) {
-      this.sourcePresentationTimeUs = timeUs;
-      if (this.firstPresentationTimeUs === null) {
-        this.firstPresentationTimeUs = timeUs;
-        this.firstUsableLocation = Object.freeze({ groupId, objectId });
-      }
-    }
-    constructor(packaging, role = "audio", codec) {
-      this.packaging = packaging;
-      this.role = role;
-      this.codec = codec;
-    }
-    setInit(bytes) {
-      if (this.packaging === "loc")
-        return;
-      this.context = parseLocmafTrackContext(bytes);
-      if (this.packaging === "locmaf")
-        this.decoder = new LocmafTrackDecoder(bytes);
-    }
-    inspect(obj, headers) {
-      if (obj.kind !== "data" || !obj.payload.byteLength)
-        return false;
-      if (this.packaging === "loc") {
-        if (headers?.captureTimestamp === void 0)
-          throw new Error(`Target ${this.role} has no source timestamp`);
-        if (this.role === "video") {
-          if (!(headers.videoFrameMarking?.independent ?? BigInt(obj.objectId) === 0n))
-            return false;
-          const nalCodec = this.codec && /^(avc1|avc3|hvc1|hev1)(\.|$)/i.test(this.codec);
-          const ambiguousPrefix = nalCodec && obj.payload[0] === 0 && obj.payload[1] === 0 && obj.payload[2] === 1;
-          if (this.codec && !ambiguousPrefix && isKeyframePayload(this.codec, obj.payload) === false)
-            return false;
-        }
-        this.usable(headers.captureTimestamp, BigInt(obj.groupId), BigInt(obj.objectId));
-        return true;
-      }
-      return this.inspectCmaf(obj.payload, BigInt(obj.groupId), BigInt(obj.objectId));
-    }
-    inspectCmaf(payload, groupId, objectId = 0n) {
-      if (!this.context)
-        return false;
-      let bytes = payload;
-      if (this.packaging === "locmaf") {
-        const result = this.decoder.push(groupId, objectId, bytes);
-        if (result.kind === "rejected")
-          throw result.error;
-        bytes = result.bytes;
-      }
-      if (isCmafHeader(bytes))
-        return false;
-      const group = groupId;
-      let firstObject = objectId;
-      const type = String.fromCharCode(...bytes.subarray(4, 8));
-      const moof = this.moofs.get(group);
-      if (moof) {
-        this.moofs.delete(group);
-        firstObject = moof.objectId;
-        const combined = new Uint8Array(moof.bytes.byteLength + bytes.byteLength);
-        combined.set(moof.bytes);
-        combined.set(bytes, moof.bytes.byteLength);
-        bytes = combined;
-      } else if (type === "mdat")
-        return false;
-      const reads = readCmafObjectSamples(bytes, this.context);
-      if (reads === null) {
-        this.moofs.set(group, { bytes, objectId: firstObject });
-        return false;
-      }
-      for (const read of reads) {
-        const { durations, sizes } = read.effective;
-        if (!durations.length || sizes.length !== durations.length || durations.some((value) => value <= 0) || sizes.some((value) => value <= 0) || sizes.reduce((sum, size) => sum + size, 0) > read.mdat.byteLength) {
-          throw new Error(`Target ${this.role} has no complete coded samples`);
-        }
-      }
-      const first = reads[0];
-      if (this.role === "video" && (first.effective.flags[0] === void 0 || !isSyncSampleFlags(first.effective.flags[0])))
-        return false;
-      const sourceTimeUs = (first.effective.baseMediaDecodeTime + BigInt(first.effective.compositionTimeOffsets[0] ?? 0)) * 1000000n / BigInt(this.context.timescale);
-      this.usable(sourceTimeUs, group, firstObject);
-      return true;
-    }
-  };
-
-  // ../player/dist/loc-seek-input.js
-  var LOC_SEEK_PROOF_BYTES = 256;
-  var MAX_ID = (1n << 64n) - 1n;
-  var typedByteLength2 = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "byteLength").get;
-  function snapshotSource(value) {
-    const { ticks, ticksPerSecond, domain } = value;
-    if (typeof ticks !== "bigint" || typeof ticksPerSecond !== "bigint" || ticksPerSecond <= 0n || domain !== "media" && domain !== "unix")
-      throw new TypeError("Invalid LOC placement source anchor");
-    return Object.freeze({ ticks, ticksPerSecond, domain });
-  }
-  function snapshotLocIndexedPlacement(value) {
-    const { sourceAnchor, mediaPts, timestampRounding } = value;
-    const anchor = snapshotSource(sourceAnchor);
-    if (!Number.isSafeInteger(mediaPts))
-      throw new RangeError("Invalid LOC placement media index");
-    if (timestampRounding !== "floor" && timestampRounding !== "nearest")
-      throw new TypeError("Invalid LOC placement rounding");
-    return Object.freeze({ sourceAnchor: anchor, mediaPts, timestampRounding });
-  }
-  function snapshotLocResumePoint(value) {
-    const { source: requestedSource, placement: requestedPlacement } = value;
-    const placement = snapshotLocIndexedPlacement(requestedPlacement), source = snapshotSource(requestedSource);
-    if (source.domain !== placement.sourceAnchor.domain)
-      throw new TypeError("LOC resume source domain differs from placement");
-    return Object.freeze({ source, placement });
-  }
-  function projectLocResumePoint(reference, destination) {
-    const observed = snapshotLocResumePoint(reference), placement = snapshotLocIndexedPlacement(destination);
-    const nominal = locIndexedTime(observed.placement, observed.source).nominalUs;
-    const anchor = placement.sourceAnchor;
-    const deltaTicks = timeFraction((nominal.numerator - BigInt(placement.mediaPts) * 1000n * nominal.denominator) * anchor.ticksPerSecond, nominal.denominator * 1000000n);
-    const source = Object.freeze({
-      ticks: anchor.ticks * deltaTicks.denominator + deltaTicks.numerator,
-      ticksPerSecond: anchor.ticksPerSecond * deltaTicks.denominator,
-      domain: anchor.domain
-    });
-    return Object.freeze({ source, placement });
-  }
-  function locIndexedTime(placement, point) {
-    const anchor = placement.sourceAnchor;
-    if (!Number.isSafeInteger(placement.mediaPts) || placement.timestampRounding !== "floor" && placement.timestampRounding !== "nearest" || typeof anchor.ticks !== "bigint" || typeof anchor.ticksPerSecond !== "bigint" || anchor.ticksPerSecond <= 0n || point.domain !== anchor.domain || point.domain !== "media" && point.domain !== "unix" || typeof point.ticks !== "bigint" || typeof point.ticksPerSecond !== "bigint" || point.ticksPerSecond <= 0n)
-      return null;
-    const denominator = point.ticksPerSecond * anchor.ticksPerSecond;
-    const delta = point.ticks * anchor.ticksPerSecond - anchor.ticks * point.ticksPerSecond;
-    const numerator = BigInt(placement.mediaPts) * 1000n * denominator + delta * 1000000n;
-    const nearest = placement.timestampRounding === "nearest";
-    return Object.freeze({
-      nominalUs: timeFraction(numerator, denominator),
-      lowerUs: timeFraction(numerator - (nearest ? 500n * denominator : 0n), denominator),
-      upperUs: timeFraction(numerator + (nearest ? 500n : 1000n) * denominator, denominator),
-      upperInclusive: nearest
-    });
-  }
-  function locIndexedPositionMs(placement, source) {
-    const time = locIndexedTime(placement, source);
-    if (time === null || time.nominalUs.numerator < 0n)
-      return null;
-    const { numerator, denominator: scale } = time.nominalUs;
-    const denominator = scale * 1000n, whole = numerator / denominator;
-    if (whole > BigInt(Number.MAX_SAFE_INTEGER))
-      return null;
-    const part = Number((numerator % denominator << 53n) / denominator) / 2 ** 53;
-    const value = Number(whole) + part;
-    return Number.isFinite(value) && value >= 0 ? value : null;
-  }
-  function timeFraction(numerator, denominator) {
-    let a = numerator < 0n ? -numerator : numerator, b = denominator;
-    while (b !== 0n) {
-      const rest = a % b;
-      a = b;
-      b = rest;
-    }
-    const divisor = a || 1n;
-    return Object.freeze({ numerator: numerator / divisor, denominator: denominator / divisor });
-  }
-  var LocSeekInput = class _LocSeekInput {
-    options;
-    evidence;
-    target;
-    items = [];
-    sampleObjects;
-    bytes = 0;
-    anchor = null;
-    preparingGroup;
-    inheritedAnchor = false;
-    cancelled = false;
-    lastObjectId = null;
-    lastSampleIndex = -1;
-    objectCount = 0;
-    closed = false;
-    retired = false;
-    busy = false;
-    activeInput;
-    constructor(options) {
-      const { role, codec, mediaPts, targetMs, timestampRounding, placementMode, resume: requestedResume, maxObjects, maxSamples = maxObjects, maxBytes, onDiscard } = options;
-      const resume = requestedResume === void 0 ? void 0 : snapshotLocResumePoint(requestedResume);
-      const location3 = Object.freeze({ groupId: options.location.groupId, objectId: options.location.objectId });
-      if (role !== "video" && role !== "audio")
-        throw new TypeError("Unknown LOC role");
-      if (!Number.isSafeInteger(mediaPts))
-        throw new RangeError("Seek index needs integral safe media milliseconds");
-      if (!Number.isFinite(targetMs) || targetMs < 0)
-        throw new RangeError("Invalid seek target");
-      if (timestampRounding !== "floor" && timestampRounding !== "nearest")
-        throw new TypeError("Unknown index rounding");
-      if (placementMode !== void 0 && placementMode !== "indexed-relative")
-        throw new TypeError("Unknown LOC placement mode");
-      if (![maxObjects, maxSamples, maxBytes].every((value) => Number.isSafeInteger(value) && value > 0))
-        throw new RangeError("Invalid preparation budget");
-      checkId(location3.groupId);
-      checkId(location3.objectId);
-      this.options = Object.freeze({
-        role,
-        ...codec === void 0 ? {} : { codec },
-        location: location3,
-        mediaPts,
-        targetMs,
-        timestampRounding,
-        ...placementMode === void 0 && resume === void 0 ? {} : { placementMode: "indexed-relative" },
-        ...resume === void 0 ? {} : { resume },
-        maxObjects,
-        maxSamples,
-        maxBytes,
-        ...onDiscard === void 0 ? {} : { onDiscard }
-      });
-      this.preparingGroup = location3.groupId;
-      this.evidence = new PreparedOutputEvidence("loc", role, codec);
-      const exact = nativeTimeUs(targetMs);
-      this.target = { numerator: exact.numerator, denominator: exact.denominator * 1000n };
-    }
-    get retainedObjectCount() {
-      return this.objectCount;
-    }
-    get retainedSampleCount() {
-      return this.items.length;
-    }
-    get retainedBytes() {
-      return this.bytes;
-    }
-    push(object, headers, input) {
-      this.available();
-      this.busy = true;
-      try {
-        const kind = object.kind;
-        this.current();
-        if (kind !== "data")
-          return;
-        this.activeInput = input;
-        if (this.sampleObjects)
-          throw new Error("Cannot mix raw LOC and sample-batch preparation");
-        if (this.objectCount >= this.options.maxObjects)
-          throw new Error("LOC preparation object budget exceeded");
-        if (this.items.length >= this.options.maxSamples)
-          throw new Error("LOC preparation sample budget exceeded");
-        const item = this.copyInput(object, headers, input);
-        this.admit(item);
-        this.activeInput = void 0;
-      } catch (error) {
-        this.retire("invalid media");
-        throw error;
-      } finally {
-        this.busy = false;
-      }
-    }
-    /**
-     * Admit already validated coded samples of ONE original wire Object. The
-     * first sample alone anchors its index (MSF-01 §7.1.1). The Object is copied
-     * once; sample storage/proofs have their own cumulative retained allowance.
-     * Empty Header carriers advance only the wire frontier, never readiness.
-     */
-    pushSamples(object, samples, input) {
-      this.available();
-      this.busy = true;
-      try {
-        this.activeInput = input;
-        if (this.items.length && !this.sampleObjects)
-          throw new Error("Cannot mix raw LOC and sample-batch preparation");
-        if (this.objectCount >= this.options.maxObjects)
-          throw new Error("LOC preparation object budget exceeded");
-        const { groupId, objectId } = object;
-        checkId(groupId);
-        checkId(objectId);
-        this.current();
-        if (groupId !== this.preparingGroup)
-          throw new Error("LOC group changed without explicit closure");
-        if (this.lastObjectId !== null && objectId <= this.lastObjectId)
-          throw new Error("LOC inputs are not in decode Object order");
-        const owned = this.copyCarrier(object, { groupId, objectId });
-        const count = samples.length;
-        this.current();
-        if (!Number.isSafeInteger(count) || count < 0 || count > this.options.maxSamples - this.items.length)
-          throw new Error("LOC preparation sample budget exceeded");
-        const capturedSamples = [];
-        for (let index2 = 0; index2 < count; index2++) {
-          const sample = samples[index2];
-          this.current();
-          if (!sample || sample.sampleIndex !== index2)
-            throw new Error("Invalid flat sample index");
-          const captured = { sampleIndex: index2, headers: sample.headers, chunk: sample.chunk };
-          const item = this.copyInput(owned, captured.headers, input, captured, owned);
-          this.current();
-          this.admit(item);
-          capturedSamples.push(Object.freeze({ sampleIndex: index2, headers: item.headers, chunk: item.chunk }));
-        }
-        if (!count) {
-          this.lastObjectId = objectId;
-          this.lastSampleIndex = -1;
-          this.objectCount++;
-        }
-        (this.sampleObjects ??= []).push(Object.freeze({
-          object: owned,
-          samples: Object.freeze(capturedSamples),
-          ...input === void 0 ? {} : { input }
-        }));
-        this.activeInput = void 0;
-      } catch (error) {
-        this.retire("invalid media");
-        throw error;
-      } finally {
-        this.busy = false;
-      }
-    }
-    admit(item) {
-      this.current();
-      if (item.object.groupId !== this.preparingGroup)
-        throw new Error("LOC group changed without explicit closure");
-      const sameObject = item.object.objectId === this.lastObjectId;
-      if (this.lastObjectId !== null && (item.object.objectId < this.lastObjectId || sameObject && (item.sampleIndex === void 0 || item.sampleIndex !== this.lastSampleIndex + 1)))
-        throw new Error("LOC inputs are not in decode Object order");
-      const domain = this.anchor?.domain ?? this.options.resume?.source.domain ?? this.items[0]?.sourceTimestamp.domain;
-      if (this.options.placementMode && domain !== void 0 && item.sourceTimestamp.domain !== domain) {
-        throw new Error("LOC source domain changed within indexed placement");
-      }
-      if (!this.items.length) {
-        const independent = item.sampleIndex === void 0 ? this.evidence?.inspect(item.object, item.headers) : this.options.role === "audio" || item.chunk.type === "key" && (!this.options.codec || isKeyframePayload(this.options.codec, item.chunk.data) !== false);
-        if (!independent)
-          throw new Error("LOC retained prefix does not start with independently coded input");
-      }
-      this.current();
-      if (!this.inheritedAnchor && item.object.objectId === this.options.location.objectId && (item.sampleIndex === void 0 || item.sampleIndex === 0)) {
-        if (this.options.resume)
-          this.validateResumeAnchor(item.sourceTimestamp);
-        else if (!this.options.placementMode) {
-          const { ticks, ticksPerSecond } = item.sourceTimestamp;
-          const difference = ticks * 1000n - BigInt(this.options.mediaPts) * ticksPerSecond;
-          const matches = this.options.timestampRounding === "floor" ? difference >= 0n && difference < ticksPerSecond : 2n * (difference < 0n ? -difference : difference) <= ticksPerSecond;
-          if (!matches)
-            throw new Error("LOC indexed sample does not match its media timeline index");
-        }
-        this.anchor = item.sourceTimestamp;
-      } else if (!this.inheritedAnchor && this.anchor === null && item.object.objectId > this.options.location.objectId) {
-        throw new Error("LOC preparation omitted its exact indexed Object");
-      }
-      this.current();
-      this.items.push(item);
-      if (!sameObject)
-        this.objectCount++;
-      this.lastObjectId = item.object.objectId;
-      this.lastSampleIndex = item.sampleIndex ?? -1;
-    }
-    /** Caller-authoritative closure, never inferred from FIN or a sparse ObjectID. */
-    finishGroup(groupId) {
-      const anchor = this.closeGroup(groupId), placement = this.placementFor(anchor);
-      let selected;
-      for (const item of this.items) {
-        const source = item.sourceTimestamp;
-        const observed = this.options.resume?.source;
-        if (observed) {
-          if (source.ticks * observed.ticksPerSecond < observed.ticks * source.ticksPerSecond)
-            continue;
-        } else if (placement) {
-          const interval = locIndexedTime(placement, source);
-          if (interval.lowerUs.numerator * this.target.denominator < this.target.numerator * interval.lowerUs.denominator)
-            continue;
-        } else if (source.ticks * 1000000n * this.target.denominator < this.target.numerator * source.ticksPerSecond)
-          continue;
-        if (!selected || source.ticks * selected.sourceTimestamp.ticksPerSecond < selected.sourceTimestamp.ticks * source.ticksPerSecond)
-          selected = item;
-      }
-      if (!selected)
-        return Object.freeze({ kind: "need-more", reason: "target-not-in-closed-group" });
-      const result = Object.freeze({
-        kind: "ready",
-        anchor,
-        indexedLocation: this.options.location,
-        ...placement === void 0 ? {} : { placement },
-        selected: Object.freeze({
-          location: Object.freeze({ groupId: selected.object.groupId, objectId: selected.object.objectId }),
-          sourceTimestamp: selected.sourceTimestamp,
-          ...selected.sampleIndex === void 0 ? {} : { sampleIndex: selected.sampleIndex }
-        }),
-        items: Object.freeze(this.items),
-        ...this.sampleObjects ? { sampleObjects: Object.freeze(this.sampleObjects) } : {}
-      });
-      this.current();
-      this.clearPrefix();
-      this.anchor = null;
-      this.retired = true;
-      return result;
-    }
-    /**
-     * Transfer an entire closed encoded audio prefix, including preroll. Only
-     * the caller's actual decoded PCM can prove priming, trim and target coverage.
-     * Keep a live closed anchor context; push/finish require a successor helper.
-     */
-    finishAudioGroup(groupId) {
-      this.available();
-      if (this.options.role !== "audio")
-        throw new TypeError("LOC prefix transfer requires audio role");
-      const anchor = this.closeGroup(groupId), placement = this.placementFor(anchor);
-      const result = Object.freeze({
-        kind: "audio-prefix",
-        anchor,
-        indexedLocation: this.options.location,
-        ...placement === void 0 ? {} : { placement },
-        items: Object.freeze(this.items),
-        ...this.sampleObjects ? { sampleObjects: Object.freeze(this.sampleObjects) } : {}
-      });
-      this.current();
-      this.clearPrefix();
-      return result;
-    }
-    closeGroup(groupId) {
-      this.available();
-      if (groupId !== this.preparingGroup) {
-        this.retire("invalid media");
-        throw new Error("Wrong LOC group closure");
-      }
-      if (this.anchor === null || !this.items.length && !this.inheritedAnchor) {
-        this.retire("invalid media");
-        throw new Error("Closed LOC group has no exact indexed independent prefix");
-      }
-      this.closed = true;
-      return this.anchor;
-    }
-    placementFor(anchor) {
-      if (this.options.resume)
-        return this.options.resume.placement;
-      return this.options.placementMode ? Object.freeze({ sourceAnchor: anchor, mediaPts: this.options.mediaPts, timestampRounding: this.options.timestampRounding }) : void 0;
-    }
-    validateResumeAnchor(anchor) {
-      const predicted = locIndexedTime(this.options.resume.placement, anchor);
-      if (predicted === null)
-        throw new Error("LOC resume anchor source domain changed");
-      const indexed = locIndexedTime({
-        sourceAnchor: anchor,
-        mediaPts: this.options.mediaPts,
-        timestampRounding: this.options.timestampRounding
-      }, anchor);
-      const predictedEnd = predicted.upperUs.numerator * indexed.lowerUs.denominator - indexed.lowerUs.numerator * predicted.upperUs.denominator;
-      const indexedEnd = indexed.upperUs.numerator * predicted.lowerUs.denominator - predicted.lowerUs.numerator * indexed.upperUs.denominator;
-      if (predictedEnd < 0n || predictedEnd === 0n && !predicted.upperInclusive || indexedEnd < 0n || indexedEnd === 0n && !indexed.upperInclusive) {
-        throw new Error("LOC resume placement contradicts the new media timeline index");
-      }
-    }
-    /**
-     * Advance after need-more or transferred audio-prefix closure. The original
-     * indexed anchor/options survive, not a prefix or an invented later index.
-     * Each successor must establish its own independent prefix before readiness.
-     */
-    continueAt(groupId) {
-      this.current();
-      if (this.busy)
-        throw new Error("Reentrant LOC preparation is busy");
-      if (!this.closed || this.anchor === null)
-        throw new Error("LOC continuation requires a closed need-more or audio-prefix group");
-      checkId(groupId);
-      if (groupId <= this.preparingGroup)
-        throw new RangeError("LOC continuation group must increase");
-      const anchor = this.anchor;
-      this.retire("decoder reset");
-      if (this.cancelled)
-        throw new Error("LOC continuation was retired during cleanup");
-      const successor = new _LocSeekInput(this.options);
-      successor.preparingGroup = groupId;
-      successor.anchor = anchor;
-      successor.inheritedAnchor = true;
-      return successor;
-    }
-    /** Idempotent: only preparation-owned inputs are discarded. */
-    cancel() {
-      this.cancelled = true;
-      this.retire("decoder reset");
-    }
-    available() {
-      if (this.retired || this.closed)
-        throw new Error("LOC preparation is closed or retired");
-      if (this.busy)
-        throw new Error("Reentrant LOC preparation is busy");
-    }
-    current() {
-      if (this.retired)
-        throw new Error("LOC preparation was retired during input");
-    }
-    clearPrefix() {
-      this.items = [];
-      this.bytes = 0;
-      this.lastObjectId = null;
-      this.lastSampleIndex = -1;
-      this.objectCount = 0;
-      this.sampleObjects = void 0;
-      this.activeInput = void 0;
-      this.evidence = void 0;
-    }
-    copyInput(object, headers, input, sample, previous) {
-      const offered = previous ?? copyWireObject(object, (bytes) => bytes);
-      const scalar = {};
-      for (const key of ["captureTimestamp", "duration", "timestamp", "timescale", "timestampIsWallClock", "version"]) {
-        const value = headers[key];
-        if (value !== void 0)
-          Object.assign(scalar, { [key]: value });
-      }
-      const marking = headers.videoFrameMarking, level = headers.audioLevel;
-      const config = headers.videoConfig, audioConfig = headers.audioConfig, unknown = headers.unknown;
-      let cost = LOC_SEEK_PROOF_BYTES;
-      const charge = (amount) => {
-        if (!Number.isSafeInteger(amount) || amount < 0 || amount > this.options.maxBytes - this.bytes - cost) {
-          throw new Error("LOC preparation byte/proof budget exceeded");
-        }
-        cost += amount;
-      };
-      charge(0);
-      for (const value of [scalar.captureTimestamp, scalar.timestamp, scalar.timescale]) {
-        if (value !== void 0)
-          charge(bigintBytes(value));
-      }
-      const copyBytes2 = (data) => {
-        charge(typedByteLength2.call(data));
-        return new Uint8Array(data);
-      };
-      const owned = previous ?? copyWireObject(offered, copyBytes2);
-      if (!sample && !owned.payload.byteLength)
-        throw new Error("LOC input contains no coded payload");
-      const ownedConfig = config === void 0 ? void 0 : copyBytes2(config);
-      const ownedAudioConfig = audioConfig === void 0 ? void 0 : copyBytes2(audioConfig);
-      const extra = /* @__PURE__ */ new Map();
-      if (unknown)
-        for (const [id, value] of unknown) {
-          charge(32 + bigintBytes(id));
-          this.current();
-          if (typeof value === "bigint") {
-            charge(bigintBytes(value));
-            extra.set(id, value);
-          } else
-            extra.set(id, copyBytes2(value));
-        }
-      if (marking)
-        scalar.videoFrameMarking = Object.freeze({
-          startOfFrame: marking.startOfFrame,
-          endOfFrame: marking.endOfFrame,
-          independent: marking.independent,
-          discardable: marking.discardable,
-          baseLayerSync: marking.baseLayerSync,
-          temporalId: marking.temporalId,
-          ...marking.layerId === void 0 ? {} : { layerId: marking.layerId },
-          ...marking.tl0PicIdx === void 0 ? {} : { tl0PicIdx: marking.tl0PicIdx }
-        });
-      if (level)
-        scalar.audioLevel = Object.freeze({ voiceActivity: level.voiceActivity, level: level.level });
-      if (ownedConfig)
-        scalar.videoConfig = ownedConfig;
-      if (ownedAudioConfig)
-        scalar.audioConfig = ownedAudioConfig;
-      if (unknown)
-        scalar.unknown = extra;
-      const frozenHeaders = Object.freeze(scalar);
-      const supplied = sample?.chunk;
-      const base = supplied ? Object.freeze({
-        type: supplied.type,
-        timestamp: supplied.timestamp,
-        ...supplied.duration === void 0 ? {} : { duration: supplied.duration },
-        data: copyBytes2(supplied.data),
-        ...supplied.sourceTimestamp === void 0 ? {} : { sourceTimestamp: snapshotSource(supplied.sourceTimestamp) }
-      }) : this.options.role === "video" ? toVideoChunkInit(owned.payload, frozenHeaders) : toAudioChunkInit(owned.payload, frozenHeaders);
-      const source = base.sourceTimestamp;
-      const declaredMedia = source?.domain === "media" && scalar.timestamp !== void 0 && scalar.timescale !== void 0;
-      const placedUnix = this.options.placementMode === "indexed-relative" && source?.domain === "unix";
-      if (!source || !declaredMedia && !placedUnix) {
-        throw new Error("LOC readiness requires a consistent declared media source timestamp");
-      }
-      if (sample && (!base.data.byteLength || source.domain !== "media" || base.timestamp !== Number(source.ticks * 1000000n / source.ticksPerSecond) || scalar.timestamp !== source.ticks || scalar.timescale !== source.ticksPerSecond || scalar.captureTimestamp !== source.ticks * 1000000n / source.ticksPerSecond || this.options.role === "audio" && base.type !== "key" || this.options.role === "video" && scalar.videoFrameMarking?.independent !== (base.type === "key"))) {
-        throw new Error("Inconsistent coded sample timing or independence");
-      }
-      if (!Number.isSafeInteger(base.timestamp))
-        throw new Error("LOC decode timestamp is not safely representable");
-      if (base.duration !== void 0 && (!Number.isFinite(base.duration) || base.duration <= 0))
-        throw new Error("Invalid LOC duration");
-      this.current();
-      this.bytes += cost;
-      const chunk = Object.freeze({ ...base, ...!sample && this.options.role === "video" && !this.items.length ? { type: "key" } : {} });
-      return Object.freeze({
-        object: owned,
-        headers: frozenHeaders,
-        chunk,
-        sourceTimestamp: source,
-        ...sample === void 0 ? {} : { sampleIndex: sample.sampleIndex },
-        ...input === void 0 ? {} : { input }
-      });
-    }
-    copyCarrier(object, location3) {
-      let cost = LOC_SEEK_PROOF_BYTES;
-      const charge = (amount) => {
-        if (!Number.isSafeInteger(amount) || amount < 0 || amount > this.options.maxBytes - this.bytes - cost)
-          throw new Error("LOC preparation byte/proof budget exceeded");
-        cost += amount;
-      };
-      charge(0);
-      const owned = copyWireObject(object, (bytes) => {
-        charge(typedByteLength2.call(bytes));
-        return new Uint8Array(bytes);
-      }, location3);
-      this.current();
-      this.bytes += cost;
-      return owned;
-    }
-    retire(reason) {
-      if (this.retired)
-        return;
-      this.retired = true;
-      const items = this.items, carriers = this.sampleObjects, active = this.activeInput;
-      this.clearPrefix();
-      this.anchor = null;
-      const notify = this.options.onDiscard;
-      if (!notify)
-        return;
-      const inputs = new Set(items.flatMap((item) => item.input === void 0 ? [] : [item.input]));
-      if (carriers) {
-        for (const carrier of carriers)
-          if (carrier.input !== void 0)
-            inputs.add(carrier.input);
-      }
-      if (active !== void 0)
-        inputs.add(active);
-      for (const input of inputs) {
-        try {
-          const pending = notify(input, reason);
-          if (pending)
-            void Promise.resolve(pending).catch(() => {
-            });
-        } catch {
-        }
-      }
-    }
-  };
-  function copyWireObject(object, copy, location3) {
-    const groupId = location3?.groupId ?? object.groupId, objectId = location3?.objectId ?? object.objectId;
-    const { trackAlias, subgroupId, publisherPriority, payload, extensions, properties: properties2, subgroupContainsEndOfGroup, isFirstObjectInSubgroup } = object;
-    for (const id of [groupId, objectId, trackAlias, subgroupId])
-      checkId(id);
-    return Object.freeze({
-      kind: "data",
-      groupId,
-      objectId,
-      trackAlias,
-      subgroupId,
-      publisherPriority,
-      payload: copy(payload),
-      ...extensions === void 0 ? {} : { extensions: copy(extensions) },
-      ...properties2 === void 0 ? {} : { properties: copy(properties2) },
-      ...subgroupContainsEndOfGroup === void 0 ? {} : { subgroupContainsEndOfGroup },
-      ...isFirstObjectInSubgroup === void 0 ? {} : { isFirstObjectInSubgroup }
-    });
-  }
-  function checkId(value) {
-    if (typeof value !== "bigint" || value < 0n || value > MAX_ID)
-      throw new RangeError("Invalid LOC Location/identity integer");
-  }
-  function bigintBytes(value) {
-    if (typeof value !== "bigint")
-      throw new TypeError("Invalid LOC timestamp metadata");
-    return Math.max(1, Math.ceil((value < 0n ? -value : value).toString(16).length / 2));
-  }
-
   // ../player/dist/loc-seek-video-output.js
   function compare5(a, b) {
     return a.ticks * b.ticksPerSecond - b.ticks * a.ticksPerSecond;
   }
-  function milliseconds(point) {
+  function milliseconds2(point) {
     const scaled = point.ticks * 1000n, whole = scaled / point.ticksPerSecond;
     if (whole < 0n || whole > BigInt(Number.MAX_SAFE_INTEGER))
       return null;
@@ -30406,7 +30537,7 @@ var PlayaPlayer = (() => {
     }
     positionMs(point) {
       if (!this.placement)
-        return milliseconds(point);
+        return milliseconds2(point);
       return locIndexedPositionMs(this.placement, point);
     }
     observed(event) {
@@ -30653,13 +30784,14 @@ var PlayaPlayer = (() => {
         if (options.resume && !placement)
           throw new Error(`LOC resume lacks ${track.role} placement`);
         const resume = placement && options.resume ? projectLocResumePoint(options.resume.point, placement) : void 0;
+        const index2 = options.index.get(track.role);
         this.roles.set(track.role, {
           track,
           input: new LocSeekInput({
             role: track.role,
             ...track.info.codec ? { codec: track.info.codec } : {},
-            location: options.location,
-            mediaPts: options.mediaPts,
+            location: index2.location,
+            mediaPts: index2.mediaPts,
             targetMs: options.targetMs,
             timestampRounding: options.timestampRounding,
             placementMode: "indexed-relative",
@@ -30668,7 +30800,7 @@ var PlayaPlayer = (() => {
             maxBytes: 8 * 1024 * 1024,
             onDiscard: options.onDiscard
           }),
-          group: options.location.groupId,
+          group: index2.location.groupId,
           groupClosed: false,
           prepared: false,
           prefix: [],
@@ -30798,12 +30930,10 @@ var PlayaPlayer = (() => {
           ...inherited,
           tracks: [options.track],
           borrowed,
-          location: options.location,
-          mediaPts: options.mediaPts,
+          index: /* @__PURE__ */ new Map([["video", options]]),
           targetMs: options.cutMs,
           requiredPositionMs: options.cutMs,
           playing: true,
-          getTimelineEntries: options.getTimelineEntries,
           videoReplacement: { sync: graph.pipelines.syncController, placement, playbackDelayUs: () => graph.pipelines.getRenderCushionUs?.() ?? 0, onReady: options.onReady },
           isCurrent: current,
           adopt() {
@@ -31031,21 +31161,21 @@ var PlayaPlayer = (() => {
         return this.activeVideo.isEnding(role);
       return this.current() && this.roles.get(role)?.inputEnding === true;
     }
-    /** Check raw updates before location deduplication can hide a conflicting anchor. */
-    observeTimeline(entries) {
+    /** Check raw updates before location deduplication can hide a conflicting anchor.
+     * `roles` are those the updated timeline serves: another role's entry at an equal Location dates a different Object. */
+    observeTimeline(entries, roles2) {
       if (!this.current())
         return;
       try {
-        this.activeVideo?.observeTimeline(entries);
-        this.preparingVideo?.observeTimeline(entries);
-        for (const actor of this.retiringVideos)
-          actor.observeTimeline(entries);
+        for (const actor of roles2.includes("video") ? [this.activeVideo, this.preparingVideo, ...this.retiringVideos] : [])
+          actor?.observeTimeline(entries, roles2);
         for (const state of this.roles.values())
-          for (const entry of entries) {
-            const sample = state.indexedSamples.get(JSON.stringify(entry.location));
-            if (sample)
-              state.mapping = constrainLocTimelineMapping(state.mapping, sample, entry.mediaPts, this.options.timestampRounding);
-          }
+          if (roles2.includes(state.track.role))
+            for (const entry of entries) {
+              const sample = state.indexedSamples.get(JSON.stringify(entry.location));
+              if (sample)
+                state.mapping = constrainLocTimelineMapping(state.mapping, sample, entry.mediaPts, this.options.timestampRounding);
+            }
         if (this.frozen && this.frozenResume)
           this.frozenResume = Object.freeze({ ...this.frozenResume, ...this.snapshotMappings() });
       } catch (error) {
@@ -31287,7 +31417,7 @@ var PlayaPlayer = (() => {
           if ((!this.output || this.options.resume?.reference === "audio") && !this.positioned) {
             const time = this.readPositionMs();
             if (time !== null)
-              this.reportPosition(time, this.options.location);
+              this.reportPosition(time, (this.options.index.get("audio") ?? this.options.index.get("video")).location);
           }
         }
       } catch (error) {
@@ -31634,13 +31764,14 @@ var PlayaPlayer = (() => {
         }
       } else if (video?.anchor && video.selected) {
         const chosen = video.selected.selected.sourceTimestamp;
-        numerator = (chosen.ticks * video.anchor.ticksPerSecond - video.anchor.ticks * chosen.ticksPerSecond) * 1000000n;
+        const lead = BigInt(this.options.index.get("video").mediaPts - this.options.index.get("audio").mediaPts) * 1000n;
         denominator = chosen.ticksPerSecond * video.anchor.ticksPerSecond;
-        this.audioOffset = sourceUs(video.anchor) - anchor;
+        numerator = (chosen.ticks * video.anchor.ticksPerSecond - video.anchor.ticks * chosen.ticksPerSecond) * 1000000n + lead * denominator;
+        this.audioOffset = sourceUs(video.anchor) - anchor - lead;
       } else {
         const exact = nativeTimeUs(this.options.targetMs);
         denominator = exact.denominator * 1000n;
-        numerator = exact.numerator - BigInt(this.options.mediaPts) * 1000000n * exact.denominator + (this.options.timestampRounding === "nearest" ? 500n * denominator : 0n);
+        numerator = exact.numerator - BigInt(this.options.index.get("audio").mediaPts) * 1000000n * exact.denominator + (this.options.timestampRounding === "nearest" ? 500n * denominator : 0n);
       }
       if (!state.resume)
         this.audioBoundary = shiftedSourceUs(state.anchor, numerator, denominator);
@@ -31725,7 +31856,7 @@ var PlayaPlayer = (() => {
       this.observeIndexedSample(state, object, void 0, headers);
     }
     observeIndexedSample(state, object, source, headers) {
-      const entries = this.options.getTimelineEntries();
+      const entries = this.options.index.get(state.track.role).getTimelineEntries();
       this.assertCurrent();
       if (!entries)
         return;
@@ -47370,6 +47501,7 @@ var PlayaPlayer = (() => {
     _firstObjectReceivedMs = null;
     _decoderConfiguredMs = null;
     _firstFrameRenderedMs = null;
+    _startupJoin = null;
     // ── Quality ─────────────────────────────────────────────────
     _currentBitrate = 0;
     _currentResolution = null;
@@ -47444,10 +47576,12 @@ var PlayaPlayer = (() => {
       if (this._decoderConfiguredMs === null)
         this._decoderConfiguredMs = Date.now();
     }
-    /** Mark first video frame rendered. */
-    recordFirstFrameRendered() {
-      if (this._firstFrameRenderedMs === null)
-        this._firstFrameRenderedMs = Date.now();
+    /** Mark first video frame rendered, and commit the join decided for the original startup subscription. */
+    recordFirstFrameRendered(startupJoin = null) {
+      if (this._firstFrameRenderedMs !== null)
+        return;
+      this._firstFrameRenderedMs = Date.now();
+      this._startupJoin = startupJoin;
     }
     // ── Quality ─────────────────────────────────────────────────
     /**
@@ -47659,7 +47793,8 @@ var PlayaPlayer = (() => {
         catalogReceivedMs: relativeMs(this._catalogReceivedMs),
         firstObjectReceivedMs: relativeMs(this._firstObjectReceivedMs),
         decoderConfiguredMs: relativeMs(this._decoderConfiguredMs),
-        firstFrameRenderedMs: relativeMs(this._firstFrameRenderedMs)
+        firstFrameRenderedMs: relativeMs(this._firstFrameRenderedMs),
+        startupJoin: this._startupJoin
       } : null;
       let playbackDurationMs = this._accumulatedPlayMs;
       if (this._playing && this._playSegmentStartMs !== null) {
@@ -48266,6 +48401,7 @@ var PlayaPlayer = (() => {
     framesDropped = 0;
     hasMeasuredNativeVideoDrops = false;
     frameDenominator = 0;
+    totalVideoFrames;
     // Weak keys prevent restored owners being counted twice without retaining retired outputs.
     sampleFrameCounts(part) {
       if (this.finalDiagnostics)
@@ -48281,8 +48417,11 @@ var PlayaPlayer = (() => {
         const drops = (nativeDrops ?? 0) + lateDrops + (part.staleObjectsDiscardedFromSkippedGroups ?? 0) + Object.entries(part.objectsDiscardedBeforeDecodeByReason ?? {}).reduce((sum, [reason, count]) => ["treated as a replay", "stale group", "track superseded", "decoder reset"].includes(reason) ? sum : sum + count, 0);
         const denominator = nativeDrops !== void 0 || nativeTotal !== void 0 ? nativeTotal ?? 0 : drops - lateDrops;
         const previous = this.sampledFrameCounts.get(part) ?? [0, 0];
+        const added = Math.max(0, denominator - previous[1]);
         this.framesDropped += Math.max(0, drops - previous[0]);
-        this.frameDenominator += Math.max(0, denominator - previous[1]);
+        this.frameDenominator += added;
+        if (nativeTotal !== void 0)
+          this.totalVideoFrames = (this.totalVideoFrames ?? 0) + added;
         this.sampledFrameCounts.set(part, [Math.max(drops, previous[0]), Math.max(denominator, previous[1])]);
       } catch {
       }
@@ -48838,12 +48977,31 @@ var PlayaPlayer = (() => {
     pipelineSubscriptions = /* @__PURE__ */ new WeakMap();
     /** One initial retrieval and its completed/abandoned fence per issued owner. */
     warmMediaOwners = /* @__PURE__ */ new Map();
-    recordDeliveredObject(obj, pipeline) {
+    /** The original live startup subscription whose join the stats report: the playback inputs it registered under,
+     * its accepted Largest Group, and the Group of the first independent Object playback admitted from it.
+     * Provisional until the first frame takes it. Unset only before that subscription registers, so no later
+     * subscription can hold or revive it. */
+    startupJoin;
+    /** The Group decoding started from, if that subscription is still active and playback was not reset since it registered. */
+    takeStartupJoin() {
+      const join = this.startupJoin;
+      this.startupJoin = null;
+      if (!join || join.first === void 0 || join.inputs !== this.subscriptionManager?.mediaInputGeneration || this.activeSubscriptions.get(join.requestId) !== join.subscription)
+        return null;
+      if (!join.history || join.largest === null)
+        return "next-group";
+      return join.largest === void 0 ? null : join.first <= join.largest ? "current-group" : "next-group-fallback";
+    }
+    /** `independent`: decoding can start at this Object. The media-element gates admit video only from a sync Object (LOCMAF by its sync flag, CMAF by group position). */
+    recordDeliveredObject(obj, pipeline, independent = true) {
       if (obj.kind !== "data")
         return;
       const sub = this.deliverySubscriptions.get(BigInt(obj.trackAlias));
       if (!sub)
         return;
+      const join = this.startupJoin;
+      if (independent && join?.subscription === sub && join.first === void 0)
+        join.first = BigInt(obj.groupId);
       if (pipeline)
         this.pipelineSubscriptions.set(pipeline, sub);
       const previous = this.deliveredLocations.get(sub);
@@ -48870,7 +49028,7 @@ var PlayaPlayer = (() => {
         this.cancelWarmRange(owner);
       }
     }
-    armWarmMediaOwner(connection, requestId, prefixStart) {
+    armWarmMediaOwner(connection, requestId, prefixStart, deferHead = false) {
       const subscription = this.activeSubscriptions.get(requestId);
       if (!subscription)
         return null;
@@ -48886,6 +49044,12 @@ var PlayaPlayer = (() => {
       if (subscription.trackAlias !== null)
         owner.registration = this.subscriptionManager?.captureRoute(subscription.trackAlias) ?? null;
       this.warmMediaOwners.set(subscription, owner);
+      if (!deferHead)
+        this.startWarmMediaOwner(owner);
+      return owner;
+    }
+    startWarmMediaOwner(owner) {
+      const { prefixStart } = owner;
       const head = new WarmStartHead({
         clock: this.clock,
         ...prefixStart ? {
@@ -48919,7 +49083,6 @@ var PlayaPlayer = (() => {
       owner.head = head;
       if (!this.warmMediaOwnerCurrent(owner))
         head.retire();
-      return owner;
     }
     /** Retire only the bounded history request; its live subscription stays usable. */
     cancelWarmRange(owner) {
@@ -49490,16 +49653,36 @@ var PlayaPlayer = (() => {
      * so the set is bounded by the peer's concurrently-open streams.
      */
     droppedFetchStreams = /* @__PURE__ */ new Set();
-    /**
-     * Media timeline state — populated when catalog contains a mediatimeline track.
-     * Enables seek() via PTS→location lookup.
-     * @see draft-ietf-moq-msf-00 §7 (Media Timeline track)
-     */
-    timelineState = null;
-    /**
-     * Request ID of the timeline subscription (to exclude from seek REQUEST_UPDATE).
-     */
-    timelineRequestId = null;
+    timelines = /* @__PURE__ */ new Map();
+    roleTimeline = { video: null, audio: null };
+    primaryTimeline() {
+      return this.roleTimeline.video ?? this.roleTimeline.audio;
+    }
+    timelineFor(name, namespace) {
+      const catalog = this._catalogState;
+      const track = catalog && pickTimeline(catalog, name, namespace, namespaceFields(this.config.namespace), (candidate) => this.catalogTrackAllowed(candidate, catalog));
+      const record = track ? this.timelines.get(this.initKey(track)) : void 0;
+      return record?.state && record.source?.connection === this.connection ? record : null;
+    }
+    ownsTimeline(record) {
+      const source = record?.source;
+      return !!source && source.connection === this.connection && this.timelines.get(identityKey(source.namespace, source.trackName)) === record;
+    }
+    timelineForRequest(requestId) {
+      for (const record of this.timelines.values()) {
+        if (record.requestId === requestId)
+          return record;
+      }
+      return null;
+    }
+    timelineForAlias(alias) {
+      for (const record of this.timelines.values()) {
+        const subscription = record.requestId === null ? void 0 : this.activeSubscriptions.get(record.requestId);
+        if (subscription?.trackAlias === alias)
+          return record;
+      }
+      return null;
+    }
     /** TextEncoder for namespace/name byte encoding. */
     enc = new TextEncoder();
     constructor(config) {
@@ -49588,6 +49771,13 @@ var PlayaPlayer = (() => {
     /** Accepted/adopted output identities, independent of startup selectors. */
     get selection() {
       return this._selection;
+    }
+    /** Whether the current session uses a declared timeline covering its selected/adopted
+     * video track. Does not require entries or a mapped position; covers video today. */
+    get hasApplicableMediaTimeline() {
+      const video = this._selection.video, source = this.roleTimeline.video?.source;
+      const declared = source && this._catalogState?.tracks.find((track) => track.packaging === "mediatimeline" && track.name === source.trackName && sameNamespaceFields(trackNamespaceFields(track, this.config.namespace), source.namespace));
+      return !this._destroyed && !this.config.disableVideo && !!video && !!declared && source?.connection === this.connection && this.trackDependsOn(declared, video.name, video.namespaceFields) && this.timelineFor(video.name, video.namespaceFields) !== null;
     }
     /** Canonical raw reference; audio is preferred while it is established. */
     get mediaTimelineReference() {
@@ -49846,8 +50036,11 @@ var PlayaPlayer = (() => {
       this.receivingMediaOwners.clear();
       this.initTrackRequestIds.clear();
       this.initSegmentByTrack.clear();
-      this.timelineState = null;
-      this.timelineSource = null;
+      for (const record of this.timelines.values()) {
+        record.state = null;
+        record.source = null;
+      }
+      this.livePosition = new LivePosition();
       this.installedDecoderConfigurations.clear();
       this.preparedDecoderConfigurations.clear();
       this.decoderConfigurationCommands.clear();
@@ -49959,9 +50152,12 @@ var PlayaPlayer = (() => {
         audioChoices: this.config.disableAudio ? [] : available?.audio.flatMap((set) => set.tracks).sort((a, b) => a.catalogIndex - b.catalogIndex).map((item) => item.id) ?? [],
         autoQuality: this.qualityController?.isAutoQuality ?? this.config.autoQuality !== false
       });
-      if (!force && JSON.stringify(previous) === JSON.stringify(next))
+      if (!force && JSON.stringify(previous) === JSON.stringify(next)) {
+        this.subscribeTimelinesAfterChange();
         return;
+      }
       this._selection = copyMediaSelection({ ...next, revision: previous.revision + 1 });
+      this.subscribeTimelinesAfterChange();
       try {
         this.emitter.emitIsolated("selection_changed", {
           type: "selection_changed",
@@ -50108,7 +50304,8 @@ var PlayaPlayer = (() => {
      * @see draft-ietf-moq-msf-00 §7 (Media Timeline for live DVR extent)
      */
     get duration() {
-      return this.timelineState ? getTimelineDuration(this.timelineState) : void 0;
+      const timeline = this.primaryTimeline()?.state;
+      return timeline ? getTimelineDuration(timeline) : void 0;
     }
     /**
      * Whether seek() is available — true when timeline entries have been loaded.
@@ -50627,7 +50824,9 @@ var PlayaPlayer = (() => {
       }
       const pipeline = mediaType === "video" ? this.videoPipeline : this.audioPipeline;
       if (pipeline)
-        this.recordDeliveredObject(frame, pipeline);
+        this.recordDeliveredObject(frame, pipeline, mediaType !== "video" || this.independentFrameEntry({ obj: frame, headers, ...samples ? { samples } : {} }));
+      if (this.roleTimeline.video?.state && pipeline && mediaType === "video" && frame.kind === "data")
+        this.noteLiveFrame(_trackName, frame, headers, samples);
       if (!pipeline)
         this.discardMediaInput(input, "not attached");
       else if (samples && frame.kind === "data")
@@ -51507,6 +51706,8 @@ var PlayaPlayer = (() => {
       for (const { obj: stagedObj, headers: stagedHeaders, samples, input } of toFlush) {
         if (this.videoPipeline)
           this.recordDeliveredObject(stagedObj, this.videoPipeline);
+        if (this.roleTimeline.video?.state && stagedObj.kind === "data")
+          this.noteLiveFrame(sw.newTrackName, stagedObj, stagedHeaders, samples);
         if (!this.videoPipeline)
           this.discardMediaInput(input, "not attached");
         else if (samples && stagedObj.kind === "data")
@@ -51962,8 +52163,9 @@ var PlayaPlayer = (() => {
         this.discardMediaInput(input, "route retired");
         return;
       }
+      const reportPosition = mediaType === "video" && (this.roleTimeline.video?.state ?? null) !== null;
       const collectTimeline = mediaType === "audio" ? this.collectAudioTimeline : this.collectVideoTimeline;
-      if (!collectTimeline && lagOwner === void 0 && encode === void 0) {
+      if (!collectTimeline && !reportPosition && lagOwner === void 0 && encode === void 0) {
         if (objectId !== void 0)
           assembler?.push(mediaType, trackName, groupId, payload, input, void 0, sourceKey, objectId);
         else if (sourceKey !== void 0)
@@ -51977,11 +52179,17 @@ var PlayaPlayer = (() => {
       const conn = this.connection;
       const source = this.mediaSource;
       const selected = this._selection[mediaType];
-      const owned = [...this.activeSubscriptions.values()].find((sub) => sub.mediaType === mediaType && sub.trackAlias !== null && sub.trackName === selected?.name && sameNamespaceFields(sub.namespace ?? namespaceFields(this.config.namespace), selected.namespaceFields));
+      const owned = collectTimeline ? [...this.activeSubscriptions.values()].find((sub) => sub.mediaType === mediaType && sub.trackAlias !== null && sub.trackName === selected?.name && sameNamespaceFields(sub.namespace ?? namespaceFields(this.config.namespace), selected.namespaceFields)) : void 0;
       const route = owned?.trackAlias === null || owned?.trackAlias === void 0 ? null : this.subscriptionManager?.captureRoute(owned.trackAlias);
       const receipt = objectId !== void 0 ? assembler?.push(mediaType, trackName, groupId, payload, input, true, sourceKey, objectId) : sourceKey === void 0 ? assembler?.push(mediaType, trackName, groupId, payload, input, true) : assembler?.push(mediaType, trackName, groupId, payload, input, true, sourceKey);
       if (collectTimeline && receipt?.state === "emitted" && !this._destroyed && this.connection === conn && this.mediaSource === source && this.cmafAssembler === assembler && route?.() && [...this.activeSubscriptions.values()].includes(owned) && (sourceKey === void 0 || selected !== null && sourceKey === identityKey(selected.namespaceFields, selected.name))) {
         this.noteMediaTimeline(mediaType, receipt.sourcePresentationTimeUs, "media-time");
+      }
+      if (reportPosition && assembler && source && !this.cmafHoldingForAttach && this.cmafAssembler === assembler && this.mediaSource === source) {
+        try {
+          this.livePosition.appended(assembler, source, receipt);
+        } catch {
+        }
       }
       if (lagOwner)
         this.recordCmafDeliveryReceipt(lagOwner, receipt);
@@ -52117,6 +52325,7 @@ var PlayaPlayer = (() => {
           videoDrops: this.usedVideoFramePlayback || this.hasMeasuredNativeVideoDrops
         },
         ...this.keyframesSubmitted !== void 0 ? { keyframesSubmitted: this.keyframesSubmitted } : {},
+        ...this.totalVideoFrames !== void 0 ? { totalVideoFrames: this.totalVideoFrames } : {},
         ...pipelineJitter.length ? { pipelineJitter } : {},
         ...Object.keys(this.videoPlayout).length ? { videoPlayout: { ...this.videoPlayout } } : {},
         ...Object.keys(this.audioPlayout).length ? { audioPlayout: { ...this.audioPlayout } } : {},
@@ -52339,7 +52548,7 @@ var PlayaPlayer = (() => {
           }
         }
         if (pipeline)
-          this.recordDeliveredObject(obj, pipeline);
+          this.recordDeliveredObject(obj, pipeline, mediaType !== "video" || this.independentFrameEntry({ obj, headers }));
         if (pipeline && (mediaType === "video" || mediaType === "audio") && obj.kind === "data" && !delivery?.backfill && !delivery?.fetched && headers.captureTimestamp !== void 0) {
           const record = this.livePlaybackRecord(), previous = record?.newest.get(mediaType);
           if (record && (previous === void 0 || headers.captureTimestamp > previous))
@@ -52347,6 +52556,8 @@ var PlayaPlayer = (() => {
         }
         if (mediaType === "audio" && !delivery?.backfill && !delivery?.fetched)
           this.liveAudioObjects.add(obj);
+        if (this.roleTimeline.video?.state && pipeline && mediaType === "video" && obj.kind === "data")
+          this.noteLiveFrame(trackName, obj, headers);
         if (!pipeline)
           this.discardMediaInput(input, "not attached");
         else if (delivery?.backfill)
@@ -52472,24 +52683,28 @@ var PlayaPlayer = (() => {
           return;
         if (obj.kind !== "data" || !obj.payload)
           return;
-        if (!this.timelineState)
+        const record = this.timelineForAlias(BigInt(obj.trackAlias));
+        if (!record?.state)
           return;
-        const source = this.timelineSource;
-        const subscription = this.timelineRequestId === null ? void 0 : this.activeSubscriptions.get(this.timelineRequestId);
+        const source = record.source;
+        const subscription = record.requestId === null ? void 0 : this.activeSubscriptions.get(record.requestId);
         if (!source || source.connection !== this.connection || source.trackName !== trackName || !subscription || subscription.trackAlias === null || subscription.trackAlias !== BigInt(obj.trackAlias) || subscription.namespace === void 0 || !sameNamespaceFields(subscription.namespace, source.namespace))
           return;
-        const timeline = this.timelineState;
+        const timeline = record.state;
         const prevEntryCount = timeline.entries.length;
         const entries = parseMediaTimeline(obj.payload);
         for (const attempt of [this.preparingLocSeek, this.activeLocSeek]) {
-          if (attempt?.connection === source.connection && attempt.timelineSource === source)
-            attempt.playback.observeTimeline(entries);
+          if (attempt?.connection !== source.connection)
+            continue;
+          const roles2 = [...attempt.roleTimelines].flatMap(([role, served]) => served === record ? [role] : []);
+          if (roles2.length)
+            attempt.playback.observeTimeline(entries, roles2);
         }
-        if (this._destroyed || this.isTerminalState() || this.timelineSource !== source || this.timelineState !== timeline || this.connection !== source.connection || this.activeSubscriptions.get(this.timelineRequestId) !== subscription)
+        if (this._destroyed || this.isTerminalState() || !this.ownsTimeline(record) || record.source !== source || record.state !== timeline || this.connection !== source.connection || this.activeSubscriptions.get(record.requestId) !== subscription)
           return;
         const merged = mergeTimelineEntries(timeline, entries);
-        this.timelineState = merged;
-        const current = () => !this._destroyed && !this.isTerminalState() && this.timelineSource === source && this.timelineState === merged && this.connection === source.connection && this.timelineRequestId !== null && this.activeSubscriptions.get(this.timelineRequestId) === subscription;
+        record.state = merged;
+        const current = () => !this._destroyed && !this.isTerminalState() && (this.ownsTimeline(record) && record.source === source) && record.state === merged && this.connection === source.connection && record.requestId !== null && this.activeSubscriptions.get(record.requestId) === subscription;
         for (const attempt of [this.preparingMseSeek, this.activeMseSeek]) {
           if (!current())
             return;
@@ -52509,18 +52724,19 @@ var PlayaPlayer = (() => {
           this.emitter.emit("timeline_loaded", {
             type: "timeline_loaded",
             trackName,
-            entryCount: this.timelineState.entries.length,
+            entryCount: merged.entries.length,
             ...duration2 !== void 0 ? { duration: duration2 } : {}
           });
         } else {
           this.emitter.emit("timeline_updated", {
             type: "timeline_updated",
             trackName,
-            entryCount: this.timelineState.entries.length,
+            entryCount: merged.entries.length,
             ...duration2 !== void 0 ? { duration: duration2 } : {}
           });
         }
-        if (duration2 !== void 0 && (prevEntryCount === 0 || duration2 !== getTimelineDuration(timeline)) && current()) {
+        if (duration2 !== void 0 && (prevEntryCount === 0 ? duration2 !== this.lastTimelineDuration : duration2 !== getTimelineDuration(timeline)) && current() && this.primaryTimeline() === record) {
+          this.lastTimelineDuration = duration2;
           this.emitter.emit("duration_changed", { type: "duration_changed", durationMs: duration2 });
         }
       };
@@ -52729,6 +52945,14 @@ var PlayaPlayer = (() => {
                 trackAlias: null
               });
               this.pendingMediaSubs.set(reqIdBigInt, { trackName: track.name, mediaType });
+              if (this.startupJoin === void 0 && (mediaType === "video" || !wantVideo)) {
+                this.startupJoin = knownTrackOptions.subscriptionFilter?.type !== "NextGroupStart" ? null : {
+                  subscription: this.activeSubscriptions.get(reqIdBigInt),
+                  requestId: reqIdBigInt,
+                  history: false,
+                  inputs: this.subscriptionManager?.mediaInputGeneration
+                };
+              }
               if (mediaType === "video" && this.catalogSlots.catalogReceived && this._catalogState) {
                 this.selectCatalogTracks(this._catalogState);
               }
@@ -52894,7 +53118,7 @@ var PlayaPlayer = (() => {
         activeQuality.preparation = null;
       const locActive = this.activeLocSeek, locPreparing = this.preparingLocSeek;
       const locHistory = fromState === PlayerState.PAUSED && (locActive !== null || locPreparing !== null);
-      const locResumeMs = locHistory && locPreparing === null ? this.playbackPositionMs : null;
+      const locResumeMs = locHistory && locPreparing === null ? this.seekPlaybackPositionMs : null;
       const locConnection = this.connection, locSelection = this._selection;
       this.playbackIntent = true;
       this.seekPosition?.setPlaying(true);
@@ -52971,7 +53195,7 @@ var PlayaPlayer = (() => {
         preparingLoc?.playback.setPlaying(false);
       const pausedLoc = this.activeLocSeek;
       try {
-        pausedLoc?.playback.setPlaying(false, this.playbackPositionMs);
+        pausedLoc?.playback.setPlaying(false, this.seekPlaybackPositionMs);
       } catch (error) {
         failures.push(error);
       }
@@ -53059,14 +53283,17 @@ var PlayaPlayer = (() => {
       const context = this.getSeekContext();
       if ("error" in context)
         throw new Error(context.error);
-      const { timeline, mediaSubscriptions } = context;
-      const target = findSeekTarget(timeline, timeMs);
-      if (!target) {
+      const { mediaSubscriptions } = context;
+      const targets = this.seekTargets(context, timeMs), primary = targets?.get("video") ?? targets?.get("audio");
+      if (!targets || !primary) {
         throw new RangeError(`Seek target ${timeMs}ms is before the first timeline sample`);
       }
-      this.assertTimelineWindow({ groupId: BigInt(target.groupId), objectId: BigInt(target.objectId) });
+      const target = { groupId: primary.location[0], objectId: primary.location[1] };
+      for (const [role, { location: location3 }] of targets) {
+        this.assertTimelineWindow({ groupId: BigInt(location3[0]), objectId: BigInt(location3[1]) }, void 0, context.roles.get(role).record.state);
+      }
       if (this.mediaSource && this.cmafAssembler && this.cmafInitialized) {
-        this.startMseSeek(timeMs, target, context);
+        this.startMseSeek(timeMs, target, targets, context);
         return;
       }
       const selectedTracks = ["video", "audio"].flatMap((role) => {
@@ -53074,7 +53301,7 @@ var PlayaPlayer = (() => {
         return selected ? [this.subscribedTrack(role) ?? this.catalogTrackFor(selected.name, selected.namespaceFields, role)] : [];
       });
       if (selectedTracks.length && selectedTracks.every((track) => track?.packaging === "loc" || track?.packaging === "locmaf" && this.locmafFramePath)) {
-        this.startLocSeek(timeMs, target, context);
+        this.startLocSeek(timeMs, targets, context);
         return;
       }
       const seekOwner = {};
@@ -53085,7 +53312,7 @@ var PlayaPlayer = (() => {
       });
       this.breakVideoContinuity();
       this.mediaSource?.cancelStallEpisode?.();
-      const targetGroupBigInt = BigInt(target.groupId);
+      const targetGroup = (role) => BigInt((targets.get(role) ?? primary).location[0]);
       for (const sub of this.activeSubscriptions.values()) {
         if (sub.trackAlias !== null)
           this.subscriptionManager?.setMinimumMediaLocation(sub.trackAlias, void 0);
@@ -53094,23 +53321,24 @@ var PlayaPlayer = (() => {
       for (const decoder2 of this.locmafDecoders.values())
         decoder2.reset();
       this.clearLocmafFrameReaders();
-      this.videoPipeline?.reset(targetGroupBigInt);
-      this.audioPipeline?.reset(targetGroupBigInt);
+      this.videoPipeline?.reset(targetGroup("video"));
+      this.audioPipeline?.reset(targetGroup("audio"));
       this.resetMediaClock();
       this.commandDispatcher?.flush();
       if (this.connection) {
-        for (const [requestId] of mediaSubscriptions) {
+        for (const [requestId, , role] of mediaSubscriptions) {
+          const [groupId, objectId] = (targets.get(role) ?? primary).location;
           this.connection.requestUpdate(varint(requestId), {
             subscriptionFilter: {
               type: "AbsoluteStart",
-              startGroup: varint(BigInt(target.groupId)),
-              startObject: varint(BigInt(target.objectId))
+              startGroup: varint(BigInt(groupId)),
+              startObject: varint(BigInt(objectId))
             }
           }).catch((err) => {
             const cause = err instanceof Error ? err : new Error(String(err));
             this._stats.recordSeek("failed", seekOwner);
             this.log.warn("REQUEST_UPDATE seek failed for reqId=%s: %s", requestId, cause.message);
-            this.emitError(createPlayerError("degraded", "connection", PlayerErrorCode.SEEK_FAILED, `Seek REQUEST_UPDATE failed: ${cause.message}`, { cause, context: { requestId, timeMs, groupId: target.groupId } }));
+            this.emitError(createPlayerError("degraded", "connection", PlayerErrorCode.SEEK_FAILED, `Seek REQUEST_UPDATE failed: ${cause.message}`, { cause, context: { requestId, timeMs, groupId } }));
           });
         }
       }
@@ -56094,7 +56322,6 @@ var PlayaPlayer = (() => {
     preparedCatalogs = /* @__PURE__ */ new WeakSet();
     preparingCatalogFetches = /* @__PURE__ */ new Set();
     poisonedCatalogs = /* @__PURE__ */ new WeakSet();
-    timelinePayloadFailure = null;
     msfSource(conn) {
       let source = this.msfSources.get(conn);
       if (!source) {
@@ -56104,8 +56331,9 @@ var PlayaPlayer = (() => {
             return;
           if (subscription ? slots.catalogRequestId !== id && slots.catalogRecovery?.reqId !== id && !(conn === this.connection && this.activeSubscriptions.has(id)) : slots.bootstrapFetch?.reqId !== id && slots.catalogRecovery?.fetch?.reqId !== id && !(conn === this.connection && this.pendingCatalogFetches.has(id)))
             return;
-          if (subscription && conn === this.connection && this.activeSubscriptions.get(id)?.mediaType === "mediatimeline")
-            this.timelineState = null;
+          const record = this.timelineForRequest(id);
+          if (subscription && conn === this.connection && this.activeSubscriptions.get(id)?.mediaType === "mediatimeline" && record)
+            record.state = null;
           void (subscription ? conn.unsubscribe(varint(id)) : conn.fetchCancel(varint(id))).catch(() => {
           });
         }, this.config.connectionTimeoutMs);
@@ -56128,6 +56356,7 @@ var PlayaPlayer = (() => {
       const subscription = [...this.activeSubscriptions.values()].find((s) => s.trackAlias === BigInt(obj.trackAlias));
       if (!conn || !subscription)
         return true;
+      const record = this.timelineForAlias(BigInt(obj.trackAlias));
       this.msfQueue(subscription).run(() => this.readMsfObject(obj, false), (payload) => {
         this.msfSource(conn).copy(obj.payload, payload);
         this.msfObjects.set(payload, conn);
@@ -56135,8 +56364,8 @@ var PlayaPlayer = (() => {
         this.preparedCatalogs.add(prepared);
         receive(trackName, prepared);
       }, (error) => {
-        if (subscription.mediaType === "mediatimeline")
-          this.timelinePayloadFailure = error.message;
+        if (subscription.mediaType === "mediatimeline" && record)
+          record.payloadFailure = error.message;
         this.log.warn('Timeline "%s": %s', trackName, error.message);
       }, () => !this._destroyed && !this.isTerminalState() && this.connection === conn && [...this.activeSubscriptions.values()].includes(subscription));
       return true;
@@ -57307,7 +57536,8 @@ var PlayaPlayer = (() => {
         }
       };
       if (error.source === "connection") {
-        this.timelineSource = null;
+        for (const record of this.timelines.values())
+          record.source = null;
         attempt(() => this.retireMseSeek(this.preparingMseSeek));
         attempt(() => this.retireMseSeek(this.activeMseSeek));
         attempt(() => this.retireLocSeek(this.preparingLocSeek));
@@ -58270,7 +58500,8 @@ var PlayaPlayer = (() => {
           this.connection = null;
         }
         this.activeSubscriptions.clear();
-        this.timelineSource = null;
+        for (const record of this.timelines.values())
+          record.source = null;
         if (this.stateMachine.state !== PlayerState.ENDED) {
           this.transitionState(PlayerState.ENDED);
         }
@@ -58371,6 +58602,12 @@ var PlayaPlayer = (() => {
     applyState(to) {
       const from = this.stateMachine.state;
       this.stateMachine.transition(to);
+      if (from === PlayerState.PLAYING && to !== from) {
+        try {
+          this.readLivePosition();
+        } catch {
+        }
+      }
       return from;
     }
     /**
@@ -58647,8 +58884,10 @@ var PlayaPlayer = (() => {
             this.pendingConnectionClose?.resolve();
             this.pendingConnectionClose = null;
           }
-          if (this.timelineSource?.connection === conn)
-            this.timelineSource = null;
+          for (const record of this.timelines.values()) {
+            if (record.source?.connection === conn)
+              record.source = null;
+          }
           let seekCleanupFailed = false;
           const retire = (run) => {
             try {
@@ -59405,9 +59644,9 @@ var PlayaPlayer = (() => {
         this.catalogSlots.bootstrapFetchStreams.clear();
         this.retireCatalogRecovery();
       }
-      if (this.timelineRequestId === requestId) {
-        this.timelineRequestId = null;
-      }
+      const timeline = this.timelineForRequest(requestId);
+      if (timeline)
+        timeline.requestId = null;
       this.emitter.emit("request_goaway", {
         type: "request_goaway",
         requestId,
@@ -59610,6 +59849,15 @@ var PlayaPlayer = (() => {
         this.retireMediaSubscription(BigInt(msg.requestId), conn);
         return;
       }
+      const timeline = msg.type === "REQUEST_ERROR" ? this.timelineForRequest(BigInt(msg.requestId)) : null;
+      if (msg.type === "REQUEST_ERROR" && timeline && this.pendingMediaSubs.has(BigInt(msg.requestId))) {
+        const source = timeline.source;
+        timeline.source = null;
+        if (source)
+          this.removeTimeline(identityKey(source.namespace, source.trackName), timeline);
+        if (this._destroyed || this.connection !== conn || this.isTerminalState())
+          return;
+      }
       const completedSub = msg.type === "PUBLISH_DONE" ? this.activeSubscriptions.get(BigInt(msg.requestId)) : void 0;
       const completedTrack = completedSub === void 0 ? void 0 : this.catalogTrackFor(completedSub.trackName, completedSub.namespace ?? namespaceFields(this.config.namespace), completedSub.mediaType);
       const completedHealthyForMs = msg.type === "PUBLISH_DONE" ? this.livenessMonitor?.healthyForRequest(BigInt(msg.requestId)) : void 0;
@@ -59697,9 +59945,13 @@ var PlayaPlayer = (() => {
           this.reconsiderMseTrackEnds();
           this._mediaSubsOk++;
           const subscription = this.activeSubscriptions.get(requestId);
+          if (subscription && this.startupJoin?.subscription === subscription)
+            this.startupJoin.largest = largest && largest.group;
           const owner = subscription && this.warmMediaOwners.get(subscription);
           if (owner?.connection === conn && subscription?.trackAlias !== null && subscription?.trackAlias !== void 0) {
             owner.registration = this.subscriptionManager?.captureRoute(subscription.trackAlias) ?? null;
+            if (!owner.head)
+              this.startWarmMediaOwner(owner);
             owner.head?.acceptLargest(largest);
             if (owner.prefixStart && !isDraft22(conn.draftVersion) && largest && largest.group >= owner.prefixStart.group)
               this.requestWarmRange(owner, _trackName);
@@ -59918,6 +60170,11 @@ var PlayaPlayer = (() => {
           const sub = this.activeSubscriptions.get(requestId);
           if (sub)
             this.deliverySubscriptions.set(alias, sub);
+          if (conn.draftVersion === 14 && sub)
+            void this.warmMediaOwners.get(sub)?.join?.();
+          const timeline2 = this.timelineForRequest(requestId);
+          if (conn.draftVersion === 14 && timeline2?.source?.connection === conn)
+            timeline2.source.join?.();
           this.supersededRouting?.aliases.delete(alias);
           for (const [fetchId, info] of this.activeFetches) {
             if (info.subscriptionRequestId !== requestId)
@@ -60270,7 +60527,7 @@ var PlayaPlayer = (() => {
         onFirstFrame: () => {
           if (!ownsCommands())
             return;
-          this._stats.recordFirstFrameRendered();
+          this._stats.recordFirstFrameRendered(this.takeStartupJoin());
           this.fulfillCmafBootstrapDeadline("cmaf_first_frame");
           this.log.info("First frame rendered");
           this.emitter.emit("first_frame", { type: "first_frame" });
@@ -60412,6 +60669,13 @@ var PlayaPlayer = (() => {
         onFrameRendered: (_captureTimestampUs, _actualRenderUs) => {
           if (!ownsCommands())
             return;
+          if (this.roleTimeline.video?.state && this.stateMachine.state === PlayerState.PLAYING) {
+            try {
+              if (owningDispatcher && owningDispatcher === this.videoCommandDispatcher())
+                this.readLivePosition();
+            } catch {
+            }
+          }
           this._stats.recordFrameRendered();
           if (this.videoRecoveryActive) {
             this.videoRecoveryHealthyRenders++;
@@ -60637,6 +60901,7 @@ var PlayaPlayer = (() => {
       this.cmafHoldingForAttach = false;
       this.retireVideoMeasurement();
       this.cmafAssembler?.reset();
+      this.livePosition.resetElement();
       for (const mt of ["video", "audio"]) {
         const bytes = this.runningInitBytes(mt);
         if (bytes)
@@ -60915,6 +61180,7 @@ var PlayaPlayer = (() => {
       const live = () => current() && !this._destroyed && !this.isTerminalState() && this.subscriptionManager !== null && this.connection === conn && this.bootstrapGeneration === gen && this.catalogPlaybackEpoch === epoch;
       if (!conn || !live())
         return;
+      this.timelineConnection = null;
       if (!recovery) {
         this._mediaSubsExpected = 0;
         this._mediaSubsOk = 0;
@@ -61006,7 +61272,10 @@ var PlayaPlayer = (() => {
             }, 0, 0, void 0, nsFields);
           }
           if (warmStart)
-            warmOwner = this.armWarmMediaOwner(connAtSubscribe, reqIdBigInt2);
+            warmOwner = this.armWarmMediaOwner(connAtSubscribe, reqIdBigInt2, void 0, conn.draftVersion === 14);
+          if (this.startupJoin === void 0 && !recovery && (mediaType === "video" || !selected.video)) {
+            this.startupJoin = !warmStart && mediaOptions.subscriptionFilter?.type !== "NextGroupStart" ? null : { subscription, requestId: reqIdBigInt2, history: warmStart, inputs: this.subscriptionManager?.mediaInputGeneration };
+          }
           if (!live() || this.activeSubscriptions.get(reqIdBigInt2) !== subscription)
             throw new Error("Media subscription retired before emission");
           if (warmFill)
@@ -61051,7 +61320,14 @@ var PlayaPlayer = (() => {
           return;
         if (warmFill) {
           this.log.info('[warm-start] fill requested on subscribe %s for %s "%s"', reqIdBigInt, mediaType, name);
-        } else if (warmStart) {
+        }
+        let joined = false;
+        const join = async () => {
+          if (conn.draftVersion === 14) {
+            if (joined || !live() || !warmOwner || !this.warmMediaOwnerCurrent(warmOwner) || warmOwner.subscription.trackAlias === null)
+              return;
+            joined = true;
+          }
           try {
             const connAtCall = conn;
             let registered = false;
@@ -61098,6 +61374,16 @@ var PlayaPlayer = (() => {
             }, "error");
             this.log.warn('[warm-start] joining FETCH failed for "%s" \u2014 continuing live-only: %s', name, err instanceof Error ? err.message : String(err));
           }
+        };
+        if (warmStart && !warmFill) {
+          if (conn.draftVersion === 14) {
+            const owner = warmOwner;
+            if (owner) {
+              owner.join = join;
+              void join();
+            }
+          } else
+            await join();
         }
         if (!live())
           return;
@@ -61111,42 +61397,13 @@ var PlayaPlayer = (() => {
       }));
       if (!live())
         return;
+      this.timelineConnection = conn;
+      this.timelines.clear();
+      await this.reconcileTimelines(true);
+      if (!live())
+        return;
       const selectedIdentities = new Set([selected.video, selected.audio].filter((track) => track !== void 0).map((track) => this.initKey(track)));
       const dependsOnSelected = (track) => this.catalogTrackAllowed(track, catalog) && (catalog.msfDraft === "draft-02" ? resolveTrackDependencies(track, catalog.tracks, catalog).some((t) => selectedIdentities.has(this.initKey(t))) : track.depends?.some((name) => selectedIdentities.has(this.initKey(track, name))) === true);
-      const timelineTrack = catalog.tracks.find((t) => t.packaging === "mediatimeline" && dependsOnSelected(t));
-      if (timelineTrack && this.connection && this.subscriptionManager) {
-        this.timelinePayloadFailure = null;
-        this.timelineState = createTimelineState(timelineTrack, catalog, namespaceFields(this.config.namespace));
-        this.timelineSource = null;
-        const timelineConnection = this.connection;
-        const timelineWireFormat = this.catalogSlots.catalogManager?.wireFormat ?? (catalog.msfDraft === "draft-02" ? "msf-02" : null);
-        let registration = null;
-        const nsBytes = trackNamespaceFields(timelineTrack, this.config.namespace).map((field) => this.enc.encode(field));
-        const nameBytes = this.enc.encode(timelineTrack.name);
-        const reqIdBigInt = await this.subscribeAuxTrackOwned(nsBytes, nameBytes, subscribeOptions, {
-          trackName: timelineTrack.name,
-          mediaType: "mediatimeline",
-          packaging: "mediatimeline"
-        }, (id) => {
-          const issued = this.activeSubscriptions.get(id);
-          if (issued?.namespace === void 0)
-            throw new Error("Timeline request has no issued namespace");
-          this.timelineRequestId = id;
-          registration = {
-            connection: timelineConnection,
-            trackName: issued.trackName,
-            namespace: [...issued.namespace],
-            wireFormat: timelineWireFormat
-          };
-          this.timelineSource = registration;
-        }, (id) => {
-          if (this.timelineRequestId === id && this.timelineSource === registration) {
-            this.timelineRequestId = null;
-            this.timelineSource = null;
-          }
-        });
-        this.log.info('Subscribe mediatimeline "%s" requestId=%s', timelineTrack.name, reqIdBigInt);
-      }
       const initTracks = /* @__PURE__ */ new Map();
       for (const track of [selected.video, selected.audio]) {
         if (!track?.initTrack)
@@ -61207,6 +61464,209 @@ var PlayaPlayer = (() => {
         });
         this.log.info('Subscribe LOCMAF event-only track "%s" (role=%s) requestId=%s', evtTrack.name, evtTrack.role ?? "(none)", reqIdBigInt);
       }
+    }
+    timelineConnection = null;
+    lastTimelineDuration;
+    async reconcileTimelines(initial = false) {
+      const connection = this.connection, catalog = this._catalogState;
+      if (!connection || !catalog || !this.subscriptionManager || this._destroyed || this.isTerminalState() || this.currentMigration?.adopting || this.timelineConnection !== connection || !initial && this.catalogReselection !== null)
+        return;
+      const previousVideo = this.roleTimeline.video, previousPrimary = this.primaryTimeline(), previousDuration = this.duration;
+      const wanted = /* @__PURE__ */ new Map();
+      const pick = (name, namespace) => {
+        const track = pickTimeline(catalog, name, namespace, namespaceFields(this.config.namespace), (candidate) => this.catalogTrackAllowed(candidate, catalog));
+        if (!track)
+          return null;
+        const key = this.initKey(track);
+        wanted.set(key, track);
+        return key;
+      };
+      for (const [key, record] of this.timelines) {
+        const track = catalog.tracks.find((track2) => track2.packaging === "mediatimeline" && this.initKey(track2) === key && this.catalogTrackAllowed(track2, catalog));
+        if (record.state)
+          record.state = track ? { ...createTimelineState(track, catalog, namespaceFields(this.config.namespace)), entries: record.state.entries } : { ...record.state, depends: [], coverage: [] };
+      }
+      const roles2 = { video: null, audio: null };
+      for (const role of ["video", "audio"]) {
+        if (role === "video" ? this.config.disableVideo : this.config.disableAudio)
+          continue;
+        const adopted = this._selection[role];
+        const planned = role === "video" ? this.qualityController?.currentVideoTrack : this.qualityController?.currentAudioTrack;
+        const identity = adopted ?? (planned ? { name: planned.name, namespaceFields: trackNamespaceFields(planned, this.config.namespace) } : null);
+        if (identity)
+          roles2[role] = pick(identity.name, identity.namespaceFields);
+      }
+      const initIds = new Set(this.initTrackRequestIds.values());
+      for (const [id, sub] of this.activeSubscriptions) {
+        if (!initIds.has(id) && (sub.mediaType === "video" || sub.mediaType === "audio") && sub.namespace)
+          pick(sub.trackName, sub.namespace);
+      }
+      const reserved = [];
+      for (const [key, track] of wanted) {
+        if (this.timelines.has(key))
+          continue;
+        const record = {
+          state: createTimelineState(track, catalog, namespaceFields(this.config.namespace)),
+          source: null,
+          requestId: null,
+          payloadFailure: null
+        };
+        this.timelines.set(key, record);
+        reserved.push([key, track, record]);
+      }
+      this.roleTimeline = {
+        video: roles2.video === null ? null : this.timelines.get(roles2.video),
+        audio: roles2.audio === null ? null : this.timelines.get(roles2.audio)
+      };
+      const retained = new Set([this.preparingLocSeek, this.activeLocSeek, this.preparingMseSeek, this.activeMseSeek].flatMap((attempt) => attempt && !attempt.retired ? [...attempt.roleTimelines?.values() ?? []] : []));
+      for (const [key, record] of this.timelines) {
+        if (wanted.has(key) || retained.has(record))
+          continue;
+        this.timelines.delete(key);
+        if (record.requestId !== null) {
+          this.retireMediaSubscription(record.requestId, connection);
+          void connection.unsubscribe(varint(record.requestId)).catch(() => {
+          });
+        }
+      }
+      if (initial)
+        this.lastTimelineDuration = void 0;
+      this.publishTimelineBindings(previousVideo, !initial && (this.duration !== previousDuration || this.primaryLoadedSince(previousPrimary)));
+      await Promise.all(reserved.map(async ([key, track, record]) => {
+        const current = () => !this._destroyed && !this.isTerminalState() && this.connection === connection && this.timelines.get(key) === record;
+        if (!current())
+          return;
+        try {
+          await this.subscribeTimeline(track, catalog, key, record, current);
+        } catch (error) {
+          if (current())
+            this.removeTimeline(key, record);
+          if (initial)
+            throw error;
+          this.log.warn("Timeline subscription unavailable: %s", String(error));
+        }
+      }));
+    }
+    publishTimelineBindings(previousVideo, durationChanged) {
+      if (previousVideo !== this.roleTimeline.video)
+        this.livePosition = new LivePosition();
+      const duration2 = this.duration;
+      if (durationChanged && duration2 !== void 0 && duration2 !== this.lastTimelineDuration) {
+        this.lastTimelineDuration = duration2;
+        try {
+          this.emitter.emitIsolated("duration_changed", { type: "duration_changed", durationMs: duration2 });
+        } catch (error) {
+          try {
+            this.log.warn("Duration observer failed: %s", String(error));
+          } catch {
+          }
+        }
+      }
+    }
+    removeTimeline(key, record) {
+      if (this.timelines.get(key) !== record)
+        return;
+      const previousVideo = this.roleTimeline.video, previousPrimary = this.primaryTimeline(), previousDuration = this.duration;
+      this.timelines.delete(key);
+      if (this.roleTimeline.video === record)
+        this.roleTimeline.video = null;
+      if (this.roleTimeline.audio === record)
+        this.roleTimeline.audio = null;
+      this.publishTimelineBindings(previousVideo, this.duration !== previousDuration || this.primaryLoadedSince(previousPrimary));
+    }
+    /** A newly bound primary that already holds entries has no first payload left to announce its duration. */
+    primaryLoadedSince(previous) {
+      const primary = this.primaryTimeline();
+      return primary !== previous && !!primary?.state?.entries.length;
+    }
+    subscribeTimelinesAfterChange() {
+      void this.reconcileTimelines().catch((error) => this.log.warn("Timeline reconciliation failed: %s", String(error)));
+    }
+    async subscribeTimeline(timelineTrack, catalog, key, record, owns) {
+      const timelineConnection = this.connection;
+      const timelineWireFormat = this.catalogSlots.catalogManager?.wireFormat ?? (catalog.msfDraft === "draft-02" ? "msf-02" : null);
+      let registration = null;
+      const joinTimeline = () => registration?.join?.();
+      const nsBytes = trackNamespaceFields(timelineTrack, this.config.namespace).map((field) => this.enc.encode(field));
+      const nameBytes = this.enc.encode(timelineTrack.name);
+      const timelineFill = isDraft22(timelineConnection.draftVersion);
+      const timelineOptions = {
+        ...buildSubscribeOptions(this.config),
+        subscriptionFilter: { type: "LargestObject" },
+        ...timelineFill ? { fill: CURRENT_GROUP_FILL } : {}
+      };
+      const reqIdBigInt = await this.subscribeAuxTrackOwned(nsBytes, nameBytes, timelineOptions, {
+        trackName: timelineTrack.name,
+        mediaType: "mediatimeline",
+        packaging: "mediatimeline"
+      }, (id) => {
+        if (!owns())
+          throw new Error("Timeline subscription retired before registration");
+        const issued = this.activeSubscriptions.get(id);
+        if (issued?.namespace === void 0)
+          throw new Error("Timeline request has no issued namespace");
+        record.requestId = id;
+        registration = {
+          connection: timelineConnection,
+          trackName: issued.trackName,
+          namespace: [...issued.namespace],
+          wireFormat: timelineWireFormat
+        };
+        record.source = registration;
+        const source = registration;
+        const current = () => !this._destroyed && !this.isTerminalState() && this.connection === timelineConnection && this.timelines.get(key) === record && record.requestId === id && record.source === source && this.activeSubscriptions.get(id) === issued;
+        const fetchInfo = {
+          trackName: issued.trackName,
+          mediaType: "mediatimeline",
+          subscriptionRequestId: id,
+          trackAlias: null
+        };
+        if (timelineFill)
+          this.registerMediaFetch(id, fetchInfo, timelineConnection);
+        let joined = false;
+        source.join = () => {
+          if (timelineFill || joined || !current())
+            return;
+          joined = true;
+          let fetchId = null;
+          void timelineConnection.joiningFetch({
+            joiningFetchType: "relative",
+            joiningRequestId: id,
+            joiningStart: 0n,
+            groupOrder: "ascending",
+            onRequestId: (requestId) => {
+              if (!current())
+                throw new Error("Timeline subscription retired before FETCH emission");
+              fetchId = requestId;
+              this.registerMediaFetch(requestId, fetchInfo, timelineConnection);
+            }
+          }).catch((error) => {
+            if (fetchId !== null && this.connection === timelineConnection)
+              this.quarantineFetchRequest(fetchId);
+            this.log.warn('Timeline history unavailable for "%s", continuing live-only: %s', issued.trackName, String(error));
+          });
+        };
+      }, (id) => {
+        if (this.timelines.get(key) === record && record.requestId === id && record.source === registration) {
+          record.requestId = null;
+          record.source = null;
+        }
+      });
+      if (!owns()) {
+        if (reqIdBigInt !== void 0) {
+          this.retireMediaSubscription(reqIdBigInt, timelineConnection);
+          void timelineConnection.unsubscribe(varint(reqIdBigInt)).catch(() => {
+          });
+        }
+        return;
+      }
+      if (reqIdBigInt === void 0) {
+        this.removeTimeline(key, record);
+        return;
+      }
+      if (timelineConnection.draftVersion !== 14)
+        joinTimeline();
+      this.log.info('Subscribe mediatimeline "%s" requestId=%s', timelineTrack.name, reqIdBigInt);
     }
     /**
      * Subscribe an auxiliary track (mediatimeline / init / eventtimeline) with
@@ -61415,7 +61875,7 @@ var PlayaPlayer = (() => {
     requestFreshSubscriptionStart(mediaType, startGroup) {
       if (!this.connection || this.connection.session.state === SessionState.CLOSED)
         return;
-      const matching = [...this.activeSubscriptions.entries()].filter(([requestId, sub]) => sub.mediaType === mediaType && requestId !== this.timelineRequestId && !this.terminalMediaSubscriptions.has(sub));
+      const matching = [...this.activeSubscriptions.entries()].filter(([requestId, sub]) => sub.mediaType === mediaType && this.timelineForRequest(requestId) === null && !this.terminalMediaSubscriptions.has(sub));
       for (const [requestId, sub] of matching) {
         this.connection.requestUpdate(varint(requestId), {
           subscriptionFilter: startGroup !== void 0 ? {
@@ -61492,7 +61952,7 @@ var PlayaPlayer = (() => {
           continue;
         if (sub.trackAlias === null)
           continue;
-        if (requestId === this.catalogSlots.catalogRequestId || requestId === this.timelineRequestId)
+        if (requestId === this.catalogSlots.catalogRequestId || this.timelineForRequest(requestId) !== null)
           continue;
         if (initRequestIds.has(requestId))
           continue;
@@ -61894,11 +62354,12 @@ var PlayaPlayer = (() => {
     }
     /** Reuse the original selected receipt boundary; never date transformed/replayed input. */
     captureVideoEncodeObservation(owner, location3) {
-      const selected = this._selection.video, source = this.timelineSource, timeline = this.timelineState;
-      const request = this.timelineRequestId, catalog = this._catalogState;
+      const record = this.roleTimeline.video;
+      const selected = this._selection.video, source = record?.source, timeline = record?.state;
+      const request = record?.requestId, catalog = this._catalogState;
       const configuration = this.installedCmafInit.get("video");
       const epoch = this.mseOutputEpoch;
-      if (owner.kind !== "ordinary" || !selected || !source || !timeline || request === null || !catalog || !configuration || configuration.source !== owner.source || !owner.output || !owner.assembler || source.connection !== owner.connection || !timeline.isLive || source.wireFormat !== "msf-00" && source.wireFormat !== "msf-01" && source.wireFormat !== "msf-02")
+      if (owner.kind !== "ordinary" || !selected || !source || !timeline || request == null || !catalog || !configuration || configuration.source !== owner.source || !owner.output || !owner.assembler || source.connection !== owner.connection || !timeline.isLive || source.wireFormat !== "msf-00" && source.wireFormat !== "msf-01" && source.wireFormat !== "msf-02")
         return;
       const track = this.catalogTrackFor(selected.name, selected.namespaceFields, "video");
       const applicable = () => this._catalogState?.tracks.filter((t) => t.packaging === "mediatimeline" && this.trackDependsOn(t, selected.name, selected.namespaceFields));
@@ -61918,12 +62379,12 @@ var PlayaPlayer = (() => {
         const tracks = applicable(), video = this.catalogTrackFor(selected.name, selected.namespaceFields, "video");
         return video?.isLive === true && video.packaging === "cmaf" && tracks?.length === 1 && tracks[0].name === source.trackName && tracks[0].isLive;
       };
-      const current = () => this.timelineSource === source && this.timelineRequestId === request && this.activeSubscriptions.get(request) === subscription && !this.terminalMediaSubscriptions.has(subscription) && applicableNow() && this.installedCmafInit.get("video") === configuration && this.mseOutputEpoch === epoch && !this.retypingMedia.has("video") && !this.preparingMseSeek && !this.activeMseSeek && !this.preparingLocSeek && !this.activeLocSeek && route() && this.sameVideoMeasurementOwner(owner, this.captureVideoMeasurementOwner());
+      const current = () => this.ownsTimeline(record) && record?.source === source && record?.requestId === request && this.activeSubscriptions.get(request) === subscription && !this.terminalMediaSubscriptions.has(subscription) && applicableNow() && this.installedCmafInit.get("video") === configuration && this.mseOutputEpoch === epoch && !this.retypingMedia.has("video") && !this.preparingMseSeek && !this.activeMseSeek && !this.preparingLocSeek && !this.activeLocSeek && route() && this.sameVideoMeasurementOwner(owner, this.captureVideoMeasurementOwner());
       if (!current())
         return;
       const receivedWallclockMs = Date.now();
       const encodeToReceiptMs = receivedWallclockMs - entry.wallclockTime;
-      if (!Number.isFinite(receivedWallclockMs) || !Number.isFinite(encodeToReceiptMs) || this.timelineState !== timeline || !current())
+      if (!Number.isFinite(receivedWallclockMs) || !Number.isFinite(encodeToReceiptMs) || (!this.ownsTimeline(record) || record?.state !== timeline) || !current())
         return;
       const observation = Object.freeze({
         source: Object.freeze({ name: selected.name, namespaceFields: Object.freeze([...selected.namespaceFields]) }),
@@ -61934,7 +62395,7 @@ var PlayaPlayer = (() => {
         receivedWallclockMs,
         encodeToReceiptMs
       });
-      return { observation, current, captured: () => this.timelineState === timeline };
+      return { observation, current, captured: () => this.ownsTimeline(record) && record?.state === timeline };
     }
     readVideoEncodeObservation() {
       const record = this.videoEncodeRecord;
@@ -62523,17 +62984,44 @@ var PlayaPlayer = (() => {
     frameOutputResources = [];
     /** Announced FILL bodies stay claimed through physical close after cancellation. */
     seekFillStreams = /* @__PURE__ */ new WeakMap();
-    /** Declaring identity captured from the timeline's issued auxiliary request. */
-    timelineSource = null;
-    /**
-     * Content position owned by a seek; null before admission. Holds the target
-     * until output is observed, then follows that output without extrapolation.
-     * LOC uses its indexed sample and source-time deltas under a unit-rate
-     * mapping, checked against later observed anchors. Its quantized MSF anchor
-     * limits precision to about 1 ms; original capture phase is not inferred.
-     */
-    get playbackPositionMs() {
+    noteLiveFrame(track, object, headers, samples) {
+      if (!this.roleTimeline.video?.state || !this.connection)
+        return;
+      const identity = this.subscriptionManager?.getSourceKey(object.trackAlias) ?? track;
+      const record = (chunk, indexed) => {
+        if (chunk.sourceTimestamp && Number.isSafeInteger(chunk.timestamp))
+          this.livePosition.frame(this.connection, identity, object.groupId, object.objectId, BigInt(chunk.timestamp), chunk.sourceTimestamp, indexed);
+      };
+      if (samples)
+        samples.forEach((sample, index2) => record(sample.chunk, index2 === 0));
+      else
+        record(toVideoChunkInit(object.payload, headers ?? {}), true);
+    }
+    livePosition = new LivePosition();
+    get seekPlaybackPositionMs() {
       return this.seekPosition?.read(this.stateMachine.state === PlayerState.PLAYING) ?? null;
+    }
+    /** Media timeline position when mapped, otherwise null for facade playback-time fallback.
+     * Seek admission holds its target until output establishes a position.
+     * Live frame mapping uses the same indexed source delta, with about 1 ms
+     * index precision. No scheduler, recovery decision or statistic reads this state. */
+    get playbackPositionMs() {
+      const sought = this.seekPlaybackPositionMs;
+      if (sought != null)
+        return sought;
+      if (!this.roleTimeline.video?.state?.entries.length)
+        return null;
+      if (this.stateMachine.state !== PlayerState.PLAYING && this.livePosition.position !== null)
+        return this.livePosition.position;
+      return this.readLivePosition();
+    }
+    readLivePosition() {
+      const video = this._selection.video, record = this.roleTimeline.video, source = record?.source;
+      if (!record?.state?.entries.length || !video || !source || !timelineCovers(record.state, video.name, video.namespaceFields) || source.wireFormat !== "msf-02" && !sameNamespaceFields(source.namespace, video.namespaceFields))
+        return null;
+      if (this.mediaSource)
+        return this.livePosition.element(this.mediaSource);
+      return this.livePosition.presented(this.videoPresentation?.frameTimestampUs ?? null, record.state.entries, record.source?.wireFormat === "msf-00" ? "nearest" : "floor");
     }
     historicalMseOutput() {
       const attempt = this.activeMseSeek, output = this.ownedSeekOutput;
@@ -62581,7 +63069,8 @@ var PlayaPlayer = (() => {
     async selectPlayingLocVideoTrack(reference, reason, abrAction, automaticAllowed) {
       const attempt = this.activeLocSeek, output = attempt?.output, selection = this._selection;
       const connection = this.connection, manager = this.subscriptionManager, sync = this.syncController;
-      const source = this.timelineSource, generation = this.bootstrapGeneration;
+      const record = this.roleTimeline.video;
+      const source = record?.source, generation = this.bootstrapGeneration;
       if (!attempt || !output || attempt.retired || !attempt.positioned || !connection || !manager || !sync || this.preparingLocSeek || this.currentMigration || this.mediaSelection || this.pendingVideoSwitch || this.switchInProgress || this.pendingRetypes.size || this.state !== PlayerState.PLAYING || this.playbackIntent !== true || this.commandDispatcher !== output.pipelines.commandDispatcher) {
         throw new Error("Playing frame video output is not accepting a rendition");
       }
@@ -62607,17 +63096,18 @@ var PlayaPlayer = (() => {
         return;
       this.assertQualitySpacing(old, declared, reason);
       const target = structuredClone(declared), targetNs = [...trackNamespaceFields(target, this.config.namespace)];
-      const timeline = this.timelineState;
-      const common = () => source !== null && this.timelineSource === source && this.timelineState !== null && this.timelineCoversTrack(oldTrack.name, oldTrack.namespace) && this.timelineCoversTrack(target.name, targetNs) && (source.wireFormat === "msf-00" || source.wireFormat === "msf-01" || source.wireFormat === "msf-02");
+      const timeline = record?.state;
+      const common = () => source != null && (this.ownsTimeline(record) && record?.source === source) && (record?.state ?? null) !== null && record === attempt.roleTimelines.get("video") && this.timelineCoversTrack(oldTrack.name, oldTrack.namespace) && this.timelineCoversTrack(target.name, targetNs) && (source.wireFormat === "msf-00" || source.wireFormat === "msf-01" || source.wireFormat === "msf-02");
       const selectionCurrent = () => ["video", "audio"].every((role) => {
         const before3 = selection[role], now = this._selection[role];
         return before3 === null ? now === null : now !== null && identityKey(before3.namespaceFields, before3.name) === identityKey(now.namespaceFields, now.name);
       });
-      const baseCurrent = () => !this._destroyed && !this.isTerminalState() && this.activeLocSeek === attempt && !attempt.retired && attempt.output === output && this.connection === connection && this.bootstrapGeneration === generation && this.subscriptionManager === manager && this.commandDispatcher === output.pipelines.commandDispatcher && this.syncController === sync && this.timelineSource === source;
-      const observed = this.playbackPositionMs, frontier = attempt.playback.videoCutFrontier();
-      if (!timeline || !common() || !baseCurrent() || observed === null || !frontier || frontier.owner !== oldOwner) {
+      const baseCurrent = () => !this._destroyed && !this.isTerminalState() && this.activeLocSeek === attempt && !attempt.retired && attempt.output === output && this.connection === connection && this.bootstrapGeneration === generation && this.subscriptionManager === manager && this.commandDispatcher === output.pipelines.commandDispatcher && this.syncController === sync && (this.ownsTimeline(record) && record?.source === source);
+      const observed = this.seekPlaybackPositionMs, frontier = attempt.playback.videoCutFrontier();
+      if (!record || !source || !timeline || !common() || !baseCurrent() || observed === null || !frontier || frontier.owner !== oldOwner) {
         throw new Error("Playing frame rendition has no current common indexed frontier");
       }
+      const index2 = { record, source, timeline };
       const plan = selectFrameQualityCut({
         draftVersion: connection.draftVersion,
         trackName: target.name,
@@ -62627,7 +63117,7 @@ var PlayaPlayer = (() => {
       });
       if (plan.kind !== "candidate")
         throw new Error(`No declared future frame boundary: ${plan.reason}`);
-      this.assertTimelineWindow(plan.location, target);
+      this.assertTimelineWindow(plan.location, target, timeline);
       if (!baseCurrent() || !selectionCurrent() || attempt.playback.videoRoleOwner() !== oldOwner)
         throw new Error("Playing frame rendition was superseded");
       if (!automaticAllowed())
@@ -62747,7 +63237,7 @@ var PlayaPlayer = (() => {
       const profile = ["packaging", "codec", "width", "height", "altGroup", "renderGroup", "locmafVersion", "initData", "initRef", "initTrack"];
       const validate3 = () => {
         const actual = this.catalogTrackFor(target.name, targetNs, "video");
-        const indexed = this.timelineState?.entries.some((entry) => entry.mediaPts === plan.indexedPts && BigInt(entry.location[0]) === plan.location.groupId && BigInt(entry.location[1]) === plan.location.objectId);
+        const indexed = record?.state?.entries.some((entry) => entry.mediaPts === plan.indexedPts && BigInt(entry.location[0]) === plan.location.groupId && BigInt(entry.location[1]) === plan.location.objectId);
         const nowMs = performance.now();
         if (!Number.isFinite(nowMs) || sw.deadlineMs === void 0 || nowMs >= sw.deadlineMs || !current() || !common() || !indexed || !actual || profile.some((field) => actual[field] !== target[field]) || !this.qualityController?.eligibleLadder(this.activeVideoSet(old)).includes(actual)) {
           throw new Error("Playing frame rendition declaration or index changed");
@@ -62818,10 +63308,10 @@ var PlayaPlayer = (() => {
             throw new Error("Promoted frame video authority is unavailable");
           if (!retrieval)
             throw new Error("Promoted frame video retrieval is unavailable");
-          const index2 = attempt.tracks.findIndex((track) => track.role === "video");
-          if (index2 < 0)
+          const index3 = attempt.tracks.findIndex((track) => track.role === "video");
+          if (index3 < 0)
             throw new Error("Playing frame video track map retired");
-          attempt.tracks.splice(index2, 1, targetTrack);
+          attempt.tracks.splice(index3, 1, targetTrack);
           attempt.retrievals.set("video", retrieval);
           attempt.preparingRetrievals.delete(retrieval);
           attempt.preparingRetrievals.add(previous);
@@ -62902,7 +63392,7 @@ var PlayaPlayer = (() => {
               location: plan.location,
               mediaPts: plan.indexedPts,
               cutMs: plan.indexedPts,
-              getTimelineEntries: () => this.timelineSource === source ? this.timelineState?.entries ?? null : null,
+              getTimelineEntries: () => this.ownsTimeline(record) && record?.source === source ? record?.state?.entries ?? null : null,
               isCurrent: current,
               onReady: commit,
               onPresented: () => {
@@ -62951,9 +63441,9 @@ var PlayaPlayer = (() => {
               maxObjects: 512,
               maxBytes: 8 * 1024 * 1024,
               isCurrent: () => current() && (phase !== "adopted" || retained.current),
-              getTimeline: () => this.timelineSource === source ? this.timelineState : null,
-              validateLocation: (location3) => this.assertTimelineWindow(location3, target),
-              boundRange: (start, end) => this.boundTimelineRange(start, end, target),
+              getTimeline: () => this.seekTimeline(index2),
+              validateLocation: (location3) => this.assertTimelineWindow(location3, target, record.state),
+              boundRange: (start, end) => this.boundTimelineRange(start, end, target, record.state),
               getPreparingGroup: () => retained.preparingGroup(),
               canProbeLive: () => phase === "adopted",
               admitHead: () => current(),
@@ -62993,7 +63483,8 @@ var PlayaPlayer = (() => {
     }
     async selectPausedLocVideoTrack(reference, reason) {
       const previous = this.activeLocSeek, output = previous?.output, selection = this._selection;
-      const connection = this.connection, dispatcher = this.videoCommandDispatcher(), source = this.timelineSource;
+      const record = this.roleTimeline.video;
+      const connection = this.connection, dispatcher = this.videoCommandDispatcher(), source = record?.source;
       if (this._destroyed || this.isTerminalState() || this.preparingLocSeek || !previous?.positioned || !output || previous.retired || this.currentMigration || this.mediaSelection || this.pendingVideoSwitch || this.switchInProgress || this.pendingRetypes.size)
         throw new Error("Cannot switch track: frame output is busy");
       if (this.state !== PlayerState.PAUSED || this.playbackIntent !== false)
@@ -63024,15 +63515,14 @@ var PlayaPlayer = (() => {
       if (!isTrackPackagingSupported(target) || target.packaging !== "loc" && !(target.packaging === "locmaf" && this.locmafFramePath) || fields.some((field) => target[field] !== old[field]) || !seed || seed.dispatcher !== dispatcher || seed.format.mediaType !== "video" || seed.format.codec !== old.codec || seed.format.width !== old.width || seed.format.height !== old.height) {
         throw new Error("Frame quality requires the same decoder configuration and output shape");
       }
-      const timeMs = this.playbackPositionMs;
+      const timeMs = this.seekPlaybackPositionMs;
       if (timeMs === null || previous.playback.readPositionMs() !== timeMs)
         throw new Error("Paused frame position is unavailable");
       const context = this.getSeekContext();
       if ("error" in context)
         throw new Error(context.error);
-      const location3 = findSeekTarget(context.timeline, timeMs);
-      const entry = location3 && context.timeline.entries.find((item) => item.location[0] === location3.groupId && item.location[1] === location3.objectId);
-      if (!location3 || !entry)
+      const targets = this.seekTargets(context, timeMs), entry = targets?.get("video");
+      if (!targets || !entry)
         throw new Error("Owned frame index position is unavailable");
       const snapshot = structuredClone(target), init = this.locSeekFrameInit(snapshot)?.slice();
       const description = init && codecDescriptionFromInit(init);
@@ -63044,10 +63534,10 @@ var PlayaPlayer = (() => {
         if (this._destroyed || this.isTerminalState() || this.activeLocSeek !== previous || previous.retired || previous.output !== output || this.connection !== connection || this._selection !== selection || this.videoCommandDispatcher() !== dispatcher || this.videoPipeline !== output.pipelines.videoPipeline || this.frameOutputResources !== output.resources || this.installedDecoderConfigurations.get("video") !== seed || this.state !== PlayerState.PAUSED || this.playbackIntent !== false || this.currentMigration || this.mediaSelection || this.pendingVideoSwitch || this.switchInProgress || this.pendingRetypes.size) {
           throw new Error("Frame quality admission was superseded");
         }
-        const timeline = this.timelineState;
+        const timeline = record?.state;
         const declaring = source && this.catalogTrackFor(source.trackName, source.namespace);
         const targetNs = trackNamespaceFields(snapshot, this.config.namespace);
-        if (!source || this.timelineSource !== source || source !== previous.timelineSource || context.source !== source || source.connection !== connection || !timeline || timeline.trackName !== source.trackName || !this.timelineCoversTrack(old.name, owned.namespace) || !this.timelineCoversTrack(snapshot.name, targetNs) || declaring?.packaging !== "mediatimeline" || !this.trackDependsOn(declaring, old.name, owned.namespace) || !this.trackDependsOn(declaring, snapshot.name, targetNs) || !timeline.entries.some((item) => item.mediaPts === entry.mediaPts && item.location[0] === location3.groupId && item.location[1] === location3.objectId)) {
+        if (!source || (!this.ownsTimeline(record) || record?.source !== source) || record !== previous.timelineRecord || context.source !== source || source.connection !== connection || !timeline || timeline.trackName !== source.trackName || !this.timelineCoversTrack(old.name, owned.namespace) || !this.timelineCoversTrack(snapshot.name, targetNs) || declaring?.packaging !== "mediatimeline" || !this.trackDependsOn(declaring, old.name, owned.namespace) || !this.trackDependsOn(declaring, snapshot.name, targetNs) || !timeline.entries.some((item) => item.mediaPts === entry.mediaPts && item.location[0] === entry.location[0] && item.location[1] === entry.location[1])) {
           throw new Error("Frame quality requires a common media timeline with a current owned index");
         }
         const current = this.catalogTrackFor(snapshot.name, targetNs, "video");
@@ -63062,7 +63552,7 @@ var PlayaPlayer = (() => {
       const { quality, done } = createLocSeekQuality(old.name, snapshot.name, reason, trackNamespaceFields(old, this.config.namespace), trackNamespaceFields(snapshot, this.config.namespace));
       quality.preparation = { previous, track: snapshot, validate: validate3 };
       try {
-        this.startLocSeek(timeMs, location3, context, { admission: {}, reason: "quality", quality });
+        this.startLocSeek(timeMs, targets, context, { admission: {}, reason: "quality", quality });
       } catch (error) {
         quality.settle(error instanceof Error ? error : new Error("Frame quality admission failed", { cause: error }));
         quality.preparation = null;
@@ -63074,12 +63564,13 @@ var PlayaPlayer = (() => {
     }
     async prepareHistoricalVideoSwitch(sw, attempt) {
       const output = this.ownedSeekOutput, old = attempt.tracks.get("video"), previous = attempt.retrievals.get("video");
-      const timelineSource = this.timelineSource, timeline = this.timelineState, target = sw.targetTrack;
+      const record = this.roleTimeline.video;
+      const timelineSource = record?.source, timeline = record?.state, target = sw.targetTrack;
       const namespace = trackNamespaceFields(target, this.config.namespace);
       const current = () => !this._destroyed && !this.isTerminalState() && !attempt.retired && this.activeMseSeek === attempt && this.ownedSeekOutput === output && this.connection === attempt.connection && this.mediaSource === attempt.source && this.cmafAssembler === output?.assembler && this.mseOutputEpoch === attempt.epoch;
       if (!output || !old || !previous || !current() || !this.switchIsCurrent(sw) || !this.usesMse(target.packaging) || !sw.initData || !target.codec || !attempt.source.holdQueuedAppends)
         throw new Error("Historical video output is not ready for rendition preparation");
-      if (!timelineSource || !timeline || timelineSource.connection !== attempt.connection || !this.timelineCoversTrack(old.name, old.namespace) || !this.timelineCoversTrack(target.name, namespace) || timelineSource.wireFormat !== "msf-00" && timelineSource.wireFormat !== "msf-01" && timelineSource.wireFormat !== "msf-02") {
+      if (!timelineSource || !timeline || record !== attempt.roleTimelines.get("video") || timelineSource.connection !== attempt.connection || !this.timelineCoversTrack(old.name, old.namespace) || !this.timelineCoversTrack(target.name, namespace) || timelineSource.wireFormat !== "msf-00" && timelineSource.wireFormat !== "msf-01" && timelineSource.wireFormat !== "msf-02") {
         throw new Error("Historical video renditions need a common media timeline");
       }
       const draft = attempt.connection.draftVersion;
@@ -63109,7 +63600,7 @@ var PlayaPlayer = (() => {
       });
       if (plan.kind !== "candidate")
         throw new Error(`No safe indexed rendition boundary: ${plan.reason}`);
-      this.assertTimelineWindow(plan.location, target);
+      this.assertTimelineWindow(plan.location, target, timeline);
       const indexUs = BigInt(plan.indexedPts) * 1000n;
       const placement = placePresentationAnchor(reference, indexUs, indexUs, offset, offset);
       if (!placement || !current() || !this.switchIsCurrent(sw))
@@ -63295,9 +63786,9 @@ var PlayaPlayer = (() => {
         const frontier = acquiredCut.frontier, floor = frontier?.maxSubmittedEndUs;
         const head = actual ? nativeTimeUs(actual.currentTime) : null;
         const offsetUs = nativeTimeUs(nativeOffset), interval = proof?.coverage.length === 1 ? proof.coverage[0] : void 0;
-        const indexed = this.timelineState?.entries.some((entry) => entry.mediaPts === plan.indexedPts && BigInt(entry.location[0]) === plan.location.groupId && BigInt(entry.location[1]) === plan.location.objectId);
+        const indexed = record?.state?.entries.some((entry) => entry.mediaPts === plan.indexedPts && BigInt(entry.location[0]) === plan.location.groupId && BigInt(entry.location[1]) === plan.location.objectId);
         const declared = this.catalogTrackFor(track.name, track.namespace, "video");
-        if (!admitted() || !actual || actual.epoch !== attempt.epoch || actual.resource !== resource.resource || actual.buffered.start > actual.currentTime || !head || !proof || !frontier || !floor || !interval || !offsetUs || frontier.owner !== oldOwner || frontier.sourceKey !== old.sourceKey || frontier.resource !== resource.resource || frontier.epoch !== attempt.epoch || proof.resource !== resource.resource || proof.epoch !== attempt.epoch || proof.location.groupId !== plan.location.groupId || proof.location.objectId !== plan.location.objectId || proof.source.name !== track.name || proof.source.sourceKey !== track.sourceKey || !sameNamespaceFields(proof.source.namespace, track.namespace) || proof.placement.sourceTimeUs !== placement.sourceTimeUs || !equal(proof.placement.rebasedTimeUs, placement.rebasedTimeUs) || !equal(proof.nativeOffsetUs, offsetUs) || !Object.is(nativeOffset, offset) || map?.token !== reference.token || this.timelineSource !== timelineSource || !indexed || !declared || declared.codec !== target.codec || mediaTrackPackaging(declared.packaging) !== sw.newTrackPackaging || !this.qualityController?.eligibleLadder(this.activeVideoSet()).includes(declared) || !equal(interval.startUs, floor) || !before3(interval.startUs, interval.endUs) || before3(proof.nativeSample.startUs, interval.startUs) || before3(interval.endUs, proof.nativeSample.endUs) || !before3(head, floor) || !nativeRangeMayReachBoundary(actual.buffered.end, floor))
+        if (!admitted() || !actual || actual.epoch !== attempt.epoch || actual.resource !== resource.resource || actual.buffered.start > actual.currentTime || !head || !proof || !frontier || !floor || !interval || !offsetUs || frontier.owner !== oldOwner || frontier.sourceKey !== old.sourceKey || frontier.resource !== resource.resource || frontier.epoch !== attempt.epoch || proof.resource !== resource.resource || proof.epoch !== attempt.epoch || proof.location.groupId !== plan.location.groupId || proof.location.objectId !== plan.location.objectId || proof.source.name !== track.name || proof.source.sourceKey !== track.sourceKey || !sameNamespaceFields(proof.source.namespace, track.namespace) || proof.placement.sourceTimeUs !== placement.sourceTimeUs || !equal(proof.placement.rebasedTimeUs, placement.rebasedTimeUs) || !equal(proof.nativeOffsetUs, offsetUs) || !Object.is(nativeOffset, offset) || map?.token !== reference.token || record !== this.roleTimeline.video || (!this.ownsTimeline(record) || record?.source !== timelineSource) || !indexed || !declared || declared.codec !== target.codec || mediaTrackPackaging(declared.packaging) !== sw.newTrackPackaging || !this.qualityController?.eligibleLadder(this.activeVideoSet()).includes(declared) || !equal(interval.startUs, floor) || !before3(interval.startUs, interval.endUs) || before3(proof.nativeSample.startUs, interval.startUs) || before3(interval.endUs, proof.nativeSample.endUs) || !before3(head, floor) || !nativeRangeMayReachBoundary(actual.buffered.end, floor))
           throw new Error("Historical rendition no longer has a covered future group join");
         this.validateVideoSwitchInit(sw, declared);
         if (!admitted() || attempt.playback.roleOwner("video") !== oldOwner)
@@ -63372,7 +63863,7 @@ var PlayaPlayer = (() => {
       }
     }
     /** MSF-02 §7 and §5.2.45: check each retrieval Location against its group's time. */
-    assertTimelineWindow(location3, extra) {
+    assertTimelineWindow(location3, extra, timeline = this.primaryTimeline()?.state) {
       if (this._catalogState?.msfDraft !== "draft-02")
         return;
       const tracks = [extra, ...["video", "audio"].map((role) => {
@@ -63382,7 +63873,7 @@ var PlayaPlayer = (() => {
       const windows = tracks.flatMap((t) => t?.accessibleWindowTime === void 0 ? [] : [t.accessibleWindowTime]);
       if (!windows.length)
         return;
-      const entries = this.timelineState?.entries ?? [], window2 = Math.min(...windows);
+      const entries = timeline?.entries ?? [], window2 = Math.min(...windows);
       const group = entries.filter((entry) => BigInt(entry.location[0]) === location3.groupId).sort((a, b) => a.location[1] - b.location[1]);
       if (!group.length)
         return;
@@ -63393,11 +63884,11 @@ var PlayaPlayer = (() => {
       }
     }
     /** MSF-02 §7: a historical range cannot cross a known-expired group. */
-    boundTimelineRange(start, end, extra) {
-      this.assertTimelineWindow(start, extra);
+    boundTimelineRange(start, end, extra, timeline = this.primaryTimeline()?.state) {
+      this.assertTimelineWindow(start, extra, timeline);
       if (this._catalogState?.msfDraft !== "draft-02")
         return end;
-      const entries = [...this.timelineState?.entries ?? []].sort((a, b) => a.location[0] - b.location[0] || a.location[1] - b.location[1]);
+      const entries = [...timeline?.entries ?? []].sort((a, b) => a.location[0] - b.location[0] || a.location[1] - b.location[1]);
       for (const entry of entries) {
         const location3 = { groupId: BigInt(entry.location[0]), objectId: BigInt(entry.location[1]) };
         if (location3.groupId < start.groupId || location3.groupId === start.groupId && location3.objectId <= start.objectId)
@@ -63406,10 +63897,10 @@ var PlayaPlayer = (() => {
           break;
         try {
           if (location3.groupId > start.groupId)
-            this.assertTimelineWindow({ groupId: location3.groupId, objectId: 0n }, extra);
+            this.assertTimelineWindow({ groupId: location3.groupId, objectId: 0n }, extra, timeline);
           if (end && location3.groupId === end.groupId && end.objectId && location3.objectId >= end.objectId)
             break;
-          this.assertTimelineWindow(location3, extra);
+          this.assertTimelineWindow(location3, extra, timeline);
         } catch (error) {
           if (!(error instanceof RangeError) || location3.groupId === start.groupId)
             throw error;
@@ -63423,34 +63914,57 @@ var PlayaPlayer = (() => {
       return catalog?.msfDraft === "draft-02" ? resolveTrackDependencies(track, catalog.tracks, catalog).some((t) => t.name === name && sameNamespaceFields(trackNamespaceFields(t, this.config.namespace), namespace)) : track.depends?.includes(name) === true && sameNamespaceFields(trackNamespaceFields(track, this.config.namespace), namespace);
     }
     timelineCoversTrack(name, namespace) {
-      const timeline = this.timelineState, source = this.timelineSource;
-      return !!timeline && !!source && timelineCovers(timeline, name, namespace) && (source.wireFormat === "msf-02" || sameNamespaceFields(source.namespace, namespace));
+      return this.timelineFor(name, namespace) === this.primaryTimeline() && this.primaryTimeline() !== null;
     }
     /** Shared availability policy; cached metadata alone does not admit a seek. */
     getSeekContext() {
-      const timeline = this.timelineState;
-      if (!timeline || timeline.entries.length === 0) {
-        return { error: this.timelinePayloadFailure ?? "Cannot seek: no media timeline loaded" };
+      const primary = this.primaryTimeline(), timeline = primary?.state;
+      if (!primary || !timeline || timeline.entries.length === 0) {
+        return { error: primary?.payloadFailure ?? "Cannot seek: no media timeline loaded" };
       }
-      const source = this.timelineSource;
+      const source = primary.source;
       if (!source || source.connection !== this.connection || source.trackName !== timeline.trackName) {
         return { error: "Cannot seek: media timeline declaring identity is unavailable" };
       }
       const initIds = new Set(this.initTrackRequestIds.values());
-      const mediaSubscriptions = [...this.activeSubscriptions].filter(([id, sub]) => (sub.mediaType === "video" || sub.mediaType === "audio") && !initIds.has(id));
-      const coverageError = (role, name, namespace) => namespace === void 0 || !this.timelineCoversTrack(name, namespace) ? `Cannot seek: ${role} track "${name}" is not covered by the media timeline` : null;
+      const mediaSubscriptions = [...this.activeSubscriptions].flatMap(([id, sub]) => (sub.mediaType === "video" || sub.mediaType === "audio") && !initIds.has(id) ? [[id, sub, sub.mediaType]] : []);
+      const roles2 = /* @__PURE__ */ new Map([[this.roleTimeline.video === primary ? "video" : "audio", { record: primary, source, timeline }]]);
+      const coverageError = (role, name, namespace) => {
+        const record = namespace && this.catalogTrackFor(name, namespace) ? this.roleTimeline[role] : primary;
+        if (namespace === void 0 || !record?.state?.entries.length || !record.source || this.timelineFor(name, namespace) !== record) {
+          return `Cannot seek: ${role} track "${name}" is not covered by the media timeline`;
+        }
+        roles2.set(role, { record, source: record.source, timeline: record.state });
+        return null;
+      };
       for (const role of ["video", "audio"]) {
         const selected = this._selection[role];
         const error = selected && coverageError(role, selected.name, selected.namespaceFields);
         if (error)
           return { error };
       }
-      for (const [, sub] of mediaSubscriptions) {
-        const error = coverageError(sub.mediaType, sub.trackName, sub.namespace);
+      for (const [, sub, role] of mediaSubscriptions) {
+        const error = coverageError(role, sub.trackName, sub.namespace);
         if (error)
           return { error };
       }
-      return { timeline, mediaSubscriptions, source };
+      return { timeline, mediaSubscriptions, source, record: primary, roles: roles2 };
+    }
+    /** MSF-02 §7.1: every role's entry at or before the time, each in its own timeline. */
+    seekTargets(context, timeMs) {
+      const targets = /* @__PURE__ */ new Map();
+      for (const [role, { timeline }] of context.roles) {
+        const target = findSeekTarget(timeline, timeMs);
+        const entry = target && timeline.entries.find((item) => item.location[0] === target.groupId && item.location[1] === target.objectId);
+        if (!entry)
+          return null;
+        targets.set(role, entry);
+      }
+      return targets;
+    }
+    seekTimeline(context) {
+      const state = context.record.state;
+      return this.ownsTimeline(context.record) && context.record.source === context.source && state ? { ...context.timeline, entries: state.entries, isLive: state.isLive, trackDuration: state.trackDuration } : null;
     }
     seekRequestsFor(conn) {
       const owners = [];
@@ -63522,6 +64036,7 @@ var PlayaPlayer = (() => {
       for (const owner of [...attempt.retrievals.values(), ...attempt.preparingRetrievals])
         retire(() => owner.cancel());
       retire(() => attempt.playback.cancel());
+      this.subscribeTimelinesAfterChange();
       if (failures.length === 1)
         throw failures[0];
       if (failures.length > 1)
@@ -63545,7 +64060,7 @@ var PlayaPlayer = (() => {
         return;
       }
       const role = attempt.roles.includes("video") ? "video" : "audio";
-      const ended = attempt.ended.has(role) || [...attempt.bridges].some((owner) => owner.role === role && owner.ending) || this.timelineState?.isLive !== true;
+      const ended = attempt.ended.has(role) || [...attempt.bridges].some((owner) => owner.role === role && owner.ending) || attempt.roleTimelines.get(role)?.state?.isLive !== true;
       if (ended || !attempt.source.seekToLiveEdge) {
         this.pendingSeekLiveJump = null;
         return;
@@ -63605,7 +64120,8 @@ var PlayaPlayer = (() => {
       if (!current())
         return;
       const tracks = "roles" in attempt ? [...attempt.tracks.values()] : attempt.tracks;
-      const hasLive = this.timelineState?.isLive === true && tracks.filter((track) => attempt.retrievals.get(track.role)?.needsLiveReturn).every((track) => this.catalogTrackFor(track.name, track.namespace, track.role)?.isLive === true);
+      const needing = tracks.filter((track) => attempt.retrievals.get(track.role)?.needsLiveReturn);
+      const hasLive = (needing.length ? needing : tracks).every((track) => attempt.roleTimelines.get(track.role)?.state?.isLive === true) && needing.every((track) => this.catalogTrackFor(track.name, track.namespace, track.role)?.isLive === true);
       if (newer()) {
         this.pendingFailedSeekReturn = { attempt, cause };
         return;
@@ -63742,6 +64258,7 @@ var PlayaPlayer = (() => {
         }
       }
       this.bindLocDiagnostics(this.mediaDiagnosticRuntime);
+      this.subscribeTimelinesAfterChange();
       if (failures.length === 1)
         throw failures[0];
       if (failures.length > 1)
@@ -63757,11 +64274,11 @@ var PlayaPlayer = (() => {
         const context = this.getSeekContext();
         if ("error" in context)
           throw new Error(context.error);
-        const target = findSeekTarget(context.timeline, timeMs);
-        if (!target)
+        const targets = this.seekTargets(context, timeMs);
+        if (!targets)
           throw new RangeError("Resume position precedes the available media timeline");
         const resume = this.activeLocSeek?.playback.resumePoint ?? void 0;
-        this.startLocSeek(timeMs, target, context, { admission, reason: "resume", ...resume ? { resume } : {} });
+        this.startLocSeek(timeMs, targets, context, { admission, reason: "resume", ...resume ? { resume } : {} });
       } catch (error) {
         if (!ownsFailure() || this.state !== PlayerState.PLAYING || this.playbackIntent !== true)
           return;
@@ -63776,7 +64293,7 @@ var PlayaPlayer = (() => {
         }
       }
     }
-    startLocSeek(timeMs, target, context, continuation) {
+    startLocSeek(timeMs, targets, context, continuation) {
       const connection = this.connection, selection = this._selection;
       let oldDispatcher = this.commandDispatcher;
       const quality = continuation?.reason === "quality" ? continuation.quality : void 0;
@@ -63825,10 +64342,15 @@ var PlayaPlayer = (() => {
       const wireFormat = context.source.wireFormat;
       if (wireFormat !== "msf-00" && wireFormat !== "msf-01" && wireFormat !== "msf-02")
         throw new Error("Cannot seek: media timeline representation is unavailable");
-      const entry = context.timeline.entries.find((item) => item.location[0] === target.groupId && item.location[1] === target.objectId);
-      if (!entry)
-        throw new Error("Cannot seek: indexed media timestamp is unavailable");
-      this.assertTimelineWindow({ groupId: BigInt(entry.location[0]), objectId: BigInt(entry.location[1]) });
+      const indexes = new Map(tracks.map(({ role }) => {
+        const index2 = context.roles.get(role), entry = targets.get(role);
+        if (!index2 || !entry)
+          throw new Error("Cannot seek: indexed media timestamp is unavailable");
+        const location3 = { groupId: BigInt(entry.location[0]), objectId: BigInt(entry.location[1]) };
+        this.assertTimelineWindow(location3, void 0, index2.record.state);
+        const owned = () => this.ownsTimeline(index2.record) && index2.record.source === index2.source;
+        return [role, { ...index2, location: location3, mediaPts: entry.mediaPts, owned, getTimelineEntries: () => owned() ? index2.record.state?.entries ?? null : null }];
+      }));
       const epoch = continuation?.admission ?? {};
       this.locSeekAdmission = epoch;
       const activeQuality = this.activeLocSeek?.quality;
@@ -63848,7 +64370,6 @@ var PlayaPlayer = (() => {
       if (this.currentMigration || this.mediaSelection || this.pendingVideoSwitch || this.switchInProgress || this.pendingRetypes.size) {
         throw new Error("Cannot seek while another media change is preparing");
       }
-      const location3 = { groupId: BigInt(target.groupId), objectId: BigInt(target.objectId) };
       let attempt;
       const live = () => !this._destroyed && !this.isTerminalState() && !attempt.retired && this.connection === connection && (!quality || attempt.positioned || quality.pending) && (this.preparingLocSeek === attempt || this.activeLocSeek === attempt);
       const failed = (error) => {
@@ -63927,9 +64448,7 @@ var PlayaPlayer = (() => {
           this.refreshLocFrameResources(attempt);
           this.bindLocDiagnostics(this.mediaDiagnosticRuntime);
         },
-        getTimelineEntries: () => this.timelineSource === context.source ? this.timelineState?.entries ?? null : null,
-        location: location3,
-        mediaPts: entry.mediaPts,
+        index: indexes,
         targetMs: timeMs,
         timestampRounding: wireFormat === "msf-00" ? "nearest" : "floor",
         ...resume ? { resume } : {},
@@ -63976,13 +64495,13 @@ var PlayaPlayer = (() => {
           }
           try {
             if (quality) {
-              const target2 = quality.preparation.track;
+              const target = quality.preparation.track;
               if (quality.reason === "manual")
                 this.qualityController?.lockManual();
-              this.commitVideoQuality(target2, fromBitrate, quality.reason);
+              this.commitVideoQuality(target, fromBitrate, quality.reason);
               if (!live())
                 return;
-              this.refreshMediaSelection({ video: { name: target2.name, namespaceFields: trackNamespaceFields(target2, this.config.namespace) } });
+              this.refreshMediaSelection({ video: { name: target.name, namespaceFields: trackNamespaceFields(target, this.config.namespace) } });
             }
             if (!live())
               return;
@@ -64077,24 +64596,25 @@ var PlayaPlayer = (() => {
       const retrievals = /* @__PURE__ */ new Map();
       for (const track of tracks) {
         let firstPage = true;
+        const index2 = indexes.get(track.role);
         const alias = context.mediaSubscriptions.find(([, sub]) => sub.mediaType === track.role && sub.trackName === track.name && sub.namespace !== void 0 && sameNamespaceFields(sub.namespace, track.namespace))?.[1].trackAlias;
         const retrieval = new SeekRoleRetrieval({
           connection,
           track,
-          location: location3,
+          location: index2.location,
           timeoutMs: this.config.connectionTimeoutMs,
           maxObjects: 512,
           maxBytes: 8 * 1024 * 1024,
           isCurrent: live,
-          getTimeline: () => this.timelineSource === context.source ? this.timelineState : null,
-          validateLocation: (location4) => this.assertTimelineWindow(location4, this.catalogTrackFor(track.name, track.namespace)),
-          boundRange: (start, end) => this.boundTimelineRange(start, end, this.catalogTrackFor(track.name, track.namespace)),
+          getTimeline: () => this.seekTimeline(index2),
+          validateLocation: (location3) => this.assertTimelineWindow(location3, this.catalogTrackFor(track.name, track.namespace), index2.record.state),
+          boundRange: (start, end) => this.boundTimelineRange(start, end, this.catalogTrackFor(track.name, track.namespace), index2.record.state),
           // A finite index's last entry is a start anchor, not its final Object.
           // Let the shared service take its initial published snapshot; subsequent
           // requests retain the consumer's complete-group preparation boundary.
-          getPreparingGroup: () => firstPage && !context.timeline.isLive ? null : playback.preparingGroup(track.role),
+          getPreparingGroup: () => firstPage && !index2.timeline.isLive ? null : playback.preparingGroup(track.role),
           canProbeLive: () => attempt.output !== null,
-          admitHead: () => this.timelineSource === context.source,
+          admitHead: index2.owned,
           beforeSubscribe: () => this.hooks.beforeSubscribe.run({ trackName: track.name, namespace: track.namespace, mediaType: track.role }) !== null,
           beginPage: (identity) => {
             const receiver = playback.beginPage(track.role, identity);
@@ -64144,7 +64664,8 @@ var PlayaPlayer = (() => {
         tracks,
         initialDispatcher: oldDispatcher,
         connection,
-        timelineSource: context.source,
+        timelineRecord: context.record,
+        roleTimelines: new Map(tracks.map((track) => [track.role, indexes.get(track.role).record])),
         playback,
         retrievals,
         preparingRetrievals: /* @__PURE__ */ new Set(),
@@ -64295,7 +64816,7 @@ var PlayaPlayer = (() => {
         return;
       return { authority: captured.authority, report: (receipt) => this.recordCmafDeliveryReceipt(captured.owner, receipt) };
     }
-    startMseSeek(timeMs, target, context) {
+    startMseSeek(timeMs, target, targets, context) {
       const connection = this.connection, source = this.mediaSource, oldAssembler = this.cmafAssembler;
       const previousPreparation = this.preparingMseSeek, previousRetrieval = this.activeMseSeek;
       const previousOutput = this.ownedSeekOutput, previousAliases = this.ownedSeekTransformAliases;
@@ -64309,10 +64830,11 @@ var PlayaPlayer = (() => {
       if (wireFormat !== "msf-00" && wireFormat !== "msf-01" && wireFormat !== "msf-02") {
         throw new Error("Cannot seek: media timeline catalog representation is unavailable");
       }
-      const entry = context.timeline.entries.find((item) => item.location[0] === target.groupId && item.location[1] === target.objectId);
-      if (!entry)
-        throw new Error("Cannot seek: indexed media timestamp is unavailable");
-      this.assertTimelineWindow({ groupId: BigInt(entry.location[0]), objectId: BigInt(entry.location[1]) });
+      const indexes = new Map([...targets].map(([role, entry]) => {
+        const index2 = context.roles.get(role), location3 = { groupId: BigInt(entry.location[0]), objectId: BigInt(entry.location[1]) };
+        this.assertTimelineWindow(location3, void 0, index2.record.state);
+        return [role, { ...index2, location: location3, mediaPts: entry.mediaPts }];
+      }));
       const tracks = [];
       const aliases = /* @__PURE__ */ new Map();
       for (const role of ["video", "audio"]) {
@@ -64320,6 +64842,8 @@ var PlayaPlayer = (() => {
         const track = this.subscribedTrack(role) ?? (selected ? this.catalogTrackFor(selected.name, selected.namespaceFields, role) : void 0);
         if (!track)
           continue;
+        if (!indexes.has(role))
+          throw new Error("Cannot seek: indexed media timestamp is unavailable");
         const init = this.runningInitBytes(role);
         if (!this.usesMse(track.packaging) || !init || !track.codec)
           throw new Error(`Cannot seek: ${role} media initialization is unavailable`);
@@ -64350,7 +64874,7 @@ var PlayaPlayer = (() => {
       }
       if (this._destroyed || this.connection !== connection || this.mediaSource !== source || this.cmafAssembler !== oldAssembler || this.preparingMseSeek !== previousPreparation || this.activeMseSeek !== previousRetrieval || this._selection !== selection || this.currentMigration || this.mediaSelection || this.pendingVideoSwitch || this.switchInProgress || this.pendingRetypes.size)
         throw new Error("Seek admission was superseded");
-      const epoch = {}, location3 = { groupId: BigInt(target.groupId), objectId: BigInt(target.objectId) };
+      const epoch = {};
       let attempt;
       let adopted = null;
       const live = () => !this._destroyed && !this.isTerminalState() && !attempt.retired && this.connection === connection && this.mediaSource === source && (this.preparingMseSeek === attempt || this.activeMseSeek === attempt);
@@ -64392,25 +64916,22 @@ var PlayaPlayer = (() => {
       const captureObject = (object) => this.captureSeekObject(connection, object);
       const discardCaptured = (captured, reason) => this.discardSeekObject(captured, reason);
       const consumeObject = (track, object, captured, current, deliver) => this.consumeSeekObject(track, object, captured, current, deliver, tracks.some((selected) => selected.sourceKey === track.sourceKey) ? aliases.get(track.role) : void 0);
-      const createRetrieval = (track, location4, consumer, admitted, onFailure, getPreparingGroup) => {
-        const role = track.role;
+      const createRetrieval = (track, location3, consumer, admitted, onFailure, getPreparingGroup) => {
+        const role = track.role, index2 = indexes.get(role);
         const current = () => live() && admitted();
         const retrieval = new SeekRoleRetrieval({
           connection,
           track,
-          location: location4,
+          location: location3,
           timeoutMs: this.config.connectionTimeoutMs,
           maxObjects: 512,
           maxBytes: 8 * 1024 * 1024,
           isCurrent: current,
-          getTimeline: () => {
-            const timeline = this.timelineState;
-            return this.timelineSource === context.source && timeline && timeline.trackName === context.source.trackName && this.timelineCoversTrack(track.name, track.namespace) ? timeline : null;
-          },
-          validateLocation: (location5) => this.assertTimelineWindow(location5, this.catalogTrackFor(track.name, track.namespace)),
-          boundRange: (start, end) => this.boundTimelineRange(start, end, this.catalogTrackFor(track.name, track.namespace)),
+          getTimeline: () => this.seekTimeline(index2),
+          validateLocation: (location4) => this.assertTimelineWindow(location4, this.catalogTrackFor(track.name, track.namespace), index2.record.state),
+          boundRange: (start, end) => this.boundTimelineRange(start, end, this.catalogTrackFor(track.name, track.namespace), index2.record.state),
           canProbeLive: () => adopted !== null,
-          admitHead: () => this.timelineSource === context.source,
+          admitHead: () => this.ownsTimeline(index2.record) && index2.record.source === index2.source,
           beforeSubscribe: () => this.hooks.beforeSubscribe.run({ trackName: track.name, mediaType: role, namespace: track.namespace }) !== null,
           beginPage: (identity) => consumer.beginPage(identity),
           acceptPage: (identity, endOfTrack, receipt) => receipt ? consumer.acceptPage(identity, endOfTrack, receipt) : consumer.acceptPage(identity, endOfTrack),
@@ -64440,7 +64961,7 @@ var PlayaPlayer = (() => {
       };
       for (const track of tracks) {
         const role = track.role;
-        const retrieval = createRetrieval(track, location3, {
+        const retrieval = createRetrieval(track, indexes.get(role).location, {
           beginPage: (identity) => playback.beginPage(role, identity),
           acceptPage: (identity, endOfTrack) => playback.acceptPage(role, identity, endOfTrack),
           beginLive: (owner) => {
@@ -64494,8 +65015,7 @@ var PlayaPlayer = (() => {
         captureLiveTiming: (role, owner, object) => this.captureSeekCmafTiming(role, owner, object),
         createAssembler: this.config.createCmafAssembler,
         tracks,
-        location: location3,
-        mediaPts: entry.mediaPts,
+        index: indexes,
         timestampRounding: wireFormat === "msf-00" ? "nearest" : "floor",
         targetMs: timeMs,
         maxObjects: 512,
@@ -64570,6 +65090,8 @@ var PlayaPlayer = (() => {
         epoch,
         failReturn: failed,
         connection,
+        timelineRecord: context.record,
+        roleTimelines: new Map(tracks.map((track) => [track.role, indexes.get(track.role).record])),
         source,
         playback,
         retrievals: outputs,
@@ -64664,7 +65186,7 @@ var PlayaPlayer = (() => {
     }
     /** Renderer lifecycle for both initial and adopted frame output. */
     handleFirstFrameRendered() {
-      this._stats.recordFirstFrameRendered();
+      this._stats.recordFirstFrameRendered(this.takeStartupJoin());
       this.fulfillCmafBootstrapDeadline("cmaf_first_frame");
       this.log.info("First frame rendered");
       this.emitter.emitReported("first_frame", { type: "first_frame" });
@@ -67477,49 +67999,57 @@ var PlayaPlayer = (() => {
     return out;
   }
   function locateMoofMdat(segment) {
-    let pos = 0;
+    const view = new DataView(segment.buffer, segment.byteOffset, segment.byteLength);
+    if (!hasBoundedHeaders(view, 0, segment.byteLength))
+      return null;
+    let moofHeader = 0, mdatHeader = 0;
     let moofOffset = -1;
     let moofSize = 0;
     let mdatOffset = -1;
     let mdatSize = 0;
-    while (pos + 8 <= segment.byteLength) {
-      const t = boxType(segment, pos);
-      const s = boxSize(segment, pos);
-      if (s < 8)
-        return null;
+    for (const [t, child] of iterateChildBoxes(cursorOver(segment))) {
+      const pos = child.start, s = child.end - pos;
       if (t === "moof" && moofOffset === -1) {
         moofOffset = pos;
         moofSize = s;
+        moofHeader = child.pos - pos;
       } else if (t === "mdat" && moofOffset !== -1 && mdatOffset === -1) {
         mdatOffset = pos;
         mdatSize = s;
+        mdatHeader = child.pos - pos;
       }
-      pos += s;
     }
     if (moofOffset === -1 || mdatOffset === -1)
       return null;
-    return { moofOffset, moofSize, mdatOffset, mdatSize };
+    return { moofOffset, moofSize, moofHeader, mdatOffset, mdatSize, mdatHeader };
   }
-  function hasHeadersOf8(view, start, end) {
+  function hasBoundedHeaders(view, start, end) {
     for (let pos = start; pos + 8 <= end; ) {
-      const size = view.getUint32(pos);
-      if (size < 8)
+      const declared = view.getUint32(pos);
+      if (declared !== 1 && declared < 8)
+        return false;
+      if (declared === 1 && (end - pos < 16 || view.getBigUint64(pos + 8) > BigInt(end - pos)))
+        return false;
+      const size = readIsoBoxSize(view, pos, end);
+      if (!size)
         return false;
       pos += size;
     }
     return true;
   }
-  function locateTrafBoxes(moof) {
+  function locateTrafBoxes(moof, moofHeader) {
     if (moof.byteLength < 8)
       return null;
     const moofBody = cursorOver(moof);
-    moofBody.pos = 8;
+    moofBody.pos = moofHeader;
+    const view = new DataView(moof.buffer, moof.byteOffset, moof.byteLength);
+    if (!hasBoundedHeaders(view, moofHeader, moof.byteLength))
+      return null;
     const trafs = seekIsoBoxes(moofBody, ["traf"]);
     if (trafs.length !== 1)
       return null;
     const traf = trafs[0];
-    const view = new DataView(moof.buffer, moof.byteOffset, moof.byteLength);
-    if (!hasHeadersOf8(view, 8, moof.byteLength) || !hasHeadersOf8(view, traf.start + 8, traf.end))
+    if (!hasBoundedHeaders(view, traf.pos, traf.end))
       return null;
     const tfhdBox = seekIsoBox(traf, ["tfhd"]);
     const truns = seekIsoBoxes(traf, ["trun"]);
@@ -67531,6 +68061,7 @@ var PlayaPlayer = (() => {
       return {
         trafOffset: traf.start,
         trafSize: traf.end - traf.start,
+        trafHeader: traf.pos - traf.start,
         tfhd: readTfhdHeader(tfhdBox),
         trun: readTrunGuarded(trunBox),
         trunOffset,
@@ -67549,8 +68080,8 @@ var PlayaPlayer = (() => {
     const moofEnd = loc.moofOffset + loc.moofSize;
     const mdatEnd = loc.mdatOffset + loc.mdatSize;
     const moof = segment.subarray(loc.moofOffset, moofEnd);
-    const mdatPayload = segment.subarray(loc.mdatOffset + 8, mdatEnd);
-    const traf = locateTrafBoxes(moof);
+    const mdatPayload = segment.subarray(loc.mdatOffset + loc.mdatHeader, mdatEnd);
+    const traf = locateTrafBoxes(moof, loc.moofHeader);
     if (!traf)
       return null;
     if ((traf.tfhd.flags & TFHD_FLAG_BASE_DATA_OFFSET) !== 0)
@@ -67580,7 +68111,7 @@ var PlayaPlayer = (() => {
       return null;
     const lastKept = keptRecords[keptRecords.length - 1];
     if (lastKept)
-      lastKept.sampleDuration = (lastKept.sampleDuration ?? 0) + droppedDuration >>> 0;
+      lastKept.sampleDuration = (lastKept.sampleDuration ?? 0) + droppedDuration;
     try {
       const trun = {
         ...traf.trun,
@@ -67588,15 +68119,16 @@ var PlayaPlayer = (() => {
         samples: keptRecords
       };
       const trunDelta = writeIsoBox(trun, REWRITE_CONFIG).byteLength - traf.trunSize;
+      const layoutDelta = trunDelta + (8 - loc.moofHeader) + (8 - traf.trafHeader) + (8 - loc.mdatHeader);
       if (trun.dataOffset !== void 0)
-        trun.dataOffset = trun.dataOffset + trunDelta | 0;
+        trun.dataOffset += layoutDelta;
       const moofBody = cursorOver(moof);
-      moofBody.pos = 8;
+      moofBody.pos = loc.moofHeader;
       const boxes = editChildBoxes(moofBody, (_type, child) => child.start !== traf.trafOffset ? void 0 : {
         type: "traf",
         boxes: editChildBoxes(child, (_type2, box) => box.start === traf.trunOffset ? trun : void 0, true)
       }, true);
-      const size = segment.byteLength + trunDelta - droppedBytes;
+      const size = segment.byteLength + layoutDelta - droppedBytes;
       const cursor = createIsoBoxWriteCursor({ capacity: size, ...REWRITE_CONFIG });
       writeChildBoxes(cursor, [
         segment.subarray(0, loc.moofOffset),
@@ -74816,6 +75348,14 @@ var PlayaPlayer = (() => {
     reportedAudioTracks = "";
     liveTracks = /* @__PURE__ */ new Map();
     _currentTime = 0;
+    clockAt = null;
+    clockOutput = null;
+    presentedOutputs = /* @__PURE__ */ new WeakSet();
+    clockVideo = true;
+    clockStalled = false;
+    clockTimeline = false;
+    elementOffset = 0;
+    clockTransition = 0;
     statsTimer = null;
     // ─── Constructor ─────────────────────────────────────────────────
     /**
@@ -74894,30 +75434,44 @@ var PlayaPlayer = (() => {
       return this._activeMediaType;
     }
     /**
-     * Playback position in ms, sampled on access without waiting for an animation
-     * frame. An owned seek holds its target until media output establishes the
-     * new position. Other playback samples the active video or elapsed playback
-     * time while playing, retaining the last value otherwise.
+     * Position in milliseconds, sampled on access. Seek-owned or mapped media
+     * time wins. LOC with an applicable video timeline holds until mapping is
+     * available; an empty or broken index may hold indefinitely. Origins differ,
+     * so the first mapped value can jump, including backwards.
+     * Otherwise LOC video estimates 1× eligible playing time after its first
+     * drawn frame, holding during pause and detected stalls. Hidden reads still
+     * return an elapsed estimate, not proof of drawing. Audio-only LOC starts at
+     * play(), without detecting audio startup buffering. CMAF uses element time.
+     * Output changes carry the accumulated value. Custom renderers must report
+     * their first successful draw through onFirstFrame; no timeout substitutes.
+     * Apps needing total elapsed playing time should keep their own clock.
      */
     get currentTime() {
       if (this.presentationRetired) return this._currentTime;
       const owned = this.engine.playbackPositionMs;
       if (this.presentationRetired) return this._currentTime;
       if (typeof owned === "number") {
+        this.clockAt = null;
         if (Number.isFinite(owned) && owned >= 0) this._currentTime = owned;
         return this._currentTime;
       }
+      this.syncClock();
       if (this._state !== "playing") return this._currentTime;
       const videoIsActive = this.ownsVideo ? this.videoElement != null && !this.videoElement.hidden : (this._activeMediaType ?? (this.strategy === "webcodecs" ? "canvas" : "video")) === "video";
       let sampled;
       if (videoIsActive && this.videoElement) {
         try {
           sampled = this.videoElement.currentTime * 1e3;
+          if (Number.isFinite(sampled) && sampled >= 0) {
+            this.elementOffset ??= this._currentTime - sampled;
+            sampled += this.elementOffset;
+          }
         } catch {
           return this._currentTime;
         }
       } else {
-        sampled = this.engine.stats.playbackDurationMs;
+        this.sampleClock();
+        sampled = this._currentTime;
       }
       if (!this.presentationRetired && this._state === "playing" && Number.isFinite(sampled) && sampled >= 0) {
         this._currentTime = sampled;
@@ -74936,7 +75490,8 @@ var PlayaPlayer = (() => {
     get isLive() {
       return this.readyLiveness ?? this._isLive;
     }
-    /** Stream duration in ms, or undefined for live. */
+    /** Catalog track duration, otherwise the last timeline entry's media PTS, in ms.
+     * Defined for live streams with timeline entries; undefined without either. */
     get duration() {
       return this._duration;
     }
@@ -75036,7 +75591,11 @@ var PlayaPlayer = (() => {
      */
     play() {
       if (this.engine.state === "error" || this.engine.state === "ended") throw new Error("Cannot play after playback terminated");
-      if (this._state === "playing") return;
+      if (this._state === "playing") {
+        this.clockStalled = false;
+        this.syncClock();
+        return;
+      }
       if (this.options.audioActivation !== "gesture") {
         this.ensureAudioContext();
       }
@@ -75045,11 +75604,15 @@ var PlayaPlayer = (() => {
       this.timeCtrl?.start();
       this.startStatsTimer();
       this.setState("playing");
+      this.clockStalled = false;
+      this.syncClock();
       this.emitter.emit("play", {});
     }
     /** Pause playback (REQUEST_UPDATE forward:0). */
     pause() {
       this._currentTime = this.currentTime;
+      this.clockAt = null;
+      this.clockStalled = false;
       this.engine.pause();
       this.renderer?.stop();
       this.timeCtrl?.stop();
@@ -75300,6 +75863,9 @@ var PlayaPlayer = (() => {
     /** Destroy the player and release all resources. */
     destroy() {
       if (this.destroyWork) return this.destroyWork;
+      this.sampleClock();
+      this.clockAt = null;
+      this.clockStalled = false;
       this.presentationRetired = true;
       let resolve, reject;
       const work = new Promise((yes, no) => {
@@ -75481,6 +76047,32 @@ var PlayaPlayer = (() => {
         }
         Object.assign(base, opts.moqtPlayerConfig);
       }
+      const createRenderer = base.createRenderer, createFrameOutput = base.createFrameOutput, player = this;
+      if (createRenderer) Object.assign(base, { createRenderer: function() {
+        const output = Reflect.apply(createRenderer, this, []);
+        player.setClockOutput(output);
+        return output;
+      } });
+      if (createFrameOutput) Object.assign(base, { createFrameOutput: (context) => {
+        const output = createFrameOutput(context);
+        if (output === null || typeof output !== "object" || "then" in output) return output;
+        const prototype = Object.getPrototypeOf(output);
+        const fields = Object.getOwnPropertyDescriptors(output);
+        if (prototype !== null && prototype !== Object.prototype) return output;
+        for (const key of ["onAdopt", "onRetire"]) {
+          const field = fields[key];
+          if (field && (!("value" in field) || field.value !== void 0 && typeof field.value !== "function")) return output;
+        }
+        const adopt = fields.onAdopt?.value, retire = fields.onRetire?.value;
+        fields.onAdopt = { ...fields.onAdopt, value: (state) => {
+          const result = adopt?.call(output, state);
+          if (context.video) this.setClockOutput(output.renderer ?? null);
+          this.syncClock();
+          return result;
+        } };
+        fields.onRetire = { ...fields.onRetire, value: () => retire?.call(output) };
+        return Object.create(prototype, fields);
+      } });
       return base;
     }
     // ─── Private: Event Bridging ─────────────────────────────────────
@@ -75493,19 +76085,43 @@ var PlayaPlayer = (() => {
       });
     }
     setRenderSelection(video, audio, pendingAudio = false) {
-      const sink = video ?? audio;
+      if (this.presentationRetired) return;
+      const transition = ++this.clockTransition, sink = video ?? audio;
       if (sink === void 0) {
         this._activeMediaType = null;
         if (!pendingAudio) this.webAudioRequired = false;
+        this.syncClock();
         return;
       }
       const mse = usesMsePath(sink.packaging, this.locmafDecoding);
-      this._activeMediaType = mse ? "video" : "canvas";
+      const next = mse ? "video" : "canvas";
+      if (this._activeMediaType !== next) {
+        const previous = this._activeMediaType;
+        let element = null;
+        if (previous !== null && (previous === "video" || next === "video")) {
+          try {
+            const value = this.videoElement?.currentTime;
+            if (value !== void 0 && Number.isFinite(value * 1e3) && value >= 0) element = value * 1e3;
+          } catch {
+          }
+          if (this.presentationRetired || transition !== this.clockTransition) return;
+        }
+        if (previous === "video" && this._state === "playing" && element !== null) {
+          const position = element + (this.elementOffset ?? this._currentTime - element);
+          if (Number.isFinite(position) && position >= 0) this._currentTime = position;
+        } else this.sampleClock();
+        this.clockAt = null;
+        this.clockStalled = false;
+        this.elementOffset = previous === null ? 0 : element === null ? null : this._currentTime - element;
+      }
+      this.clockVideo = video !== void 0 && !this.selectionConfig.disableVideo;
+      this._activeMediaType = next;
       if (audio !== void 0) this.webAudioRequired = !usesMsePath(audio.packaging, this.locmafDecoding);
       else if (!pendingAudio) this.webAudioRequired = false;
       this.applyVolumeState();
       if (this.ownsCanvas && this.canvas) this.canvas.hidden = mse;
       if (this.ownsVideo && this.videoElement) this.videoElement.hidden = !mse;
+      this.syncClock();
     }
     applySelection(selection, catalog, updateOutput) {
       if (this.presentationRetired) return;
@@ -75698,21 +76314,28 @@ var PlayaPlayer = (() => {
         if (this.adoptedSelection?.video || this.adoptedSelection?.audio) {
           this.applySelection(this.adoptedSelection, e.catalog, false);
         }
+        this.syncClock();
       });
       this.engine.on("selection_changed", (e) => {
         if (this.presentationRetired) return;
         if (e.catalog !== null) this.latestCatalog = e.catalog;
         this.applySelection(e.selection, e.catalog ?? this.latestCatalog, true);
+        this.syncClock();
       });
       this.engine.on("first_frame", () => {
+        if (this.presentationRetired) return;
+        if (this.clockOutput) this.presentedOutputs.add(this.clockOutput);
+        this.syncClock();
         this.emitter.emit("playing", {});
       });
       this.engine.on("stall", (e) => {
         if (this.presentationRetired) return;
+        if (e.cause !== "media-gap") this.setClockStalled(true);
         this.emitter.emit("stall", { durationMs: e.durationMs });
       });
       this.engine.on("stall_recovered", (e) => {
         if (this.presentationRetired) return;
+        this.setClockStalled(false);
         this.emitter.emit("unstall", { durationMs: e.durationMs });
       });
       this.engine.on("state_changed", (e) => {
@@ -75762,10 +76385,13 @@ var PlayaPlayer = (() => {
       });
       this.engine.on("seeking", (e) => {
         if (this.presentationRetired) return;
+        this.sampleClock();
+        this.clockAt = null;
         this.emitter.emit("seeking", { targetTime: e.targetTimeMs });
       });
       this.engine.on("seeked", (e) => {
         if (this.presentationRetired) return;
+        this.clockAt = null;
         this._currentTime = e.actualTimeMs;
         this.emitter.emit("seeked", { currentTime: e.actualTimeMs });
       });
@@ -75773,6 +76399,9 @@ var PlayaPlayer = (() => {
         const severity = e.error.severity === "fatal" ? "fatal" : "recoverable";
         const changed = severity === "fatal" && this._state !== "error";
         if (severity === "fatal") {
+          this.sampleClock();
+          this.clockAt = null;
+          this.clockStalled = false;
           this._state = "error";
           if (changed && (this.engine.state === "error" || this.engine.state === "ended")) {
             this.renderer?.stop();
@@ -75800,10 +76429,53 @@ var PlayaPlayer = (() => {
         if (failed) throw firstFailure;
       });
     }
+    sampleClock() {
+      if (this.clockAt === null) return;
+      const now = performance.now();
+      this._currentTime += Math.max(0, now - this.clockAt);
+      this.clockAt = now;
+    }
+    syncClock() {
+      if (this.presentationRetired) return;
+      const timeline = this.engine.hasApplicableMediaTimeline;
+      if (timeline !== this.clockTimeline) {
+        this.sampleClock();
+        this.clockAt = null;
+        this.clockTimeline = timeline;
+      }
+      const eligible = this._state === "playing" && this._activeMediaType !== "video" && !timeline && !this.clockStalled && (!this.clockVideo || this.selectionConfig.disableVideo || this.clockOutput !== null && this.presentedOutputs.has(this.clockOutput));
+      if (!eligible) {
+        this.sampleClock();
+        this.clockAt = null;
+      } else this.clockAt ??= performance.now();
+    }
+    setClockOutput(output) {
+      if (this.presentationRetired || output === this.clockOutput) return;
+      this.sampleClock();
+      this.clockAt = null;
+      this.clockStalled = false;
+      this.clockOutput = output;
+      try {
+        if (output?.videoPresentation) this.presentedOutputs.add(output);
+      } catch {
+      }
+    }
+    setClockStalled(stalled) {
+      if (this._state !== "playing" || !this.clockVideo || this._activeMediaType === "video" || !this.clockOutput || !this.presentedOutputs.has(this.clockOutput)) return;
+      this.syncClock();
+      this.sampleClock();
+      this.clockStalled = stalled;
+      this.syncClock();
+    }
     // ─── Private: State ──────────────────────────────────────────────
     setState(state) {
       if (this._state === state) return;
       const prev = this._state;
+      if (state === "ended" || state === "error") {
+        this.sampleClock();
+        this.clockAt = null;
+        this.clockStalled = false;
+      }
       this._state = state;
       if (prev !== "idle" || state !== "idle") {
         this.emitter.emit("statechange", { state });
