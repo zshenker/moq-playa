@@ -3287,10 +3287,21 @@ export class MseMediaSource implements MediaSourceLike {
     const old = MseMediaSource.rangeAtOrBelow(ranges, this.video.currentTime);
     // Video already buffered ahead could absorb the target append without changing any range,
     // leaving nothing to attribute it by.
-    if (!old || ranges!.some(range => range[0] > old[1])) {
-      this.labLog('switch-recovery-refused', () => JSON.stringify({ track: target.trackName, reason: old ? 'video ahead' : 'no range at or below playhead',
+    const refused = (reason: string) => {
+      this.labLog('switch-recovery-refused', () => JSON.stringify({ track: target.trackName, reason,
         ct: this.video.currentTime, old, ranges }), 0);
       return null;
+    };
+    if (!old) return refused('no range at or below playhead');
+    if (ranges!.some(range => range[0] > old[1])) {
+      // A stranded playhead needs no attribution: the stranded-gap path lands on
+      // the first range both tracks play from, whichever rung supplied it. Refusing
+      // here would keep the rendition that left the fragments for as long as the
+      // playhead stays stranded. The handle authorizes no crossing.
+      if (!this.playheadStranded()) return refused('video ahead');
+      this.labLog('switch-stranded-allowed', () => JSON.stringify({ track: target.trackName, ct: this.video.currentTime }), 0);
+      this.revokeSwitchRecovery();
+      return { activate: () => {}, revoke: () => {} };
     }
     this.revokeSwitchRecovery();
     const handle: MediaSwitchRecovery = {
@@ -3304,6 +3315,25 @@ export class MseMediaSource implements MediaSourceLike {
       reservedEdge: old[1], state: 'reserved', afterSeq: 0, operation: null, before: null, playhead: 0, oldEdge: 0, boundStart: 0, timestampOffset: 0 };
     this.switchRecovery = record;
     return handle;
+  }
+
+  /**
+   * A detected stall with the playhead outside every element range and media
+   * buffered behind it: the shape the stranded-gap path recovers.
+   */
+  private playheadStranded(): boolean {
+    if (!this.stallDetected) return false;
+    try {
+      const v = this.video, ct = v.currentTime, tol = MseMediaSource.GAP_IDENTITY_TOLERANCE_SEC;
+      if (!Number.isFinite(ct) || v.ended || (v.readyState !== 1 && v.readyState !== 2)) return false;
+      const ranges = v.buffered;
+      let behind = false;
+      for (let i = 0; i < ranges.length; i++) {
+        if (ranges.start(i) - tol <= ct && ct <= ranges.end(i) + tol) return false;
+        if (ranges.end(i) < ct) behind = true;
+      }
+      return behind;
+    } catch { return false; }
   }
 
   /** Ends the outstanding reservation, or only `record` when given. Nothing is crossed afterwards. */
@@ -3539,6 +3569,9 @@ export class MseMediaSource implements MediaSourceLike {
         this.gapLanding = null;                                        // landed successfully
       } else if (nowMs - this.gapLanding.jumpedAtMs >= MseMediaSource.GAP_WIDE_HOLE_FATAL_MS) {
         this.gapLanding.spent = true;                                  // committed BEFORE publish
+        this.labLog('landing-failed', () => JSON.stringify({ to: this.gapLanding?.to, element: fmtRanges(this.video.buffered),
+          video: this.nativeRanges(this.videoBuffer), audio: this.nativeRanges(this.audioBuffer),
+          quality: this.getVideoPlaybackQuality(), state: this.labState() }), 0);
         const err = new Error(
           `[MSE] gap-jump landing failed: no playback progress past `
           + `t=${this.gapLanding.to.toFixed(2)}s since the jump — MediaSource rebuild required`,
