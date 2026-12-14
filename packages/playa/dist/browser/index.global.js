@@ -71368,6 +71368,24 @@ var PlayaPlayer = (() => {
       return this.videoQueue.length > 0 || this.audioQueue.length > 0 || this.inFlightOp.video !== null || this.inFlightOp.audio !== null || this.videoBuffer?.updating === true || this.audioBuffer?.updating === true || this.changingType.video || this.changingType.audio;
     }
     /**
+     * Pending work that holds gap recovery. Once a stall is detected, a queue
+     * whose head is only waiting in the append-gap wait for an older group's
+     * late tail no longer counts: with late groups that wait repeats for every
+     * group, so the queue never empties while the playhead stays frozen.
+     */
+    gapRecoveryHeldByNativeWork() {
+      if (!this.hasPendingNativeWork())
+        return false;
+      if (!this.stallDetected || this.inFlightOp.video !== null || this.inFlightOp.audio !== null || this.videoBuffer?.updating === true || this.audioBuffer?.updating === true || this.changingType.video || this.changingType.audio)
+        return true;
+      const waiting = (mediaType) => {
+        const queue = mediaType === "video" ? this.videoQueue : this.audioQueue;
+        const wait = this.appendGapWait[mediaType];
+        return queue.length === 0 || wait !== null && wait.timer !== null && wait.entry === queue[0];
+      };
+      return !(waiting("video") && waiting("audio"));
+    }
+    /**
      * Detect a playhead frozen at a buffered hole and, after a bounded wait,
      * seek just past it. Wider holes require switch recovery or player permission;
      * if one persists GAP_WIDE_HOLE_FATAL_MS it escalates exactly once via
@@ -71414,7 +71432,7 @@ var PlayaPlayer = (() => {
         this.disarmGap();
         return;
       }
-      if (this.hasPendingNativeWork())
+      if (this.gapRecoveryHeldByNativeWork())
         return;
       const ct = v.currentTime;
       if (this.switchRecovery?.state === "armed" && ct > this.switchRecovery.boundStart)
@@ -71612,13 +71630,21 @@ var PlayaPlayer = (() => {
         return;
       const wide = holeSec > _MseMediaSource.GAP_JUMP_MAX_HOLE_SEC + 1e-9;
       if (recovery) {
-        const receiving = ["video", "audio"].some((role) => this.currentReceivingGroups(role).some((group) => {
+        const vetoes = ["video", "audio"].flatMap((role) => this.currentReceivingGroups(role).filter((group) => {
           const floor = c.floors.get(`${role}:${group.trackIdentity}`);
           return floor === void 0 || group.groupId <= floor;
-        }));
+        }).map((group) => `${role}:${group.trackIdentity}:${group.groupId}(armed floor ${c.floors.get(`${role}:${group.trackIdentity}`) ?? "none"})`));
+        const receiving = vetoes.length > 0 && nowMs - c.armedAtMs < _MseMediaSource.RECEIVING_GROUP_WAIT_MS;
+        if (vetoes.length)
+          this.labLog("gap-receiving-veto", () => JSON.stringify({
+            vetoes,
+            ageMs: Math.round(nowMs - c.armedAtMs),
+            lifted: !receiving,
+            armedFloors: [...c.floors].map(([k, f]) => `${k}=${f}`)
+          }), 0);
         const landing = nextStart + Math.min(0.01, ((nextEnd ?? nextStart) - nextStart) / 2);
         const covered = [this.videoBuffer, ...this.audioBuffer ? [this.audioBuffer] : []].every((buffer) => this.nativeRanges(buffer)?.some(([start, end]) => start <= landing && landing < end));
-        if (receiving || !covered || this.switchRecovery && !crossed || this.hasPendingNativeWork() || this.destroyed || generation !== this.bufferGen || this.gapCandidate !== c || !this.playbackIntent || v.paused || v.seeking || v.error !== null || this.seekResource && !this.seekResource.released) {
+        if (receiving || !covered || this.switchRecovery && !crossed || this.gapRecoveryHeldByNativeWork() || this.destroyed || generation !== this.bufferGen || this.gapCandidate !== c || !this.playbackIntent || v.paused || v.seeking || v.error !== null || this.seekResource && !this.seekResource.released) {
           this.labLog("gap-recovery-held", () => JSON.stringify({
             receiving,
             covered,
@@ -71681,7 +71707,7 @@ var PlayaPlayer = (() => {
         try {
           const attached = this.selectedAttachment === "src-object" ? v.srcObject === source : v.srcObject == null && v.src === this.objectUrl && (!v.currentSrc || v.currentSrc === this.objectUrl);
           const duration2 = v.duration;
-          nativeCurrent = attached && source.readyState !== "closed" && (v.readyState === 1 || v.readyState === 2) && (duration2 === Infinity || Number.isFinite(duration2) && to < duration2) && Array.from(source.sourceBuffers).includes(videoBuffer) && Array.from(source.sourceBuffers).includes(audioBuffer) && v.currentTime === ct && !v.paused && !v.seeking && !v.ended && v.error === null && !this.hasPendingNativeWork();
+          nativeCurrent = attached && source.readyState !== "closed" && (v.readyState === 1 || v.readyState === 2) && (duration2 === Infinity || Number.isFinite(duration2) && to < duration2) && Array.from(source.sourceBuffers).includes(videoBuffer) && Array.from(source.sourceBuffers).includes(audioBuffer) && v.currentTime === ct && !v.paused && !v.seeking && !v.ended && v.error === null && !this.gapRecoveryHeldByNativeWork();
         } catch {
         }
         if (!fresh || fresh.end !== curEnd || fresh.start !== nextStart || fresh.tail !== nextEnd || !nativeCurrent || this.gapCandidate !== c || this.destroyed || this.ms !== source || this.bufferGen !== generation || this.videoBuffer !== videoBuffer || this.audioBuffer !== audioBuffer || !this.playTriggered || !this.playbackIntent || this.seekResource && !this.seekResource.released) {
