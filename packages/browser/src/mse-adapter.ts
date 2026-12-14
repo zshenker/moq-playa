@@ -3762,10 +3762,15 @@ export class MseMediaSource implements MediaSourceLike {
     // only — the 10ms identity tolerance must never widen the policy.
     const wide = holeSec > MseMediaSource.GAP_JUMP_MAX_HOLE_SEC + 1e-9;
     if (recovery) {
-      const receiving = (['video', 'audio'] as const).some(role => this.currentReceivingGroups(role).some(group => {
+      const vetoes = (['video', 'audio'] as const).flatMap(role => this.currentReceivingGroups(role).filter(group => {
         const floor = c.floors.get(`${role}:${group.trackIdentity}`);
         return floor === undefined || group.groupId <= floor;
-      }));
+      }).map(group => `${role}:${group.trackIdentity}:${group.groupId}(armed floor ${c.floors.get(`${role}:${group.trackIdentity}`) ?? 'none'})`));
+      // LAB ONLY: a receiving group no longer holds recovery once the hole has
+      // been armed RECEIVING_GROUP_WAIT_MS. Breaks the reset-subgroup control.
+      const receiving = vetoes.length > 0 && nowMs - c.armedAtMs < MseMediaSource.RECEIVING_GROUP_WAIT_MS;
+      if (vetoes.length) this.labLog('gap-receiving-veto', () => JSON.stringify({ vetoes, ageMs: Math.round(nowMs - c.armedAtMs),
+        lifted: !receiving, armedFloors: [...c.floors].map(([k, f]) => `${k}=${f}`) }), 0);
       const landing = nextStart! + Math.min(0.01, ((nextEnd ?? nextStart!) - nextStart!) / 2);
       const covered = [this.videoBuffer, ...(this.audioBuffer ? [this.audioBuffer] : [])].every(buffer =>
         this.nativeRanges(buffer)?.some(([start, end]) => start <= landing && landing < end));
