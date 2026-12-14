@@ -67,8 +67,7 @@ it('crosses a relay-shed tail only at the escalation bound', async () => {
   } finally { f.adapter.destroy(); }
 });
 
-// LAB ONLY: the lab build lifts the receiving veto after RECEIVING_GROUP_WAIT_MS.
-it.skip('control (d18 §11.4.3 / d22 §11.3.2): the reset subgroup continues on a new stream and fills the hole; nothing may be skipped', async () => {
+it('control (d18 §11.4.3 / d22 §11.3.2): the reset subgroup continues on a new stream and fills the hole; nothing may be skipped', async () => {
   const f = await ready();
   try {
     const first = await appendGroup8(f);
@@ -91,8 +90,7 @@ it.skip('control (d18 §11.4.3 / d22 §11.3.2): the reset subgroup continues on 
 
 // Retiring group 8 must not authorize skipping a later receiving group
 // after the same track resumes. No permanent track abandonment is recorded.
-// LAB ONLY: the lab build lifts the receiving veto after RECEIVING_GROUP_WAIT_MS.
-it.skip('a resumed track still receiving group 9 does not cross its new hole', async () => {
+it('a resumed track still receiving group 9 does not cross its new hole', async () => {
   const f = await ready();
   try {
     (await appendGroup8(f))();
@@ -155,8 +153,7 @@ it('cannot recover a failed landing or reuse the original hole error', async () 
   } finally { f.adapter.destroy(); }
 });
 
-// LAB ONLY: the lab build lifts the receiving veto after RECEIVING_GROUP_WAIT_MS.
-it.skip('audio still receiving vetoes exhausted combined-hole recovery', async () => {
+it('audio still receiving vetoes exhausted combined-hole recovery', async () => {
   const f = await ready();
   try {
     (await appendGroup8(f))();
@@ -179,5 +176,33 @@ it('crosses exhausted video-only CMAF without requiring an audio buffer', async 
     expect(f.video.seekCount).toBe(1);
     expect(f.video.currentTime).toBeCloseTo(4.51, 5);
     expect(f.errors).toEqual([]);
+  } finally { f.adapter.destroy(); }
+});
+
+// A live switch target starts at its live edge, past the hole, so its
+// receiving groups cannot fill the hole the outgoing rendition left.
+it('a new rendition still receiving does not veto exhausted-hole recovery', async () => {
+  const f = await ready();
+  try {
+    (await appendGroup8(f))();
+    holeAfterGroup8(f);
+    const target = f.adapter.retainReceivingGroup('video', 'next', 50n, () => true);
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(f.errors).toEqual([]);
+    expect(f.jumps).toHaveLength(1); expect(f.video.currentTime).toBeCloseTo(4.51, 5);
+    target();
+  } finally { f.adapter.destroy(); }
+});
+
+it('CONTROL: a track that had committed media and is still receiving at its floor keeps the veto', async () => {
+  const f = await ready();
+  try {
+    const release = await appendGroup8(f);       // group 8 committed and still receiving
+    holeAfterGroup8(f);
+    const target = f.adapter.retainReceivingGroup('video', 'next', 50n, () => true);
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(f.video.seekCount).toBe(0);
+    expect(f.errors.map(e => e.name)).toEqual(['MediaGapUnrecoverableError']);
+    target(); release();
   } finally { f.adapter.destroy(); }
 });

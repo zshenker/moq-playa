@@ -889,6 +889,8 @@ export class MseMediaSource implements MediaSourceLike {
   private static readonly GAP_JUMP_MIN_INTERVAL_MS = 5_000;
   /** A persistent unjumpable hole escalates to a fatal error after this long. */
   private static readonly GAP_WIDE_HOLE_FATAL_MS = 10_000;
+  /** Escalation delay for a wide hole the playhead is stranded in. */
+  private static readonly STRANDED_WIDE_ESCALATION_MS = 3_000;
   /** Playhead must be this close to its range's end to count as "at the hole". */
   private static readonly GAP_EDGE_WINDOW_SEC = 0.5;
   /** Playhead movement below this is "stuck" (gap detection only). */
@@ -3318,18 +3320,28 @@ export class MseMediaSource implements MediaSourceLike {
   }
 
   /**
+   * Both native buffers, not only the element, hold `start` (its landing) and
+   * play on from it for at least GAP_EDGE_WINDOW_SEC.
+   */
+  private buffersPlayFrom(start: number): boolean {
+    const landing = start + 0.01, until = start + MseMediaSource.GAP_EDGE_WINDOW_SEC;
+    return [this.videoBuffer, ...(this.audioBuffer ? [this.audioBuffer] : [])].every(buffer =>
+      this.nativeRanges(buffer)?.some(([s, e]) => s <= landing && e >= until) ?? false);
+  }
+
+  /**
    * A detected stall with the playhead outside every element range and media
    * buffered behind it: the shape the stranded-gap path recovers.
    */
   private playheadStranded(): boolean {
     if (!this.stallDetected) return false;
     try {
-      const v = this.video, ct = v.currentTime, tol = MseMediaSource.GAP_IDENTITY_TOLERANCE_SEC;
+      const v = this.video, ct = v.currentTime;
       if (!Number.isFinite(ct) || v.ended || (v.readyState !== 1 && v.readyState !== 2)) return false;
       const ranges = v.buffered;
       let behind = false;
       for (let i = 0; i < ranges.length; i++) {
-        if (ranges.start(i) - tol <= ct && ct <= ranges.end(i) + tol) return false;
+        if (ranges.start(i) <= ct && ct <= ranges.end(i)) return false;
         if (ranges.end(i) < ct) behind = true;
       }
       return behind;
@@ -3731,20 +3743,14 @@ export class MseMediaSource implements MediaSourceLike {
         for (let i = 0; i < ranges.length; i++) {
           const start = ranges.start(i), end = ranges.end(i);
           if (!Number.isFinite(start) || !Number.isFinite(end) || start >= end) return null;
-          if (start - tol <= ct && ct <= end + tol) return null;   // a range holds it: the shapes above own it
+          // A range holds it: the shapes above own it. Exactly as the containing-range
+          // scan; a margin here would leave a playhead just past an edge to no shape.
+          if (start <= ct && ct <= end) return null;
           if (end < ct) { behind = true; continue; }
           if (!behind || end - start < MseMediaSource.GAP_EDGE_WINDOW_SEC) continue;
           const duration = v.duration, landing = start + 0.01;
           if (!(duration === Infinity || Number.isFinite(duration) && landing < duration)) return null;
-          // Both native buffers, not only the element, must play on from the landing.
-          const plays = (sb: SourceBuffer) => {
-            const own = sb.buffered;
-            for (let j = 0; j < own.length; j++) {
-              if (own.start(j) <= landing && own.end(j) >= start + MseMediaSource.GAP_EDGE_WINDOW_SEC) return true;
-            }
-            return false;
-          };
-          return plays(videoBuffer) && plays(audioBuffer) ? { end: ct, start, tail: end } : null;
+          return this.buffersPlayFrom(start) ? { end: ct, start, tail: end } : null;
         }
         return null;
       } catch { return null; } // Detached or unreadable coverage grants no authority.
@@ -3758,6 +3764,21 @@ export class MseMediaSource implements MediaSourceLike {
           tail: +gap.tail.toFixed(3), holeSec: +(gap.start - ct).toFixed(3) }));
       }
     }
+    // A landing range too short to play only strands the playhead again, and a
+    // landing that cannot progress ends in a fatal. Aim past it, at the first
+    // later range both tracks play from; the hole's width includes the skip.
+    const pastShort = (start: number, end: number): [number, number] => {
+      if (end - start >= MseMediaSource.GAP_EDGE_WINDOW_SEC) return [start, end];
+      try {
+        const ranges = v.buffered;
+        for (let i = 0; i < ranges.length; i++) {
+          const s = ranges.start(i), e = ranges.end(i);
+          if (s >= end && e - s >= MseMediaSource.GAP_EDGE_WINDOW_SEC && this.buffersPlayFrom(s)) return [s, e];
+        }
+      } catch { /* Unreadable ranges keep the nearer landing. */ }
+      return [start, end];
+    };
+    if (kind === 'combined' && nextStart !== null && nextEnd !== null) [nextStart, nextEnd] = pastShort(nextStart, nextEnd);
     const holeSec = curEnd !== null && nextStart !== null ? nextStart - curEnd : 0;
     const atHole = curEnd !== null && nextStart !== null
       && (kind === 'video' || curEnd - ct < MseMediaSource.GAP_EDGE_WINDOW_SEC)
@@ -3795,15 +3816,16 @@ export class MseMediaSource implements MediaSourceLike {
     // only — the 10ms identity tolerance must never widen the policy.
     const wide = holeSec > MseMediaSource.GAP_JUMP_MAX_HOLE_SEC + 1e-9;
     if (recovery) {
-      const vetoes = (['video', 'audio'] as const).flatMap(role => this.currentReceivingGroups(role).filter(group => {
-        const floor = c.floors.get(`${role}:${group.trackIdentity}`);
-        return floor === undefined || group.groupId <= floor;
-      }).map(group => `${role}:${group.trackIdentity}:${group.groupId}(armed floor ${c.floors.get(`${role}:${group.trackIdentity}`) ?? 'none'})`));
-      // LAB ONLY: a receiving group no longer holds recovery once the hole has
-      // been armed RECEIVING_GROUP_WAIT_MS. Breaks the reset-subgroup control.
-      const receiving = vetoes.length > 0 && nowMs - c.armedAtMs < MseMediaSource.RECEIVING_GROUP_WAIT_MS;
-      if (vetoes.length) this.labLog('gap-receiving-veto', () => JSON.stringify({ vetoes, ageMs: Math.round(nowMs - c.armedAtMs),
-        lifted: !receiving, armedFloors: [...c.floors].map(([k, f]) => `${k}=${f}`) }), 0);
+      // A new rendition of a role that already had committed media when the hole
+      // armed, such as a live switch target, starts at its live edge, past the
+      // hole, so it cannot fill it.
+      const receiving = (['video', 'audio'] as const).some(role => {
+        const replaced = [...c.floors.keys()].some(key => key.startsWith(`${role}:`));
+        return this.currentReceivingGroups(role).some(group => {
+          const floor = c.floors.get(`${role}:${group.trackIdentity}`);
+          return floor === undefined ? !replaced : group.groupId <= floor;
+        });
+      });
       const landing = nextStart! + Math.min(0.01, ((nextEnd ?? nextStart!) - nextStart!) / 2);
       const covered = [this.videoBuffer, ...(this.audioBuffer ? [this.audioBuffer] : [])].every(buffer =>
         this.nativeRanges(buffer)?.some(([start, end]) => start <= landing && landing < end));
@@ -3829,7 +3851,9 @@ export class MseMediaSource implements MediaSourceLike {
           + `exceeds the ${MseMediaSource.GAP_JUMP_MAX_HOLE_SEC}s jump bound — not skipping`,
         );
       }
-      if (nowMs - c.armedAtMs >= MseMediaSource.GAP_WIDE_HOLE_FATAL_MS) {
+      // A stranded playhead has nothing under it for late media to extend, so
+      // its wide hole escalates sooner.
+      if (nowMs - c.armedAtMs >= (stranded ? MseMediaSource.STRANDED_WIDE_ESCALATION_MS : MseMediaSource.GAP_WIDE_HOLE_FATAL_MS)) {
         c.spent = true;                                    // committed BEFORE publish
         const err = new Error(
           `[MSE] unrecoverable buffered hole (${holeSec.toFixed(2)}s) at `
@@ -3882,7 +3906,9 @@ export class MseMediaSource implements MediaSourceLike {
     if (crossed) {
       // Native getters may re-enter. Re-read coverage after reporting ranges,
       // then check attachment, accepted work and intent before committing.
-      const fresh = stranded ? readStrandedGap() : readCrossedGap();
+      const read = stranded ? readStrandedGap() : readCrossedGap();
+      const pushed = read && pastShort(read.start, read.tail);
+      const fresh = read && pushed && { end: read.end, start: pushed[0], tail: pushed[1] };
       let nativeCurrent = false;
       try {
         // Quality may be unsupported: attachment ownership is an independent

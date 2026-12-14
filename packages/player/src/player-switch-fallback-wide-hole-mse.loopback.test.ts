@@ -635,8 +635,7 @@ describe.each([18, 22] as const)('live delivery continues behind a frozen playhe
 });
 
 describe.each([18, 22] as const)('audio receiving during a hole, draft %s', draft => {
-  // LAB ONLY: the lab build lifts the receiving veto after RECEIVING_GROUP_WAIT_MS.
-  it.skip('retains audio delivery evidence through escalation', async () => {
+  it('retains audio delivery evidence through escalation', async () => {
     const f = await fixture(draft, { controlledClock: true });
     try {
       const n = await playOldPartial(f);
