@@ -14614,8 +14614,13 @@ export class MoqtPlayer {
         if (videoAfterUs !== null && videoAfterUs >= MoqtPlayer.STALL_DOWNSHIFT_VIDEO_SUPPLIED_US) {
           this.log.info('MSE stall %dms with %dms video buffered past the playhead; no emergency downshift',
             durationMs, Math.round(videoAfterUs / 1000));
+          // LAB ONLY: visible without debug logging.
+          try { console.warn(`[player] stall downshift skipped: stall ${Math.round(durationMs)}ms, video past playhead ${Math.round(videoAfterUs / 1000)}ms`); } catch { /* lab log */ }
           return;
         }
+
+        // LAB ONLY: the reading behind a downshift that goes ahead.
+        try { console.warn(`[player] stall downshift kept: stall ${Math.round(durationMs)}ms, video past playhead ${videoAfterUs === null ? 'unknown' : Math.round(videoAfterUs / 1000) + 'ms'}`); } catch { /* lab log */ }
 
         // Emergency downshift: non-mutating peek, deferred commit.
         if (this.qualityController && this.bufferAbrController) {
