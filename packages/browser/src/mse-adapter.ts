@@ -1833,6 +1833,8 @@ export class MseMediaSource implements MediaSourceLike {
     const deadline = entry.waitStartedAt + (receiving
       ? Math.max(this.reorderWindowMs, MseMediaSource.RECEIVING_GROUP_WAIT_MS) : this.reorderWindowMs);
     if (entry.waitUntil !== deadline) this.clearAppendGap(mediaType);
+    if (entry.waitUntil !== deadline && mediaType === 'video') this.labLog('video-append-hold', () => JSON.stringify({ track: entry.trackName,
+      g: entry.groupId?.toString(), receiving, waitedMs: Math.round(now - entry.waitStartedAt!), dueMs: Math.round(deadline - now), vq: this.videoQueue.length }), 500);
     entry.waitUntil = deadline;
     if (now >= entry.waitUntil) { entry.skipsGap = true; return false; }
     if (this.appendGapWait[mediaType]?.entry === entry && this.appendGapWait[mediaType]?.timer !== null) return true;
@@ -3276,14 +3278,20 @@ export class MseMediaSource implements MediaSourceLike {
 
   /** See {@link MediaSourceLike.reserveSwitchRecovery}. One reservation at a time; a new one replaces the last. */
   reserveSwitchRecovery(target: { mediaType: 'video'; trackName: string; sourceKey?: string }): MediaSwitchRecovery | null {
-    if (this.destroyed || target.mediaType !== 'video' || !this.videoBuffer || this.gapJumpMs <= 0) return null;
+    if (this.destroyed || target.mediaType !== 'video' || !this.videoBuffer || this.gapJumpMs <= 0) {
+      this.labLog('switch-recovery-refused', () => `basic ${target.trackName}`, 0); return null;
+    }
     // An owned seek that has not been released to playback still owns positioning.
-    if (this.seekResource && !this.seekResource.released) return null;
+    if (this.seekResource && !this.seekResource.released) { this.labLog('switch-recovery-refused', () => `seek ${target.trackName}`, 0); return null; }
     const ranges = this.nativeRanges(this.videoBuffer);
     const old = MseMediaSource.rangeAtOrBelow(ranges, this.video.currentTime);
     // Video already buffered ahead could absorb the target append without changing any range,
     // leaving nothing to attribute it by.
-    if (!old || ranges!.some(range => range[0] > old[1])) return null;
+    if (!old || ranges!.some(range => range[0] > old[1])) {
+      this.labLog('switch-recovery-refused', () => JSON.stringify({ track: target.trackName, reason: old ? 'video ahead' : 'no range at or below playhead',
+        ct: this.video.currentTime, old, ranges }), 0);
+      return null;
+    }
     this.revokeSwitchRecovery();
     const handle: MediaSwitchRecovery = {
       activate: () => {
@@ -3406,6 +3414,41 @@ export class MseMediaSource implements MediaSourceLike {
       this.gapStallFromLanding = false;
     }
     this.gapLanding = null;
+  }
+
+  // ── LAB ONLY: throttled diagnostics for the wide-gap wedge (never for main) ──
+  private labLogAt = new Map<string, number>();
+  private labLogCount = 0;
+  private labLog(key: string, msg: () => string, everyMs = 1000): void {
+    try {
+      const now = performance.now(), last = this.labLogAt.get(key);
+      if (this.labLogCount >= 6000 || (last !== undefined && now - last < everyMs)) return;
+      this.labLogAt.set(key, now); this.labLogCount++;
+      console.info(`[LAB] ${key}: ${msg()}`);
+    } catch { /* lab log */ }
+  }
+  private labState(): string {
+    const now = performance.now();
+    const head = (q: AppendEntry[]) => { const e = q[0]; return e === undefined ? null : {
+      track: e.trackName, g: e.groupId?.toString(),
+      waitMs: e.waitStartedAt === undefined ? null : Math.round(now - e.waitStartedAt),
+      dueMs: e.waitUntil === undefined ? null : Math.round(e.waitUntil - now), skips: e.skipsGap ?? false }; };
+    const recv = (role: 'video' | 'audio') => [...this.receivingGroups[role]].map(g => {
+      const floor = this.committedGroupFloor.get(`${role}:${g.trackIdentity}`);
+      let cur: boolean | string = false; try { cur = g.isCurrent?.() === true; } catch { cur = 'throw'; }
+      return `${g.trackName}:${g.groupId}${floor === undefined ? '' : `(floor ${floor})`}${cur ? '' : '(stale)'}`;
+    });
+    const gw = (m: 'video' | 'audio') => { const w = this.appendGapWait[m]; return w ? { g: w.entry.groupId?.toString(), timer: w.timer !== null } : null; };
+    const c = this.gapCandidate;
+    return JSON.stringify({ ct: this.video.currentTime, rs: this.video.readyState, vq: this.videoQueue.length, aq: this.audioQueue.length,
+      vhead: head(this.videoQueue), ahead: head(this.audioQueue), vwait: gw('video'), await: gw('audio'),
+      ifv: this.inFlightOp.video !== null, ifa: this.inFlightOp.audio !== null,
+      vup: this.videoBuffer?.updating === true, aup: this.audioBuffer?.updating === true,
+      ct2: this.changingType.video || this.changingType.audio, qhold: this.appendQueueHold !== null,
+      rv: recv('video'), ra: recv('audio'),
+      sw: this.switchRecovery ? { state: this.switchRecovery.state, edge: this.switchRecovery.reservedEdge } : null,
+      cand: c ? { kind: c.kind, e: c.curEnd, s: c.nextStart, ageMs: Math.round(now - c.armedAtMs), spent: c.spent, wide: c.wideWarned } : null,
+      rung: this.wedgeRung, frozenMs: this.wedgeFrozenSinceMs === null ? null : Math.round(now - this.wedgeFrozenSinceMs) });
   }
 
   private hasPendingNativeWork(): boolean {
@@ -3683,6 +3726,8 @@ export class MseMediaSource implements MediaSourceLike {
     // tail must not restart the wait; any real drift must.
     const c = this.gapCandidate;
     if (c === null || c.kind !== kind || Math.abs(c.curEnd - curEnd!) > tol || Math.abs(c.nextStart - nextStart!) > tol) {
+      this.labLog('gap-rearm', () => JSON.stringify({ recovery, ct, from: c ? { kind: c.kind, e: c.curEnd, s: c.nextStart, ageMs: Math.round(nowMs - c.armedAtMs) } : null,
+        to: { kind, e: curEnd, s: nextStart } }), 200);
       this.gapCandidate = {
         curEnd: curEnd!, nextStart: nextStart!, armedAtMs: nowMs, kind,
         wideWarned: false, spent: false, floors: new Map(this.committedGroupFloor),
@@ -3708,7 +3753,12 @@ export class MseMediaSource implements MediaSourceLike {
       if (receiving || !covered || (this.switchRecovery && !crossed) || this.hasPendingNativeWork()
           || this.destroyed || generation !== this.bufferGen || this.gapCandidate !== c
           || !this.playbackIntent || v.paused || v.seeking || v.error !== null
-          || this.seekResource && !this.seekResource.released) return;
+          || this.seekResource && !this.seekResource.released) {
+        this.labLog('gap-recovery-held', () => JSON.stringify({ receiving, covered, landing, sw: this.switchRecovery !== null, crossed,
+          pending: this.hasPendingNativeWork(), candidateChanged: this.gapCandidate !== c, paused: v.paused, seeking: v.seeking,
+          seek: !!(this.seekResource && !this.seekResource.released), hole: { e: curEnd, s: nextStart }, state: this.labState() }));
+        return;
+      }
     }
     // A crossed wide gap never borrows the switch allowance: it is only
     // reported, and escalated if it persists, so the player can recover.
@@ -3748,7 +3798,10 @@ export class MseMediaSource implements MediaSourceLike {
     // millisecond early would put the jump off by a full interval.
     const waitMs = this.carriedNarrowStall()
       ? Math.min(this.gapJumpMs, MseMediaSource.WEDGE_ADVANCING_FROZEN_MS) : this.gapJumpMs;
-    if (nowMs - c.armedAtMs < waitMs - MseMediaSource.CHECK_JITTER_MS) return;
+    if (nowMs - c.armedAtMs < waitMs - MseMediaSource.CHECK_JITTER_MS) {
+      this.labLog('gap-wait', () => JSON.stringify({ recovery, waitedMs: Math.round(nowMs - c.armedAtMs), waitMs, hole: { e: curEnd, s: nextStart } }));
+      return;
+    }
     if (nowMs - this.lastGapJumpAtMs < MseMediaSource.GAP_JUMP_MIN_INTERVAL_MS) return;
 
     // Re-validate the landing at jump time (the tail may have grown; the
@@ -3859,6 +3912,7 @@ export class MseMediaSource implements MediaSourceLike {
     if (this.isDocumentHidden()) this.clearAdvancingWedgeState();
     const v = this.video;
     const ct = v.currentTime;
+    if (this.wedgeLastTime !== null && ct === this.wedgeLastTime && !v.paused) this.labLog('frozen', () => this.labState());
     const ownSeek = this.wedgeSeekTarget !== null
       && Math.abs(ct - this.wedgeSeekTarget) <= MseMediaSource.GAP_MOVE_TOLERANCE_SEC;
     const generation = this.bufferGen;
@@ -3985,6 +4039,7 @@ export class MseMediaSource implements MediaSourceLike {
     const hole = this.wedgeVideoHole;
     const wideHole = hole !== null && hole.start - hole.end > MseMediaSource.GAP_JUMP_MAX_HOLE_SEC;
     if (wideHole && (v.ended || v.error !== null || this.appendQueueHold !== null)) {
+      this.labLog('wedge-wide-held', () => JSON.stringify({ ended: v.ended, error: v.error !== null, qhold: this.appendQueueHold !== null }));
       this.wedgeFrozenSinceMs = null;
       return;
     }
@@ -4017,6 +4072,8 @@ export class MseMediaSource implements MediaSourceLike {
     if (v.paused || (v.seeking && !ownSeek) || !this.playbackIntent || (wideHole && (!postHole || (v.readyState ?? 0) < 2))
         || ((v.readyState ?? 0) < 3 && !postHole) || aheadSec < MseMediaSource.GAP_EDGE_WINDOW_SEC
         || forwardSec <= minAheadSec) {
+      this.labLog('wedge-ineligible', () => JSON.stringify({ paused: v.paused, seeking: v.seeking, ownSeek, intent: this.playbackIntent,
+        rs: v.readyState, hole, wideHole, postHole, aheadSec, forwardSec, minAheadSec, edge: MseMediaSource.GAP_EDGE_WINDOW_SEC }));
       this.wedgeFrozenSinceMs = null;
       return;
     }
@@ -4024,6 +4081,7 @@ export class MseMediaSource implements MediaSourceLike {
     // Pending work holds recovery only while the freeze remains eligible.
     // A due rung it holds is retried shortly after, not on the next check.
     if (this.hasPendingNativeWork()) {
+      this.labLog('wedge-held-pending-work', () => this.labState());
       this.scheduleWedgeRetry();
       this.handleWatchdogSeeked();
       return;
