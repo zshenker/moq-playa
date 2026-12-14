@@ -68739,6 +68739,8 @@ var PlayaPlayer = (() => {
     static GAP_JUMP_MIN_INTERVAL_MS = 5e3;
     /** A persistent unjumpable hole escalates to a fatal error after this long. */
     static GAP_WIDE_HOLE_FATAL_MS = 1e4;
+    /** Escalation delay for a wide hole the playhead is stranded in. */
+    static STRANDED_WIDE_ESCALATION_MS = 3e3;
     /** Playhead must be this close to its range's end to count as "at the hole". */
     static GAP_EDGE_WINDOW_SEC = 0.5;
     /** Playhead movement below this is "stuck" (gap detection only). */
@@ -71207,6 +71209,14 @@ var PlayaPlayer = (() => {
       return handle;
     }
     /**
+     * Both native buffers, not only the element, hold `start` (its landing) and
+     * play on from it for at least GAP_EDGE_WINDOW_SEC.
+     */
+    buffersPlayFrom(start) {
+      const landing = start + 0.01, until = start + _MseMediaSource.GAP_EDGE_WINDOW_SEC;
+      return [this.videoBuffer, ...this.audioBuffer ? [this.audioBuffer] : []].every((buffer) => this.nativeRanges(buffer)?.some(([s, e]) => s <= landing && e >= until) ?? false);
+    }
+    /**
      * A detected stall with the playhead outside every element range and media
      * buffered behind it: the shape the stranded-gap path recovers.
      */
@@ -71214,13 +71224,13 @@ var PlayaPlayer = (() => {
       if (!this.stallDetected)
         return false;
       try {
-        const v = this.video, ct = v.currentTime, tol = _MseMediaSource.GAP_IDENTITY_TOLERANCE_SEC;
+        const v = this.video, ct = v.currentTime;
         if (!Number.isFinite(ct) || v.ended || v.readyState !== 1 && v.readyState !== 2)
           return false;
         const ranges = v.buffered;
         let behind = false;
         for (let i = 0; i < ranges.length; i++) {
-          if (ranges.start(i) - tol <= ct && ct <= ranges.end(i) + tol)
+          if (ranges.start(i) <= ct && ct <= ranges.end(i))
             return false;
           if (ranges.end(i) < ct)
             behind = true;
@@ -71612,7 +71622,7 @@ var PlayaPlayer = (() => {
             const start = ranges.start(i), end = ranges.end(i);
             if (!Number.isFinite(start) || !Number.isFinite(end) || start >= end)
               return null;
-            if (start - tol <= ct && ct <= end + tol)
+            if (start <= ct && ct <= end)
               return null;
             if (end < ct) {
               behind = true;
@@ -71623,15 +71633,7 @@ var PlayaPlayer = (() => {
             const duration2 = v.duration, landing = start + 0.01;
             if (!(duration2 === Infinity || Number.isFinite(duration2) && landing < duration2))
               return null;
-            const plays = (sb) => {
-              const own = sb.buffered;
-              for (let j = 0; j < own.length; j++) {
-                if (own.start(j) <= landing && own.end(j) >= start + _MseMediaSource.GAP_EDGE_WINDOW_SEC)
-                  return true;
-              }
-              return false;
-            };
-            return plays(videoBuffer) && plays(audioBuffer) ? { end: ct, start, tail: end } : null;
+            return this.buffersPlayFrom(start) ? { end: ct, start, tail: end } : null;
           }
           return null;
         } catch {
@@ -71654,6 +71656,22 @@ var PlayaPlayer = (() => {
           }));
         }
       }
+      const pastShort = (start, end) => {
+        if (end - start >= _MseMediaSource.GAP_EDGE_WINDOW_SEC)
+          return [start, end];
+        try {
+          const ranges = v.buffered;
+          for (let i = 0; i < ranges.length; i++) {
+            const s = ranges.start(i), e = ranges.end(i);
+            if (s >= end && e - s >= _MseMediaSource.GAP_EDGE_WINDOW_SEC && this.buffersPlayFrom(s))
+              return [s, e];
+          }
+        } catch {
+        }
+        return [start, end];
+      };
+      if (kind === "combined" && nextStart !== null && nextEnd !== null)
+        [nextStart, nextEnd] = pastShort(nextStart, nextEnd);
       const holeSec = curEnd !== null && nextStart !== null ? nextStart - curEnd : 0;
       const atHole = curEnd !== null && nextStart !== null && (kind === "video" || curEnd - ct < _MseMediaSource.GAP_EDGE_WINDOW_SEC) && holeSec > tol;
       if (!atHole) {
@@ -71689,18 +71707,13 @@ var PlayaPlayer = (() => {
         return;
       const wide = holeSec > _MseMediaSource.GAP_JUMP_MAX_HOLE_SEC + 1e-9;
       if (recovery) {
-        const vetoes = ["video", "audio"].flatMap((role) => this.currentReceivingGroups(role).filter((group) => {
-          const floor = c.floors.get(`${role}:${group.trackIdentity}`);
-          return floor === void 0 || group.groupId <= floor;
-        }).map((group) => `${role}:${group.trackIdentity}:${group.groupId}(armed floor ${c.floors.get(`${role}:${group.trackIdentity}`) ?? "none"})`));
-        const receiving = vetoes.length > 0 && nowMs - c.armedAtMs < _MseMediaSource.RECEIVING_GROUP_WAIT_MS;
-        if (vetoes.length)
-          this.labLog("gap-receiving-veto", () => JSON.stringify({
-            vetoes,
-            ageMs: Math.round(nowMs - c.armedAtMs),
-            lifted: !receiving,
-            armedFloors: [...c.floors].map(([k, f]) => `${k}=${f}`)
-          }), 0);
+        const receiving = ["video", "audio"].some((role) => {
+          const replaced = [...c.floors.keys()].some((key) => key.startsWith(`${role}:`));
+          return this.currentReceivingGroups(role).some((group) => {
+            const floor = c.floors.get(`${role}:${group.trackIdentity}`);
+            return floor === void 0 ? !replaced : group.groupId <= floor;
+          });
+        });
         const landing = nextStart + Math.min(0.01, ((nextEnd ?? nextStart) - nextStart) / 2);
         const covered = [this.videoBuffer, ...this.audioBuffer ? [this.audioBuffer] : []].every((buffer) => this.nativeRanges(buffer)?.some(([start, end]) => start <= landing && landing < end));
         if (receiving || !covered || this.switchRecovery && !crossed || this.gapRecoveryHeldByNativeWork() || this.destroyed || generation !== this.bufferGen || this.gapCandidate !== c || !this.playbackIntent || v.paused || v.seeking || v.error !== null || this.seekResource && !this.seekResource.released) {
@@ -71726,7 +71739,7 @@ var PlayaPlayer = (() => {
           c.wideWarned = true;
           this.logWarn(`[MSE] gap-too-wide: ${holeSec.toFixed(2)}s buffered hole at t=${ct.toFixed(2)}s exceeds the ${_MseMediaSource.GAP_JUMP_MAX_HOLE_SEC}s jump bound \u2014 not skipping`);
         }
-        if (nowMs - c.armedAtMs >= _MseMediaSource.GAP_WIDE_HOLE_FATAL_MS) {
+        if (nowMs - c.armedAtMs >= (stranded ? _MseMediaSource.STRANDED_WIDE_ESCALATION_MS : _MseMediaSource.GAP_WIDE_HOLE_FATAL_MS)) {
           c.spent = true;
           const err = new Error(`[MSE] unrecoverable buffered hole (${holeSec.toFixed(2)}s) at t=${ct.toFixed(2)}s \u2014 MediaSource rebuild required`);
           err.name = "MediaGapUnrecoverableError";
@@ -71761,7 +71774,9 @@ var PlayaPlayer = (() => {
       };
       const stallDur = nowMs - (this.stallStartTime ?? c.armedAtMs);
       if (crossed) {
-        const fresh = stranded ? readStrandedGap() : readCrossedGap();
+        const read = stranded ? readStrandedGap() : readCrossedGap();
+        const pushed = read && pastShort(read.start, read.tail);
+        const fresh = read && pushed && { end: read.end, start: pushed[0], tail: pushed[1] };
         let nativeCurrent = false;
         try {
           const attached = this.selectedAttachment === "src-object" ? v.srcObject === source : v.srcObject == null && v.src === this.objectUrl && (!v.currentSrc || v.currentSrc === this.objectUrl);
