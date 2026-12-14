@@ -14393,6 +14393,13 @@ export class MoqtPlayer {
           this.retireWarmVideoSwitch();
           const selected = this._selection.video;
           const track = selected && this.catalogTrackFor(selected.name, selected.namespaceFields, 'video');
+          try {
+            console.info(`[LAB] gap-escalation-gate: ${JSON.stringify({ live: track?.isLive === true,
+              filter: this.config.subscriptionFilter !== undefined, pendingSwitch: !!this.pendingVideoSwitch,
+              pendingTarget: this.pendingVideoSwitch?.newTrackName ?? null, switchInProgress: !!this.switchInProgress,
+              mediaSelection: !!this.mediaSelection, migration: !!this.currentMigration, seekPreparing: this.seekIsPreparing(),
+              mseSeek: !!this.activeMseSeek, ownedSeekOutput: !!this.ownedSeekOutput, message: error.message })}`);
+          } catch { /* lab log */ }
           if (track?.isLive === true && this.config.subscriptionFilter === undefined
               && !this.pendingVideoSwitch && !this.switchInProgress && !this.mediaSelection && !this.currentMigration
               && !this.seekIsPreparing() && !this.activeMseSeek && !this.ownedSeekOutput) {
