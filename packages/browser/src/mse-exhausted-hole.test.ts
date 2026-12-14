@@ -67,8 +67,7 @@ it('crosses a relay-shed tail only at the escalation bound', async () => {
   } finally { f.adapter.destroy(); }
 });
 
-// LAB ONLY: the lab build lifts the receiving veto after RECEIVING_GROUP_WAIT_MS.
-it.skip('control (d18 §11.4.3 / d22 §11.3.2): the reset subgroup continues on a new stream and fills the hole; nothing may be skipped', async () => {
+it('control (d18 §11.4.3 / d22 §11.3.2): the reset subgroup continues on a new stream and fills the hole; nothing may be skipped', async () => {
   const f = await ready();
   try {
     const first = await appendGroup8(f);
@@ -91,8 +90,7 @@ it.skip('control (d18 §11.4.3 / d22 §11.3.2): the reset subgroup continues on 
 
 // Retiring group 8 must not authorize skipping a later receiving group
 // after the same track resumes. No permanent track abandonment is recorded.
-// LAB ONLY: the lab build lifts the receiving veto after RECEIVING_GROUP_WAIT_MS.
-it.skip('a resumed track still receiving group 9 does not cross its new hole', async () => {
+it('a resumed track still receiving group 9 does not cross its new hole', async () => {
   const f = await ready();
   try {
     (await appendGroup8(f))();
@@ -155,8 +153,7 @@ it('cannot recover a failed landing or reuse the original hole error', async () 
   } finally { f.adapter.destroy(); }
 });
 
-// LAB ONLY: the lab build lifts the receiving veto after RECEIVING_GROUP_WAIT_MS.
-it.skip('audio still receiving vetoes exhausted combined-hole recovery', async () => {
+it('audio still receiving vetoes exhausted combined-hole recovery', async () => {
   const f = await ready();
   try {
     (await appendGroup8(f))();
