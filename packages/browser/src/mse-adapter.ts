@@ -3702,6 +3702,8 @@ export class MseMediaSource implements MediaSourceLike {
       if (gap) {
         curEnd = gap.end; nextStart = gap.start; nextEnd = gap.tail;
         crossed = true; stranded = true;
+        this.labLog('gap-stranded', () => JSON.stringify({ ct: +ct.toFixed(3), next: +gap.start.toFixed(3),
+          tail: +gap.tail.toFixed(3), holeSec: +(gap.start - ct).toFixed(3) }));
       }
     }
     const holeSec = curEnd !== null && nextStart !== null ? nextStart - curEnd : 0;
