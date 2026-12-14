@@ -60645,6 +60645,22 @@ var PlayaPlayer = (() => {
             this.retireWarmVideoSwitch();
             const selected = this._selection.video;
             const track = selected && this.catalogTrackFor(selected.name, selected.namespaceFields, "video");
+            try {
+              console.info(`[LAB] gap-escalation-gate: ${JSON.stringify({
+                live: track?.isLive === true,
+                filter: this.config.subscriptionFilter !== void 0,
+                pendingSwitch: !!this.pendingVideoSwitch,
+                pendingTarget: this.pendingVideoSwitch?.newTrackName ?? null,
+                switchInProgress: !!this.switchInProgress,
+                mediaSelection: !!this.mediaSelection,
+                migration: !!this.currentMigration,
+                seekPreparing: this.seekIsPreparing(),
+                mseSeek: !!this.activeMseSeek,
+                ownedSeekOutput: !!this.ownedSeekOutput,
+                message: error.message
+              })}`);
+            } catch {
+            }
             if (track?.isLive === true && this.config.subscriptionFilter === void 0 && !this.pendingVideoSwitch && !this.switchInProgress && !this.mediaSelection && !this.currentMigration && !this.seekIsPreparing() && !this.activeMseSeek && !this.ownedSeekOutput) {
               try {
                 if (this.mediaSource?.tryRecoverBufferedGap?.(error) === true)
@@ -71140,15 +71156,26 @@ var PlayaPlayer = (() => {
       }
       const ranges = this.nativeRanges(this.videoBuffer);
       const old = _MseMediaSource.rangeAtOrBelow(ranges, this.video.currentTime);
-      if (!old || ranges.some((range) => range[0] > old[1])) {
+      const refused = (reason) => {
         this.labLog("switch-recovery-refused", () => JSON.stringify({
           track: target.trackName,
-          reason: old ? "video ahead" : "no range at or below playhead",
+          reason,
           ct: this.video.currentTime,
           old,
           ranges
         }), 0);
         return null;
+      };
+      if (!old)
+        return refused("no range at or below playhead");
+      if (ranges.some((range) => range[0] > old[1])) {
+        if (!this.playheadStranded())
+          return refused("video ahead");
+        this.labLog("switch-stranded-allowed", () => JSON.stringify({ track: target.trackName, ct: this.video.currentTime }), 0);
+        this.revokeSwitchRecovery();
+        return { activate: () => {
+        }, revoke: () => {
+        } };
       }
       this.revokeSwitchRecovery();
       const handle = {
@@ -71178,6 +71205,30 @@ var PlayaPlayer = (() => {
       };
       this.switchRecovery = record;
       return handle;
+    }
+    /**
+     * A detected stall with the playhead outside every element range and media
+     * buffered behind it: the shape the stranded-gap path recovers.
+     */
+    playheadStranded() {
+      if (!this.stallDetected)
+        return false;
+      try {
+        const v = this.video, ct = v.currentTime, tol = _MseMediaSource.GAP_IDENTITY_TOLERANCE_SEC;
+        if (!Number.isFinite(ct) || v.ended || v.readyState !== 1 && v.readyState !== 2)
+          return false;
+        const ranges = v.buffered;
+        let behind = false;
+        for (let i = 0; i < ranges.length; i++) {
+          if (ranges.start(i) - tol <= ct && ct <= ranges.end(i) + tol)
+            return false;
+          if (ranges.end(i) < ct)
+            behind = true;
+        }
+        return behind;
+      } catch {
+        return false;
+      }
     }
     /** Ends the outstanding reservation, or only `record` when given. Nothing is crossed afterwards. */
     revokeSwitchRecovery(record) {
@@ -71417,6 +71468,14 @@ var PlayaPlayer = (() => {
           this.gapLanding = null;
         } else if (nowMs - this.gapLanding.jumpedAtMs >= _MseMediaSource.GAP_WIDE_HOLE_FATAL_MS) {
           this.gapLanding.spent = true;
+          this.labLog("landing-failed", () => JSON.stringify({
+            to: this.gapLanding?.to,
+            element: fmtRanges(this.video.buffered),
+            video: this.nativeRanges(this.videoBuffer),
+            audio: this.nativeRanges(this.audioBuffer),
+            quality: this.getVideoPlaybackQuality(),
+            state: this.labState()
+          }), 0);
           const err = new Error(`[MSE] gap-jump landing failed: no playback progress past t=${this.gapLanding.to.toFixed(2)}s since the jump \u2014 MediaSource rebuild required`);
           err.name = "MediaGapUnrecoverableError";
           try {
