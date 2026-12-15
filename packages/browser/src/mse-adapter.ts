@@ -4042,6 +4042,13 @@ export class MseMediaSource implements MediaSourceLike {
         ? null : this.observeVideoHole(from, ct);
       if (this.destroyed || generation !== this.bufferGen) return;
       this.wedgeVideoHole = !this.frameIntervals && qualityMoved && witness !== null && from !== null && from >= witness.start ? null : witness;
+      if (nowMs - this.lastGapJumpAtMs < 12_000) {
+        this.labLog('wedge-sample', () => JSON.stringify({ sinceJumpMs: Math.round(nowMs - this.lastGapJumpAtMs), from, ct, rs: v.readyState,
+          seeking: v.seeking, ownSeek, frames: quality?.totalVideoFrames ?? null, qualityMoved,
+          witness: witness ? { end: witness.end, start: witness.start } : null,
+          held: this.wedgeVideoHole ? { end: this.wedgeVideoHole.end, start: this.wedgeVideoHole.start } : null,
+          covered: this.wedgeCoveredPosition?.time ?? null }), 0);
+      }
       if (this.wedgeNudgedHole !== null && this.wedgeVideoHole !== this.wedgeNudgedHole) {
         this.wedgeNudgedHole = null;
         this.wedgeRung = 0; this.wedgeFrozenSinceMs = null;
@@ -4160,6 +4167,8 @@ export class MseMediaSource implements MediaSourceLike {
     // hole under the playhead and frames flat. No witnessed crossing is
     // needed; the native coverage itself shows nothing is missing.
     const stoppedInside = !postHole && !wideHole && this.decoderStoppedInside(ct, aheadSec, qualitySampled);
+    if (stoppedInside) this.labLog('wedge-stopped-inside', () => JSON.stringify({ ct, rs: v.readyState, aheadSec, forwardSec,
+      frames: quality?.totalVideoFrames ?? null, frozenSinceMs: this.wedgeFrozenSinceMs, rung: this.wedgeRung }));
     if (v.paused || (v.seeking && !ownSeek) || !this.playbackIntent || (wideHole && (!postHole || (v.readyState ?? 0) < 2))
         || ((v.readyState ?? 0) < 3 && !postHole && !stoppedInside) || aheadSec < MseMediaSource.GAP_EDGE_WINDOW_SEC
         || forwardSec <= minAheadSec) {
