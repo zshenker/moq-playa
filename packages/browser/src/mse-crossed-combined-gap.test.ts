@@ -473,6 +473,47 @@ it.each([
   } finally { await f.close(); }
 });
 
+// Measured after a jump onto the old rendition's late group heads: the playhead
+// stopped 0.02 s short of the end of a 0.07 s fragment, with more such
+// fragments ahead and the new rendition's media from 52.99 s. The 18.9 s hole
+// is wide, and the landing watch on the jump that left the playhead there runs
+// GAP_WIDE_HOLE_FATAL_MS, so the edge path's 10 s wait would outlast it.
+const FRAGMENTS: [number, number][] = [[33.992, 34.059], [34.992, 35.059], [35.992, 36.092], [52.992, 61.4]];
+it('a wide hole from a playhead stalled on a fragment too short to play escalates after 3 s, and is recoverable', async () => {
+  const f = await fixture(34.042);
+  try {
+    native.videoBuffer.buffered = makeTimeRanges(FRAGMENTS);
+    native.audioBuffer.buffered = makeTimeRanges([[30, 62]]);
+    f.video.buffered = makeTimeRanges(FRAGMENTS);
+    (f.adapter as any).handleWaiting();
+    const escalations: string[] = []; let recovered: boolean | null = null;
+    f.adapter.onError = e => { escalations.push(e.name); recovered = f.adapter.tryRecoverBufferedGap(e); };
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(escalations).toEqual([]);
+    await vi.advanceTimersByTimeAsync(2000);
+    f.record('fragment-wide');
+    expect(escalations).toEqual(['MediaGapUnrecoverableError']); expect(recovered).toBe(true);
+    expect(f.jumps).toHaveLength(1); expect(f.video.currentTime).toBeCloseTo(53.002, 5);
+  } finally { await f.close(); }
+});
+
+it('CONTROL: a wide hole from a playhead at the end of a playable range keeps the 10 s wait', async () => {
+  const f = await fixture(34.042);
+  try {
+    const ranges: [number, number][] = [[30, 34.059], [52.992, 61.4]];
+    native.videoBuffer.buffered = makeTimeRanges(ranges);
+    native.audioBuffer.buffered = makeTimeRanges([[30, 62]]);
+    f.video.buffered = makeTimeRanges(ranges);
+    (f.adapter as any).handleWaiting();
+    const escalations: string[] = [];
+    f.adapter.onError = e => { escalations.push(e.name); };
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(escalations).toEqual([]);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(escalations).toEqual(['MediaGapUnrecoverableError']);
+  } finally { await f.close(); }
+});
+
 it('a stranded gap lands past a shared fragment too short to play', async () => {
   const f = await fixture(11.6);
   try {

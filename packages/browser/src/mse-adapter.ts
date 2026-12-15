@@ -3892,8 +3892,11 @@ export class MseMediaSource implements MediaSourceLike {
         );
       }
       // A stranded playhead has nothing under it for late media to extend, so
-      // its wide hole escalates sooner.
-      if (nowMs - c.armedAtMs >= (stranded ? MseMediaSource.STRANDED_WIDE_ESCALATION_MS : MseMediaSource.GAP_WIDE_HOLE_FATAL_MS)) {
+      // its wide hole escalates sooner. Nor does a playhead stalled on a
+      // fragment too short to play: the jump that left it there is watched for
+      // GAP_WIDE_HOLE_FATAL_MS, so the edge path's wait would outlast it.
+      const quick = stranded || this.playheadOnUnplayableFragment();
+      if (nowMs - c.armedAtMs >= (quick ? MseMediaSource.STRANDED_WIDE_ESCALATION_MS : MseMediaSource.GAP_WIDE_HOLE_FATAL_MS)) {
         c.spent = true;                                    // committed BEFORE publish
         const err = new Error(
           `[MSE] unrecoverable buffered hole (${holeSec.toFixed(2)}s) at `
