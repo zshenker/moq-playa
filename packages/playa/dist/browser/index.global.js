@@ -68703,6 +68703,8 @@ var PlayaPlayer = (() => {
     /** Rung-1 deadline for an advancing video stall: the second consecutive
      * frameless post-hole sample (one check interval, less timer jitter). */
     static WEDGE_ADVANCING_FROZEN_MS = 900;
+    /** Coverage ahead, in the element and both SourceBuffers, for a stop inside buffered media to count. */
+    static WEDGE_STOPPED_INSIDE_MIN_SEC = 1;
     /** Timer jitter allowed when a wait is timed by the one-second checks. */
     static CHECK_JITTER_MS = 100;
     /** Delay before retrying a due rung that native work held off. */
@@ -71876,6 +71878,21 @@ var PlayaPlayer = (() => {
         if (this.destroyed || generation !== this.bufferGen)
           return;
         this.wedgeVideoHole = !this.frameIntervals && qualityMoved && witness !== null && from !== null && from >= witness.start ? null : witness;
+        if (nowMs - this.lastGapJumpAtMs < 12e3) {
+          this.labLog("wedge-sample", () => JSON.stringify({
+            sinceJumpMs: Math.round(nowMs - this.lastGapJumpAtMs),
+            from,
+            ct,
+            rs: v.readyState,
+            seeking: v.seeking,
+            ownSeek,
+            frames: quality?.totalVideoFrames ?? null,
+            qualityMoved,
+            witness: witness ? { end: witness.end, start: witness.start } : null,
+            held: this.wedgeVideoHole ? { end: this.wedgeVideoHole.end, start: this.wedgeVideoHole.start } : null,
+            covered: this.wedgeCoveredPosition?.time ?? null
+          }), 0);
+        }
         if (this.wedgeNudgedHole !== null && this.wedgeVideoHole !== this.wedgeNudgedHole) {
           this.wedgeNudgedHole = null;
           this.wedgeRung = 0;
@@ -71954,7 +71971,18 @@ var PlayaPlayer = (() => {
           this.handleWatchdogSeeked();
         }
       }
-      if (v.paused || v.seeking && !ownSeek || !this.playbackIntent || wideHole && (!postHole || (v.readyState ?? 0) < 2) || (v.readyState ?? 0) < 3 && !postHole || aheadSec < _MseMediaSource.GAP_EDGE_WINDOW_SEC || forwardSec <= minAheadSec) {
+      const stoppedInside = !postHole && !wideHole && this.decoderStoppedInside(ct, aheadSec, qualitySampled);
+      if (stoppedInside)
+        this.labLog("wedge-stopped-inside", () => JSON.stringify({
+          ct,
+          rs: v.readyState,
+          aheadSec,
+          forwardSec,
+          frames: quality?.totalVideoFrames ?? null,
+          frozenSinceMs: this.wedgeFrozenSinceMs,
+          rung: this.wedgeRung
+        }));
+      if (v.paused || v.seeking && !ownSeek || !this.playbackIntent || wideHole && (!postHole || (v.readyState ?? 0) < 2) || (v.readyState ?? 0) < 3 && !postHole && !stoppedInside || aheadSec < _MseMediaSource.GAP_EDGE_WINDOW_SEC || forwardSec <= minAheadSec) {
         this.labLog("wedge-ineligible", () => JSON.stringify({
           paused: v.paused,
           seeking: v.seeking,
@@ -71989,6 +72017,30 @@ var PlayaPlayer = (() => {
       if (wideHole && nowMs - this.lastGapJumpAtMs < (this.wedgeRung === 0 ? _MseMediaSource.GAP_JUMP_MIN_INTERVAL_MS : _MseMediaSource.GAP_WIDE_HOLE_FATAL_MS))
         return;
       this.fireWedgeRung(nowMs, ct, quality, hole, wideHole, aheadSec, ownSeek, generation);
+    }
+    /**
+     * The playhead is stopped at readyState 2 inside media both SourceBuffers
+     * hold for WEDGE_STOPPED_INSIDE_MIN_SEC ahead, with video frames flat since
+     * the previous sample. A video decoder that stopped after a splice or a
+     * crossed video-only hole leaves this shape; data is not what is missing.
+     * A hidden document is excluded: browsers may stop decoding background video.
+     */
+    decoderStoppedInside(ct, aheadSec, framesSampled) {
+      const v = this.video, min = _MseMediaSource.WEDGE_STOPPED_INSIDE_MIN_SEC;
+      if (v.readyState !== 2 || !this.stallDetected || !framesSampled || !this.firstFrameFired || this.isDocumentHidden() || v.ended || v.error !== null || aheadSec < min || !this.videoBuffer)
+        return false;
+      try {
+        return [this.videoBuffer, ...this.audioBuffer ? [this.audioBuffer] : []].every((buffer) => {
+          const ranges = buffer.buffered;
+          for (let i = 0; i < ranges.length; i++) {
+            if (ranges.start(i) <= ct && ranges.end(i) >= ct + min)
+              return true;
+          }
+          return false;
+        });
+      } catch {
+        return false;
+      }
     }
     /** An advancing stall's first rung fires on its second frameless sample,
      * and a stop after a frameless carry on its first frozen sample; every
