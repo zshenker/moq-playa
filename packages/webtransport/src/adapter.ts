@@ -9361,10 +9361,19 @@ export class MoqtConnection {
   ): Promise<void> {
     this.locallyDiscardedReaders.add(reader);
     if (this.dataStreamReaders.get(streamId) === reader) this.dataStreamReaders.delete(streamId);
+    const labAlias = this.incomingSubgroupAliases.get(streamId);
     this.incomingSubgroupAliases.delete(streamId);
+    // LAB ONLY: every local cancel of an incoming data stream (should send STOP_SENDING).
+    const labAt = typeof performance !== 'undefined' ? performance.now() : 0;
+    const lab = (outcome: string) => { try {
+      console.info(`[LAB] data-stream-cancel: ${JSON.stringify({ streamId: streamId.toString(), alias: labAlias === undefined ? null : String(labAlias),
+        reason: String(reason?.message ?? reason).slice(0, 120), outcome, ms: Math.round((typeof performance !== 'undefined' ? performance.now() : 0) - labAt) })}`);
+    } catch { /* lab log */ } };
     try {
       await reader.cancel(reason);
+      lab('resolved');
     } catch (error) {
+      lab(`threw: ${String((error as Error)?.message ?? error).slice(0, 80)}`);
       if (prove) throw error;
       // Already closed or failed. A backend may throw SYNCHRONOUSLY here as
       // well as reject; neither may escape into terminal processing or out of
