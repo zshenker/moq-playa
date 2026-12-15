@@ -68741,6 +68741,13 @@ var PlayaPlayer = (() => {
     static GAP_WIDE_HOLE_FATAL_MS = 1e4;
     /** Escalation delay for a wide hole the playhead is stranded in. */
     static STRANDED_WIDE_ESCALATION_MS = 3e3;
+    /**
+     * A stranded jump lands only where both SourceBuffers play on for this long,
+     * unless the landing range is the last one (the live edge, still growing).
+     * A shorter fragment followed by a video-only hole lets audio carry the clock
+     * past video that never resumes, stopping inside buffered media.
+     */
+    static STRANDED_LANDING_MIN_SEC = 2;
     /** Playhead must be this close to its range's end to count as "at the hole". */
     static GAP_EDGE_WINDOW_SEC = 0.5;
     /** Playhead movement below this is "stuck" (gap detection only). */
@@ -71210,10 +71217,10 @@ var PlayaPlayer = (() => {
     }
     /**
      * Both native buffers, not only the element, hold `start` (its landing) and
-     * play on from it for at least GAP_EDGE_WINDOW_SEC.
+     * play on from it for at least `minSec` (GAP_EDGE_WINDOW_SEC by default).
      */
-    buffersPlayFrom(start) {
-      const landing = start + 0.01, until = start + _MseMediaSource.GAP_EDGE_WINDOW_SEC;
+    buffersPlayFrom(start, minSec = _MseMediaSource.GAP_EDGE_WINDOW_SEC) {
+      const landing = start + 0.01, until = start + minSec;
       return [this.videoBuffer, ...this.audioBuffer ? [this.audioBuffer] : []].every((buffer) => this.nativeRanges(buffer)?.some(([s, e]) => s <= landing && e >= until) ?? false);
     }
     /**
@@ -71633,7 +71640,10 @@ var PlayaPlayer = (() => {
             const duration2 = v.duration, landing = start + 0.01;
             if (!(duration2 === Infinity || Number.isFinite(duration2) && landing < duration2))
               return null;
-            return this.buffersPlayFrom(start) ? { end: ct, start, tail: end } : null;
+            const edge = i === ranges.length - 1;
+            if (this.buffersPlayFrom(start, edge ? _MseMediaSource.GAP_EDGE_WINDOW_SEC : _MseMediaSource.STRANDED_LANDING_MIN_SEC)) {
+              return { end: ct, start, tail: end };
+            }
           }
           return null;
         } catch {
