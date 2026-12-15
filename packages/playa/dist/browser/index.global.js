@@ -43267,6 +43267,19 @@ var PlayaPlayer = (() => {
     async processDataStreamReader(reader, streamId, initial) {
       this.dataStreamReaders.set(streamId, reader);
       let buf = initial;
+      const labNow = () => Date.now();
+      const labOpenedAt = labNow();
+      let labBytes = initial.byteLength, labAlias = null, labGroup = null, labSub = null, labHeaderAt = null;
+      try {
+        const labRead = reader.read.bind(reader);
+        reader.read = (async () => {
+          const r = await labRead();
+          if (!r.done && r.value)
+            labBytes += r.value.byteLength;
+          return r;
+        });
+      } catch {
+      }
       let fetchReceiver;
       let readTerminal = "peer-fin";
       let subgroupStream = false;
@@ -43299,6 +43312,14 @@ var PlayaPlayer = (() => {
           subgroupStream = true;
           const header = headerResult.header;
           const subgroupAlias = header.trackAlias;
+          try {
+            labAlias = String(subgroupAlias);
+            labGroup = String(header.groupId);
+            labSub = String(header.subgroupId);
+            labHeaderAt = labNow();
+            console.info(`[LAB] data-stream-open: ${JSON.stringify({ streamId: streamId.toString(), alias: labAlias, group: labGroup, subgroup: labSub, headerMs: Math.round(labHeaderAt - labOpenedAt) })}`);
+          } catch {
+          }
           const discardReason = this.admitSubscriberStream(subgroupAlias);
           if (discardReason) {
             await this.discardLocalReader(streamId, reader, this.terminatedAliases.get(subgroupAlias)?.reason ?? new Error(discardReason));
@@ -43445,6 +43466,20 @@ var PlayaPlayer = (() => {
           this.finishFetchReceiverData(fetchReceiver, streamId, terminal);
         this.onStreamClosed?.(streamId, terminal === "reset" ? streamErrorCode : void 0, terminal);
       } finally {
+        try {
+          console.info(`[LAB] data-stream-end: ${JSON.stringify({
+            streamId: streamId.toString(),
+            alias: labAlias,
+            group: labGroup,
+            subgroup: labSub,
+            kind: subgroupStream ? "subgroup" : "other",
+            bytes: labBytes,
+            terminal: readTerminal,
+            discarded: this.locallyDiscardedReaders.has(reader),
+            ms: Math.round(labNow() - labOpenedAt)
+          })}`);
+        } catch {
+        }
         this.objectReception?.interrupt(reader, "error");
         this.dataStreamReaders.delete(streamId);
         const completedAlias = this.incomingSubgroupAliases.get(streamId);
