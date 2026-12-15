@@ -9058,6 +9058,18 @@ export class MoqtConnection {
     // Track the reader so STOP_SENDING can be sent later (§10.4.3)
     this.dataStreamReaders.set(streamId, reader);
     let buf: Uint8Array = initial;
+    // LAB ONLY: per-stream accounting (alias, group, bytes, open/end).
+    const labNow = () => Date.now();
+    const labOpenedAt = labNow();
+    let labBytes = initial.byteLength, labAlias: string | null = null, labGroup: string | null = null, labSub: string | null = null, labHeaderAt: number | null = null;
+    try {
+      const labRead = reader.read.bind(reader);
+      (reader as { read: typeof reader.read }).read = (async () => {
+        const r = await labRead();
+        if (!r.done && r.value) labBytes += r.value.byteLength;
+        return r;
+      }) as typeof reader.read;
+    } catch { /* lab log */ }
     let fetchReceiver: FetchReceiverState | undefined;
     let readTerminal: DataStreamReadTerminal = 'peer-fin';
     let subgroupStream = false;
@@ -9099,6 +9111,10 @@ export class MoqtConnection {
         subgroupStream = true;
         const header = headerResult.header as SubgroupHeader;
         const subgroupAlias = header.trackAlias as bigint;
+        try {
+          labAlias = String(subgroupAlias); labGroup = String(header.groupId); labSub = String(header.subgroupId); labHeaderAt = labNow();
+          console.info(`[LAB] data-stream-open: ${JSON.stringify({ streamId: streamId.toString(), alias: labAlias, group: labGroup, subgroup: labSub, headerMs: Math.round(labHeaderAt - labOpenedAt) })}`);
+        } catch { /* lab log */ }
         const discardReason = this.admitSubscriberStream(subgroupAlias);
         if (discardReason) {
           await this.discardLocalReader(streamId, reader, this.terminatedAliases.get(subgroupAlias)?.reason ?? new Error(discardReason));
@@ -9307,6 +9323,11 @@ export class MoqtConnection {
         terminal,
       );
     } finally {
+      try {
+        console.info(`[LAB] data-stream-end: ${JSON.stringify({ streamId: streamId.toString(), alias: labAlias, group: labGroup, subgroup: labSub,
+          kind: subgroupStream ? 'subgroup' : 'other', bytes: labBytes, terminal: readTerminal,
+          discarded: this.locallyDiscardedReaders.has(reader), ms: Math.round(labNow() - labOpenedAt) })}`);
+      } catch { /* lab log */ }
       // Releases this reader's observation state; every classified exit above already ended its attempt.
       this.objectReception?.interrupt(reader, 'error');
       this.dataStreamReaders.delete(streamId);
