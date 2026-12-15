@@ -43485,10 +43485,26 @@ var PlayaPlayer = (() => {
       this.locallyDiscardedReaders.add(reader);
       if (this.dataStreamReaders.get(streamId) === reader)
         this.dataStreamReaders.delete(streamId);
+      const labAlias = this.incomingSubgroupAliases.get(streamId);
       this.incomingSubgroupAliases.delete(streamId);
+      const labAt = typeof performance !== "undefined" ? performance.now() : 0;
+      const lab = (outcome) => {
+        try {
+          console.info(`[LAB] data-stream-cancel: ${JSON.stringify({
+            streamId: streamId.toString(),
+            alias: labAlias === void 0 ? null : String(labAlias),
+            reason: String(reason?.message ?? reason).slice(0, 120),
+            outcome,
+            ms: Math.round((typeof performance !== "undefined" ? performance.now() : 0) - labAt)
+          })}`);
+        } catch {
+        }
+      };
       try {
         await reader.cancel(reason);
+        lab("resolved");
       } catch (error) {
+        lab(`threw: ${String(error?.message ?? error).slice(0, 80)}`);
         if (prove)
           throw error;
       }
