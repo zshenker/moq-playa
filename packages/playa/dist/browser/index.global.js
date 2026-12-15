@@ -71777,7 +71777,8 @@ var PlayaPlayer = (() => {
           c.wideWarned = true;
           this.logWarn(`[MSE] gap-too-wide: ${holeSec.toFixed(2)}s buffered hole at t=${ct.toFixed(2)}s exceeds the ${_MseMediaSource.GAP_JUMP_MAX_HOLE_SEC}s jump bound \u2014 not skipping`);
         }
-        if (nowMs - c.armedAtMs >= (stranded ? _MseMediaSource.STRANDED_WIDE_ESCALATION_MS : _MseMediaSource.GAP_WIDE_HOLE_FATAL_MS)) {
+        const quick = stranded || this.playheadOnUnplayableFragment();
+        if (nowMs - c.armedAtMs >= (quick ? _MseMediaSource.STRANDED_WIDE_ESCALATION_MS : _MseMediaSource.GAP_WIDE_HOLE_FATAL_MS)) {
           c.spent = true;
           const err = new Error(`[MSE] unrecoverable buffered hole (${holeSec.toFixed(2)}s) at t=${ct.toFixed(2)}s \u2014 MediaSource rebuild required`);
           err.name = "MediaGapUnrecoverableError";
