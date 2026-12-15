@@ -71180,9 +71180,10 @@ var PlayaPlayer = (() => {
       if (!old)
         return refused("no range at or below playhead");
       if (ranges.some((range) => range[0] > old[1])) {
-        if (!this.playheadStranded())
+        const why = this.playheadStranded() ? "stranded" : this.playheadOnUnplayableFragment() ? "fragment" : null;
+        if (why === null)
           return refused("video ahead");
-        this.labLog("switch-stranded-allowed", () => JSON.stringify({ track: target.trackName, ct: this.video.currentTime }), 0);
+        this.labLog("switch-stranded-allowed", () => JSON.stringify({ track: target.trackName, ct: this.video.currentTime, why }), 0);
         this.revokeSwitchRecovery();
         return { activate: () => {
         }, revoke: () => {
@@ -71245,6 +71246,31 @@ var PlayaPlayer = (() => {
             behind = true;
         }
         return behind;
+      } catch {
+        return false;
+      }
+    }
+    /**
+     * A detected stall with the playhead inside an element range shorter than
+     * GAP_EDGE_WINDOW_SEC: a fragment too short to play, which gap jumps already
+     * pass over as a landing. Seen after the old rendition leaves only the heads of
+     * late groups: each jump lands on the next such fragment, and the playhead
+     * stops just short of its end, inside it rather than stranded past it.
+     */
+    playheadOnUnplayableFragment() {
+      if (!this.stallDetected)
+        return false;
+      try {
+        const v = this.video, ct = v.currentTime;
+        if (!Number.isFinite(ct) || v.ended || v.readyState !== 1 && v.readyState !== 2)
+          return false;
+        const ranges = v.buffered;
+        for (let i = 0; i < ranges.length; i++) {
+          const start = ranges.start(i), end = ranges.end(i);
+          if (start <= ct && ct <= end)
+            return end - start < _MseMediaSource.GAP_EDGE_WINDOW_SEC;
+        }
+        return false;
       } catch {
         return false;
       }
