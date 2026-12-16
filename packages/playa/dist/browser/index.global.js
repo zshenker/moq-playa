@@ -11817,6 +11817,9 @@ var PlayaPlayer = (() => {
       }
       const filterBytes = options.subscriptionFilter === void 0 ? void 0 : encodeSubscriptionFilter(options.subscriptionFilter, this._draftVersion);
       const fillBytes = options.fill === void 0 ? void 0 : encodeFillParameters(options.fill.filter, options.fill.groupOrder, options.fill.subscriberPriority);
+      if (options.subgroupDeliveryTimeout !== void 0 && !isRequestStreamDraft(this._draftVersion)) {
+        throw new RangeError(`SUBGROUP_DELIVERY_TIMEOUT needs draft 18 or later; this session speaks draft ${this._draftVersion}`);
+      }
       const parameters = authorizationParameters(options);
       const requestId = this.requestIdAllocator.allocate();
       const sub = SubscriptionStateMachine.createAsSubscriber(requestId, namespace, name);
@@ -11825,6 +11828,10 @@ var PlayaPlayer = (() => {
       if (options.deliveryTimeout !== void 0) {
         parameters.set(MessageParam.DELIVERY_TIMEOUT, [options.deliveryTimeout]);
         sub.requestedDeliveryTimeoutMs = Number(options.deliveryTimeout);
+      }
+      if (options.subgroupDeliveryTimeout !== void 0) {
+        parameters.set(MessageParam.SUBGROUP_DELIVERY_TIMEOUT, [options.subgroupDeliveryTimeout]);
+        sub.requestedSubgroupDeliveryTimeoutMs = Number(options.subgroupDeliveryTimeout);
       }
       if (options.subscriberPriority !== void 0) {
         parameters.set(MessageParam.SUBSCRIBER_PRIORITY, [options.subscriberPriority]);
@@ -12068,7 +12075,7 @@ var PlayaPlayer = (() => {
       const filterBytes = options.subscriptionFilter === void 0 ? void 0 : encodeSubscriptionFilter(options.subscriptionFilter, this._draftVersion);
       const fillBytes = options.fill === void 0 ? void 0 : encodeFillParameters(options.fill.filter, options.fill.groupOrder, options.fill.subscriberPriority);
       if (options.subgroupDeliveryTimeout !== void 0 && !isRequestStreamDraft(this._draftVersion)) {
-        throw new SessionError2("subgroupDeliveryTimeout (SUBGROUP_DELIVERY_TIMEOUT, 0x06) is draft-18 only", "INVALID_STATE");
+        throw new SessionError2("subgroupDeliveryTimeout (SUBGROUP_DELIVERY_TIMEOUT, 0x06) needs draft 18 or later", "INVALID_STATE");
       }
       const requestId = this.requestIdAllocator.allocate();
       if (requestedForward !== void 0) {
@@ -18450,6 +18457,12 @@ var PlayaPlayer = (() => {
   function readFourCc(cursor) {
     return decodeFourCc(cursor.view, take(cursor, 4));
   }
+  function readInt16(cursor) {
+    return cursor.view.getInt16(take(cursor, 2));
+  }
+  function readTemplate32(cursor) {
+    return cursor.view.getUint32(take(cursor, 4)) / 65536;
+  }
   function readUtf8(cursor, length) {
     const bytes = readBytes2(cursor, length);
     return length ? decodeUtf8(bytes) : "";
@@ -18523,6 +18536,11 @@ var PlayaPlayer = (() => {
       preDefined: readUint16(cursor)
     };
   }
+  function readMatrix(cursor) {
+    const matrix = [];
+    for (let i = 0; i < 9; i++) matrix.push(readInt32(cursor) / (i % 3 === 2 ? 1073741824 : 65536));
+    return matrix;
+  }
   function readSchm(cursor) {
     const version = readUint82(cursor);
     const flags = readUint24(cursor);
@@ -18576,6 +18594,36 @@ var PlayaPlayer = (() => {
       defaultSampleDuration: flags & 8 ? readUint32(cursor) : void 0,
       defaultSampleSize: flags & 16 ? readUint32(cursor) : void 0,
       defaultSampleFlags: flags & 32 ? readUint32(cursor) : void 0
+    };
+  }
+  function readTkhd(cursor) {
+    const version = readUint82(cursor);
+    const flags = readUint24(cursor);
+    const size = version === 1 ? 8 : 4;
+    const creationTime = readWideUint(cursor, size);
+    const modificationTime = readWideUint(cursor, size);
+    const trackId = readUint32(cursor);
+    cursor.pos += 4;
+    const duration2 = readWideUint(cursor, size);
+    cursor.pos += 8;
+    const layer = readInt16(cursor);
+    const alternateGroup = readInt16(cursor);
+    const volume = readInt16(cursor) / 256;
+    cursor.pos += 2;
+    return {
+      type: "tkhd",
+      version,
+      flags,
+      creationTime,
+      modificationTime,
+      trackId,
+      duration: duration2,
+      layer,
+      alternateGroup,
+      volume,
+      matrix: readMatrix(cursor),
+      width: readTemplate32(cursor),
+      height: readTemplate32(cursor)
     };
   }
   function readTrex(cursor) {
@@ -18799,9 +18847,7 @@ var PlayaPlayer = (() => {
       throw new LocmafFormatError("4.1", moov.start, `LOCMAF requires exactly one trak, found ${trakCount}`);
     }
     const tkhd = need(findChild(init, trak.contentStart, trak.end, "tkhd", SECTION, budget), "tkhd", trak.start);
-    const tkhdV1 = init[tkhd.contentStart] === 1;
-    requireContent(tkhd, tkhdV1 ? 24 : 16);
-    const trackId = view.getUint32(tkhd.contentStart + (tkhdV1 ? 20 : 12));
+    const { trackId } = readFields(init, tkhd, readTkhd);
     const mdia = need(findChild(init, trak.contentStart, trak.end, "mdia", SECTION, budget), "mdia", trak.start);
     const mdiaChildren = childBoxes(init, mdia.contentStart, mdia.end, SECTION, budget);
     const mdhd = need(mdiaChildren.find((b) => b.type === "mdhd"), "mdhd", mdia.start);
@@ -18854,11 +18900,17 @@ var PlayaPlayer = (() => {
       }
     }
     const mvex = need(moovChildren.find((b) => b.type === "mvex"), "mvex", moov.start);
-    const trexBox = childBoxes(init, mvex.contentStart, mvex.end, SECTION, budget).find((b) => b.type === "trex" && b.end - b.contentStart >= 24 && view.getUint32(b.contentStart + 4) === trackId);
-    if (trexBox === void 0) {
+    let trex;
+    for (const child of childBoxes(init, mvex.contentStart, mvex.end, SECTION, budget)) {
+      if (child.type !== "trex")
+        continue;
+      const fields = readFields(init, child, readTrex);
+      if (fields.trackId === trackId)
+        trex ??= fields;
+    }
+    if (trex === void 0) {
       throw new LocmafFormatError(SECTION, mvex.start, `no trex for track ${trackId}`);
     }
-    const trex = readFields(init, trexBox, readTrex);
     return {
       trackId,
       timescale,
@@ -37297,6 +37349,15 @@ var PlayaPlayer = (() => {
      * @returns The request ID for this subscription.
      */
     async subscribe(namespace, name, options) {
+      try {
+        console.info(`[LAB] subscribe-timeouts: ${JSON.stringify({
+          track: new TextDecoder().decode(name),
+          filter: options?.subscriptionFilter?.type ?? null,
+          dto: options?.deliveryTimeout === void 0 ? null : String(options.deliveryTimeout),
+          sdto: options?.subgroupDeliveryTimeout === void 0 ? null : String(options.subgroupDeliveryTimeout)
+        })}`);
+      } catch {
+      }
       if (options?.terminalDelivery !== void 0 && options.terminalDelivery !== "drain" && options.terminalDelivery !== "discard") {
         throw new TypeError("terminalDelivery must be drain or discard when supplied");
       }
@@ -37630,12 +37691,13 @@ var PlayaPlayer = (() => {
     /**
      * Effective §8 delivery timeout for a SUBSCRIBE-initiated subscription: the peer's
      * Track Properties (in the SUBSCRIBE_OK `okMsg`) combined with OUR requested
-     * Message Parameters. Our SUBSCRIBE API exposes only the object timeout
-     * (DELIVERY_TIMEOUT, 0x02); the subscriber subgroup timeout is absent (0).
+     * Message Parameters: the object timeout (DELIVERY_TIMEOUT / OBJECT_DELIVERY_TIMEOUT,
+     * 0x02) and, from draft 18, the subgroup timeout (SUBGROUP_DELIVERY_TIMEOUT, 0x06).
+     * An absent value is 0.
      */
-    effectiveDeliveryTimeoutMs(subObjectMs, okMsg) {
+    effectiveDeliveryTimeoutMs(subObjectMs, okMsg, subSubgroupMs) {
       const props = this.trackPropsOf(okMsg);
-      return this.combineDeliveryTimeoutMs(this.trackPropMs(props, 0x02n) ?? 0, this.trackPropMs(props, 0x06n) ?? 0, subObjectMs ?? 0, 0);
+      return this.combineDeliveryTimeoutMs(this.trackPropMs(props, 0x02n) ?? 0, this.trackPropMs(props, 0x06n) ?? 0, subObjectMs ?? 0, subSubgroupMs ?? 0);
     }
     /**
      * §8: re-derive `alias`'s effective terminal-guard timeout from the subscription's
@@ -38229,6 +38291,9 @@ var PlayaPlayer = (() => {
         subscribeOpts.groupOrder = options.groupOrder;
       if (options?.deliveryTimeout !== void 0) {
         subscribeOpts.deliveryTimeout = options.deliveryTimeout;
+      }
+      if (options?.subgroupDeliveryTimeout !== void 0) {
+        subscribeOpts.subgroupDeliveryTimeout = options.subgroupDeliveryTimeout;
       }
       if (options?.fill !== void 0) {
         subscribeOpts.fill = options.fill;
@@ -39340,7 +39405,8 @@ var PlayaPlayer = (() => {
             obj: this.trackPropMs(okProps, 0x02n) ?? 0,
             sub: this.trackPropMs(okProps, 0x06n) ?? 0
           });
-          const eff = this.effectiveDeliveryTimeoutMs(this.session.getSubscription(reqId)?.requestedDeliveryTimeoutMs, msg);
+          const requested = this.session.getSubscription(reqId);
+          const eff = this.effectiveDeliveryTimeoutMs(requested?.requestedDeliveryTimeoutMs, msg, requested?.requestedSubgroupDeliveryTimeoutMs);
           if (eff > 0)
             this.aliasDeliveryTimeoutMs.set(alias, eff);
           raw.resolve?.(raw.sub);
@@ -45380,6 +45446,9 @@ var PlayaPlayer = (() => {
     if (config.deliveryTimeoutMs !== void 0 && config.deliveryTimeoutMs <= 0) {
       throw new RangeError(`deliveryTimeoutMs must be > 0, got ${config.deliveryTimeoutMs}`);
     }
+    if (config.subgroupDeliveryTimeoutMs !== void 0 && (!Number.isSafeInteger(config.subgroupDeliveryTimeoutMs) || config.subgroupDeliveryTimeoutMs <= 0)) {
+      throw new RangeError(`subgroupDeliveryTimeoutMs must be a positive integer, got ${config.subgroupDeliveryTimeoutMs}`);
+    }
     if (config.targetLatencyMs !== void 0 && config.targetLatencyMs <= 0) {
       throw new RangeError(`targetLatencyMs must be > 0, got ${config.targetLatencyMs}`);
     }
@@ -48004,18 +48073,25 @@ var PlayaPlayer = (() => {
     }
     return options;
   }
-  function buildSubscribeOptions(config) {
-    const hasDeliveryTimeout = config.deliveryTimeoutMs !== void 0;
+  function buildDeliveryTimeoutOptions(config, draftVersion) {
+    const options = {};
+    if (config.deliveryTimeoutMs !== void 0)
+      options.deliveryTimeout = varint(BigInt(config.deliveryTimeoutMs));
+    if (config.subgroupDeliveryTimeoutMs !== void 0 && isRequestStreamDraft(draftVersion)) {
+      options.subgroupDeliveryTimeout = varint(BigInt(config.subgroupDeliveryTimeoutMs));
+    }
+    return options;
+  }
+  function buildSubscribeOptions(config, draftVersion) {
+    const timeouts = buildDeliveryTimeoutOptions(config, draftVersion);
+    const hasDeliveryTimeout = Object.keys(timeouts).length > 0;
     const hasSubscriberPriority = config.subscriberPriority !== void 0;
     const hasGroupOrder = config.groupOrder !== void 0;
     const hasFilter = config.subscriptionFilter !== void 0;
     if (!hasDeliveryTimeout && !hasSubscriberPriority && !hasGroupOrder && !hasFilter) {
       return void 0;
     }
-    const options = {};
-    if (hasDeliveryTimeout) {
-      options.deliveryTimeout = varint(BigInt(config.deliveryTimeoutMs));
-    }
+    const options = { ...timeouts };
     if (hasSubscriberPriority) {
       options.subscriberPriority = varint(BigInt(config.subscriberPriority));
     }
@@ -48051,6 +48127,9 @@ var PlayaPlayer = (() => {
       }
     }
     return options;
+  }
+  function withDefaultFilter(options, defaults) {
+    return { ...defaults, ...options ?? {} };
   }
 
   // ../player/dist/player-wiring.js
@@ -48251,7 +48330,10 @@ var PlayaPlayer = (() => {
       catalogManager: null,
       catalogRecovery: null,
       bootstrapFetch: null,
-      recoveryAttempted: false
+      recoveryAttempted: false,
+      recoveries: 0,
+      recoveredAtMs: null,
+      feedEndedAtMs: null
     };
   }
   function createLocSeekQuality(fromTrackName, toTrackName, reason, fromNamespace, toNamespace) {
@@ -49767,6 +49849,30 @@ var PlayaPlayer = (() => {
     /** TextEncoder for namespace/name byte encoding. */
     enc = new TextEncoder();
     constructor(config) {
+      try {
+        const search = typeof location !== "undefined" ? new URLSearchParams(location.search) : null;
+        if (search) {
+          const read = (key) => {
+            const raw = search.get(key);
+            if (raw === null || raw === "")
+              return void 0;
+            const value = Number(raw);
+            return Number.isSafeInteger(value) && value > 0 ? value : void 0;
+          };
+          const dto = read("dto"), sdto = read("sdto");
+          if (dto !== void 0)
+            config = { ...config, deliveryTimeoutMs: dto };
+          if (sdto !== void 0)
+            config = { ...config, subgroupDeliveryTimeoutMs: sdto };
+          console.info(`[LAB] delivery-timeouts: ${JSON.stringify({
+            dtoFlag: search.get("dto"),
+            sdtoFlag: search.get("sdto"),
+            deliveryTimeoutMs: config.deliveryTimeoutMs ?? null,
+            subgroupDeliveryTimeoutMs: config.subgroupDeliveryTimeoutMs ?? null
+          })}`);
+        }
+      } catch {
+      }
       validateConfig(config);
       const merged = {
         ...DEFAULT_PLAYER_CONFIG,
@@ -51485,10 +51591,11 @@ var PlayaPlayer = (() => {
         const fill = prefixStart !== void 0 && isDraft22(switchConn.draftVersion);
         let rangeOwner = null;
         const legacyJoin = prefixStart !== void 0 && (switchConn.draftVersion === 14 || switchConn.draftVersion === 16);
-        const subscribeOptions = explicitFilter ? buildSubscribeOptions(this.config) : startGroup !== void 0 ? {
+        const subscribeOptions = explicitFilter ? buildSubscribeOptions(this.config, switchConn.draftVersion) : startGroup !== void 0 ? {
+          ...buildDeliveryTimeoutOptions(this.config, switchConn.draftVersion),
           subscriptionFilter: legacyJoin ? { type: "LargestObject" } : { type: "AbsoluteStart", startGroup: varint(startGroup), startObject: varint(0n) },
           ...fill ? { fill: { subscriberPriority: targetPriority, filter: { type: "AbsoluteStart", startGroup, startObject: 0n }, groupOrder: "ascending" } } : {}
-        } : buildSubscribeOptions(this.config) ?? defaultMediaSubscriptionFilter(targetTrack.isLive === true);
+        } : withDefaultFilter(buildSubscribeOptions(this.config, switchConn.draftVersion), defaultMediaSubscriptionFilter(targetTrack.isLive === true));
         const register = (id) => {
           if (sw.newRequestId !== null)
             return;
@@ -53003,7 +53110,7 @@ var PlayaPlayer = (() => {
           }) : void 0,
           isLive: true
         });
-        const subscribeOptions = buildSubscribeOptions(this.config);
+        const subscribeOptions = buildSubscribeOptions(this.config, conn.draftVersion);
         const promises = [];
         promises.push(this.subscribeCatalog(conn));
         this._mediaSubsExpected = 0;
@@ -53024,7 +53131,7 @@ var PlayaPlayer = (() => {
             if (!intent)
               return;
             this._mediaSubsExpected++;
-            const knownTrackOptions = subscribeOptions ?? defaultMediaSubscriptionFilter(true);
+            const knownTrackOptions = withDefaultFilter(subscribeOptions, defaultMediaSubscriptionFilter(true));
             let registered = false;
             const registerKnownSub = (reqIdBigInt) => {
               if (registered)
@@ -55149,7 +55256,7 @@ var PlayaPlayer = (() => {
     async issuePreparedMedia(txn, required, catalog, assertLive, onClaim, continuing = false) {
       const prep = txn.prep;
       const conn = txn.conn;
-      const subscribeOptions = buildSubscribeOptions(this.config);
+      const subscribeOptions = buildSubscribeOptions(this.config, conn.draftVersion);
       const nsOf = (track) => trackNamespaceFields(track, this.config.namespace);
       const keyOf = (track) => identityKeyOf(nsOf(track), track.name);
       for (const { track } of required)
@@ -55185,7 +55292,7 @@ var PlayaPlayer = (() => {
           mediaType: "init"
         }) === null)
           throw new Error(`replacement init subscription "${name}" cancelled by beforeSubscribe`);
-        const options = initKey !== null ? { subscriptionFilter: { type: "AbsoluteStart", startGroup: varint(0n), startObject: varint(0n) } } : continuing && isLive && this.config.subscriptionFilter === void 0 ? { ...subscribeOptions, subscriptionFilter: { type: "LargestObject" } } : subscribeOptions ?? defaultMediaSubscriptionFilter(isLive);
+        const options = initKey !== null ? { subscriptionFilter: { type: "AbsoluteStart", startGroup: varint(0n), startObject: varint(0n) } } : continuing && isLive && this.config.subscriptionFilter === void 0 ? { ...subscribeOptions, subscriptionFilter: { type: "LargestObject" } } : withDefaultFilter(subscribeOptions, defaultMediaSubscriptionFilter(isLive));
         let allocated = null;
         const claim = (id) => {
           assertLive();
@@ -56984,7 +57091,8 @@ var PlayaPlayer = (() => {
      * second `catalog_received` and NO media churn (a removed-active-track
      * limitation documented in the plan). Any candidate terminal outcome —
      * including its own fallback ladder bottoming out — is FINAL: discard,
-     * degraded diagnostic, never a second candidate.
+     * degraded diagnostic, no retry of a failed candidate. Successful adoption
+     * permits later recovery within the catalog restart budget.
      */
     /** Dispatch a completed catalog terminal drain against the CURRENT catalog
      *  machinery: coordinator mode finalizes the deferred DONE (and retires the
@@ -57054,7 +57162,11 @@ var PlayaPlayer = (() => {
     beginCatalogRecovery(conn) {
       if (this._destroyed || this.isTerminalState() || this.connection !== conn)
         return;
-      if (this.catalogSlots.recoveryAttempted || this.catalogSlots.catalogRecovery !== null) {
+      const slots = this.catalogSlots;
+      if (slots.recoveredAtMs !== null && slots.feedEndedAtMs !== null && slots.feedEndedAtMs - slots.recoveredAtMs >= this.config.livenessHealthyResetMs)
+        slots.recoveries = 0;
+      slots.feedEndedAtMs = null;
+      if (slots.recoveryAttempted || slots.catalogRecovery !== null || slots.recoveries >= this.config.livenessMaxRestarts) {
         this.retireCatalogAliasRoute();
         this.emitError(createPlayerError("degraded", "catalog", PlayerErrorCode.CATALOG_DELTA_ERROR, "catalog feed ended (retriable) and recovery was already attempted \u2014 updates stopped"));
         return;
@@ -57299,7 +57411,8 @@ var PlayaPlayer = (() => {
         parkedBytes: 0,
         parkedEvents: /* @__PURE__ */ new Map(),
         readyState: null,
-        replaying: false
+        replaying: false,
+        endedAtMs: null
       };
       this.retireCatalogAliasRoute();
       void (async () => {
@@ -57694,6 +57807,8 @@ var PlayaPlayer = (() => {
         return;
       this.catalogSlots.catalogRecovery = null;
       this.catalogSlots.catalogBootstrapCoord?.abort();
+      if (this.catalogSlots.catalogRequestId !== null)
+        this.catalogSlots.catalogFillRequests.delete(this.catalogSlots.catalogRequestId);
       this.catalogSlots.catalogBootstrapCoord = recovery.coord;
       this.catalogSlots.catalogManager = recovery.manager;
       this.catalogSlots.catalogRequestId = recovery.reqId;
@@ -57703,7 +57818,12 @@ var PlayaPlayer = (() => {
       }
       if (recovery.fetch) {
         this.catalogSlots.bootstrapFetch = { conn: recovery.conn, reqId: recovery.fetch.reqId, attempt: recovery.fetch.attempt, gen: this.bootstrapGeneration };
-      }
+      } else
+        this.catalogSlots.bootstrapFetch = null;
+      this.catalogSlots.recoveryAttempted = false;
+      this.catalogSlots.recoveries++;
+      this.catalogSlots.recoveredAtMs = performance.now();
+      this.catalogSlots.feedEndedAtMs = recovery.endedAtMs;
       this.adoptUpdatedCatalog(state);
       this.emitter.emit("catalog_updated", { type: "catalog_updated", catalog: state });
     }
@@ -59907,13 +60027,15 @@ var PlayaPlayer = (() => {
       txn.prep?.rejectReady(err);
       txn.prep?.rejectCatalog(err);
     }
-    handleControlMessage(msg, conn) {
+    handleControlMessage(msg, conn, receivedAtMs) {
+      if (msg.type === "PUBLISH_DONE")
+        receivedAtMs ??= performance.now();
       if (msg.type === "SUBSCRIBE_OK" || msg.type === "FETCH_OK") {
         this.msfSource(conn).accept(BigInt(msg.requestId), msg.trackProperties ?? msg.trackExtensions ?? /* @__PURE__ */ new Map(), msg.type === "SUBSCRIBE_OK" ? BigInt(msg.trackAlias) : void 0);
       }
       if (msg.type === "PUBLISH_DONE") {
         const owner = this.slotsFor(conn);
-        if (owner?.catalogRequestId === BigInt(msg.requestId) && this.msfQueue(owner).defer(() => this.handleControlMessage(msg, conn)))
+        if (owner?.catalogRequestId === BigInt(msg.requestId) && this.msfQueue(owner).defer(() => this.handleControlMessage(msg, conn, receivedAtMs)))
           return;
       }
       if (this.seekRequestsFor(conn).some((owner) => owner.handleControl(msg)))
@@ -60188,6 +60310,7 @@ var PlayaPlayer = (() => {
           const r = slots?.catalogRecovery;
           if (!r || r.reqId !== reqId)
             return false;
+          r.endedAtMs ??= receivedAtMs;
           const reason = this.normalizePublishDoneStatus(statusCode, conn);
           if (reason === "going-away") {
             this.failCatalogRecovery("candidate session going away");
@@ -60197,6 +60320,8 @@ var PlayaPlayer = (() => {
           return true;
         },
         onCatalogPublishDone: (statusCode) => {
+          if (slots)
+            slots.feedEndedAtMs ??= receivedAtMs;
           const reason = this.normalizePublishDoneStatus(statusCode, conn);
           if (reason === "going-away") {
             if (this.connection) {
@@ -61333,7 +61458,7 @@ var PlayaPlayer = (() => {
       if (selected.video?.targetLatency !== void 0) {
         this._stats.setTargetLatency(selected.video.targetLatency);
       }
-      const subscribeOptions = buildSubscribeOptions(this.config);
+      const subscribeOptions = buildSubscribeOptions(this.config, conn.draftVersion);
       const videoPackaging = mediaTrackPackaging(selected.video?.packaging);
       const audioPackaging = mediaTrackPackaging(selected.audio?.packaging);
       this.createSelectedPipelines(selected);
@@ -61361,7 +61486,7 @@ var PlayaPlayer = (() => {
           ...subscribeOptions ?? {},
           subscriptionFilter: { type: "LargestObject" },
           ...warmFill ? { fill: CURRENT_GROUP_FILL } : {}
-        } : subscribeOptions ?? defaultMediaSubscriptionFilter(track?.isLive === true);
+        } : withDefaultFilter(subscribeOptions, defaultMediaSubscriptionFilter(track?.isLive === true));
         const connAtSubscribe = conn;
         let subRegistered = false;
         let warmOwner = null;
@@ -61560,7 +61685,7 @@ var PlayaPlayer = (() => {
           break;
         const nsBytes = trackNamespaceFields(evtTrack, this.config.namespace).map((field) => this.enc.encode(field));
         const nameBytes = this.enc.encode(evtTrack.name);
-        const eventTimelineOptions = subscribeOptions ?? { subscriptionFilter: { type: "LargestObject" } };
+        const eventTimelineOptions = withDefaultFilter(subscribeOptions, { subscriptionFilter: { type: "LargestObject" } });
         const reqIdBigInt = await this.subscribeAuxTrackOwned(nsBytes, nameBytes, eventTimelineOptions, {
           trackName: evtTrack.name,
           mediaType: "eventtimeline",
@@ -61574,7 +61699,7 @@ var PlayaPlayer = (() => {
           break;
         const nsBytes = trackNamespaceFields(evtTrack, this.config.namespace).map((field) => this.enc.encode(field));
         const nameBytes = this.enc.encode(evtTrack.name);
-        const eventOptions = subscribeOptions ?? { subscriptionFilter: { type: "LargestObject" } };
+        const eventOptions = withDefaultFilter(subscribeOptions, { subscriptionFilter: { type: "LargestObject" } });
         const reqIdBigInt = await this.subscribeAuxTrackOwned(nsBytes, nameBytes, eventOptions, {
           trackName: evtTrack.name,
           mediaType: "eventtimeline",
@@ -61709,7 +61834,7 @@ var PlayaPlayer = (() => {
       const nameBytes = this.enc.encode(timelineTrack.name);
       const timelineFill = isDraft22(timelineConnection.draftVersion);
       const timelineOptions = {
-        ...buildSubscribeOptions(this.config),
+        ...buildSubscribeOptions(this.config, timelineConnection.draftVersion),
         subscriptionFilter: { type: "LargestObject" },
         ...timelineFill ? { fill: CURRENT_GROUP_FILL } : {}
       };
@@ -62985,12 +63110,19 @@ var PlayaPlayer = (() => {
       };
       if (restart?.announced)
         restart.requestId = -1n;
-      const pending = resubConn.subscribe(nsBytes, nameBytes, {
-        ...filter ?? {},
-        ...this.subscriberPriorityFor(mediaType),
-        ...this.mediaTerminalOptions(resubConn),
-        onRequestId: (id) => registerResub(BigInt(id))
-      }).then((reqId) => {
+      const pending = resubConn.subscribe(
+        nsBytes,
+        nameBytes,
+        // A recovery rejoins with the default filter but keeps the configured
+        // delivery timeouts, so a liveness restart doesn't drop them.
+        {
+          ...filter ?? {},
+          ...buildDeliveryTimeoutOptions(this.config, resubConn.draftVersion),
+          ...this.subscriberPriorityFor(mediaType),
+          ...this.mediaTerminalOptions(resubConn),
+          onRequestId: (id) => registerResub(BigInt(id))
+        }
+      ).then((reqId) => {
         const reqIdBigInt = BigInt(reqId);
         if (!live())
           return;
@@ -67658,39 +67790,30 @@ var PlayaPlayer = (() => {
       return {
         start: traf.start,
         end: traf.end,
-        tfhd: tfhd ? locate(tfhd, (cursor) => cursor.end - cursor.pos < 8 ? { flags: 0, defaults: {} } : readTfhdHeader(cursor)) : void 0,
+        tfhd: tfhd ? locate(tfhd, readTfhd) : void 0,
         tfdt: tfdt ? locate(tfdt, readTfdtChecked) : void 0,
         truns: seekIsoBoxes(traf, ["trun"]).map((trun) => locate(trun, readTrunBox))
       };
     });
   }
-  function readFourCc2(cursor) {
-    const code = readUint32(cursor);
-    return String.fromCharCode(code >>> 24, code >>> 16 & 255, code >>> 8 & 255, code & 255);
+  function fieldsOrNull(box, reader) {
+    if (!box)
+      return null;
+    try {
+      return reader(box);
+    } catch (error) {
+      rethrowUnlessRangeError(error);
+      return null;
+    }
   }
   function trakHandlerType(trak) {
-    const hdlr = seekIsoBox(trak, ["mdia", "hdlr"]);
-    if (!hdlr || hdlr.end - hdlr.pos < 12)
-      return null;
-    hdlr.pos += 8;
-    return readFourCc2(hdlr);
+    return fieldsOrNull(seekIsoBox(trak, ["mdia", "hdlr"]), readHdlr)?.handlerType ?? null;
   }
   function trakTrackId(trak) {
-    const tkhd = seekIsoBox(trak, ["tkhd"]);
-    if (!tkhd || tkhd.pos === tkhd.end)
-      return null;
-    const version = readUint82(tkhd);
-    const fields = 3 + (version === 1 ? 16 : 8);
-    if (tkhd.end - tkhd.pos < fields + 4)
-      return null;
-    tkhd.pos += fields;
-    return readUint32(tkhd);
+    return fieldsOrNull(seekIsoBox(trak, ["tkhd"]), readTkhd)?.trackId ?? null;
   }
   function trexTrackId(trex) {
-    if (trex.end - trex.pos < 8)
-      return null;
-    trex.pos += 4;
-    return readUint32(trex);
+    return fieldsOrNull(trex, readTrex)?.trackId ?? null;
   }
   function filterInitSegment(initData, keepHandler) {
     const moov = seekIsoBox(cursorOver(initData), ["moov"]);
@@ -67944,7 +68067,7 @@ var PlayaPlayer = (() => {
         continue;
       }
       const bmd = traf.tfdt.box.baseMediaDecodeTime;
-      const tfhdDefault = traf.tfhd?.box.defaults.defaultSampleDuration;
+      const tfhdDefault = traf.tfhd?.box.defaultSampleDuration;
       const trexDefault = trex?.defaultSampleDuration;
       let totalDuration2 = 0n;
       let totalSamples = 0;
@@ -68067,35 +68190,6 @@ var PlayaPlayer = (() => {
     }
     return null;
   }
-  function readTfhdHeader(tfhd) {
-    readUint82(tfhd);
-    const flags = readUint24(tfhd);
-    const defaults = {};
-    if (tfhd.end - tfhd.pos < 4)
-      return { flags, defaults };
-    tfhd.pos += 4;
-    if (flags & TFHD_FLAG_BASE_DATA_OFFSET)
-      tfhd.pos += 8;
-    if (flags & TFHD_FLAG_SAMPLE_DESCRIPTION_INDEX)
-      tfhd.pos += 4;
-    const fits = () => tfhd.end - tfhd.pos >= 4;
-    if (flags & TFHD_FLAG_DEFAULT_SAMPLE_DURATION) {
-      if (!fits())
-        return { flags, defaults };
-      defaults.defaultSampleDuration = readUint32(tfhd);
-    }
-    if (flags & TFHD_FLAG_DEFAULT_SAMPLE_SIZE) {
-      if (!fits())
-        return { flags, defaults };
-      defaults.defaultSampleSize = readUint32(tfhd);
-    }
-    if (flags & TFHD_FLAG_DEFAULT_SAMPLE_FLAGS) {
-      if (!fits())
-        return { flags, defaults };
-      defaults.defaultSampleFlags = readUint32(tfhd);
-    }
-    return { flags, defaults };
-  }
   function resolveTrunSamples2(trun, tfhd, trex) {
     const resolved = resolveTrunSamples(trun, tfhd, trex);
     const out = [];
@@ -68180,7 +68274,7 @@ var PlayaPlayer = (() => {
         trafOffset: traf.start,
         trafSize: traf.end - traf.start,
         trafHeader: traf.pos - traf.start,
-        tfhd: readTfhdHeader(tfhdBox),
+        tfhd: readTfhd(tfhdBox),
         trun: readTrunGuarded(trunBox),
         trunOffset,
         trunSize: trunEnd - trunOffset
@@ -68204,7 +68298,7 @@ var PlayaPlayer = (() => {
       return null;
     if ((traf.tfhd.flags & TFHD_FLAG_BASE_DATA_OFFSET) !== 0)
       return null;
-    const samples = resolveTrunSamples2(traf.trun, traf.tfhd.defaults, trex);
+    const samples = resolveTrunSamples2(traf.trun, traf.tfhd, trex);
     let totalSampleBytes = 0;
     for (const s of samples)
       totalSampleBytes += s.size;
@@ -71488,6 +71582,12 @@ var PlayaPlayer = (() => {
     hasPendingNativeWork() {
       return this.videoQueue.length > 0 || this.audioQueue.length > 0 || this.inFlightOp.video !== null || this.inFlightOp.audio !== null || this.videoBuffer?.updating === true || this.audioBuffer?.updating === true || this.changingType.video || this.changingType.audio;
     }
+    // Only the exact position reported by the jump permits another hole check.
+    // A nearby user seek can change currentTime before its seeking event arrives.
+    isPendingGapSeek() {
+      const landing = this.gapLanding;
+      return landing !== null && !landing.spent && this.video.seeking && (this.seekResource === null || this.seekResource.released) && this.video.currentTime === landing.reported;
+    }
     /**
      * Pending work that holds gap recovery. Once a stall is detected, a queue
      * whose head is only waiting in the append-gap wait for an older group's
@@ -71557,7 +71657,7 @@ var PlayaPlayer = (() => {
       if (this.destroyed || !this.playTriggered || this.gapJumpMs <= 0)
         return;
       const v = this.video;
-      if (v.paused || v.seeking || v.error !== null || !this.playbackIntent) {
+      if (v.paused || v.seeking && !this.isPendingGapSeek() || v.error !== null || !this.playbackIntent) {
         this.disarmGap();
         return;
       }
@@ -71567,7 +71667,7 @@ var PlayaPlayer = (() => {
       if (this.switchRecovery?.state === "armed" && ct > this.switchRecovery.boundStart)
         this.switchRecovery = null;
       const quality = this.getVideoPlaybackQuality();
-      if (this.destroyed || generation !== this.bufferGen || !this.playTriggered || !this.playbackIntent || v.paused || v.seeking)
+      if (this.destroyed || generation !== this.bufferGen || !this.playTriggered || !this.playbackIntent || v.paused || v.seeking && !this.isPendingGapSeek())
         return;
       const qualityMoved = quality !== null && this.gapLastQuality !== null && (quality.totalVideoFrames !== this.gapLastQuality.totalVideoFrames || quality.droppedVideoFrames !== this.gapLastQuality.droppedVideoFrames);
       this.gapLastQuality = quality;
@@ -71613,13 +71713,13 @@ var PlayaPlayer = (() => {
             }
             return null;
           };
-          const bracket = (ranges, edge, landing2) => {
+          const bracket = (ranges, edge, landing3) => {
             for (let i = 0; i + 1 < ranges.length; i++) {
               const begin = ranges.start(i), end = ranges.end(i);
               const start = ranges.start(i + 1), tail = ranges.end(i + 1);
               if (![begin, end, start, tail].every(Number.isFinite) || begin >= end || start >= tail)
                 return null;
-              if (begin <= edge && edge <= end && start <= landing2 && landing2 < tail)
+              if (begin <= edge && edge <= end && start <= landing3 && landing3 < tail)
                 return { begin, end, start, tail };
             }
             return null;
@@ -71627,12 +71727,12 @@ var PlayaPlayer = (() => {
           const combined = adjacent(v.buffered);
           if (!combined || !Number.isFinite(ct) || ct - combined.end >= _MseMediaSource.GAP_EDGE_WINDOW_SEC || combined.start - combined.end <= tol)
             return null;
-          const landing = combined.start + Math.min(0.01, (combined.tail - combined.start) / 2);
+          const landing2 = combined.start + Math.min(0.01, (combined.tail - combined.start) / 2);
           const duration2 = v.duration;
-          if (!Number.isFinite(landing) || landing <= combined.start || landing >= combined.tail || !(duration2 === Infinity || Number.isFinite(duration2) && landing < duration2))
+          if (!Number.isFinite(landing2) || landing2 <= combined.start || landing2 >= combined.tail || !(duration2 === Infinity || Number.isFinite(duration2) && landing2 < duration2))
             return null;
-          const vr = bracket(videoBuffer.buffered, combined.end, landing), ar = bracket(audioBuffer.buffered, combined.end, landing);
-          if (!vr || !ar || [vr, ar].some((r) => r.begin > combined.end || r.end < combined.end || r.start >= landing || r.tail <= landing) || Math.abs(Math.max(vr.start, ar.start) - combined.start) > tol || Math.abs(Math.min(vr.tail, ar.tail) - combined.tail) > tol)
+          const vr = bracket(videoBuffer.buffered, combined.end, landing2), ar = bracket(audioBuffer.buffered, combined.end, landing2);
+          if (!vr || !ar || [vr, ar].some((r) => r.begin > combined.end || r.end < combined.end || r.start >= landing2 || r.tail <= landing2) || Math.abs(Math.max(vr.start, ar.start) - combined.start) > tol || Math.abs(Math.min(vr.tail, ar.tail) - combined.tail) > tol)
             return null;
           return combined;
         } catch {
@@ -71656,9 +71756,9 @@ var PlayaPlayer = (() => {
             const end = ranges.end(i), start = ranges.start(i + 1);
             if (ct < end || ct >= start || start - end <= tol)
               continue;
-            const landing = start + Math.min(0.01, (ranges.end(i + 1) - start) / 2);
+            const landing2 = start + Math.min(0.01, (ranges.end(i + 1) - start) / 2);
             const audio = this.audioBuffer?.buffered;
-            const audioCovered = !audio || Array.from({ length: audio.length }, (_, j) => j).some((j) => audio.start(j) <= ct && audio.end(j) >= landing);
+            const audioCovered = !audio || Array.from({ length: audio.length }, (_, j) => j).some((j) => audio.start(j) <= ct && audio.end(j) >= landing2);
             if (audioCovered) {
               curEnd = end;
               nextStart = start;
@@ -71690,8 +71790,8 @@ var PlayaPlayer = (() => {
             }
             if (!behind || end - start < _MseMediaSource.GAP_EDGE_WINDOW_SEC)
               continue;
-            const duration2 = v.duration, landing = start + 0.01;
-            if (!(duration2 === Infinity || Number.isFinite(duration2) && landing < duration2))
+            const duration2 = v.duration, landing2 = start + 0.01;
+            if (!(duration2 === Infinity || Number.isFinite(duration2) && landing2 < duration2))
               return null;
             const edge = i === ranges.length - 1;
             if (this.buffersPlayFrom(start, edge ? _MseMediaSource.GAP_EDGE_WINDOW_SEC : _MseMediaSource.STRANDED_LANDING_MIN_SEC)) {
@@ -71777,13 +71877,13 @@ var PlayaPlayer = (() => {
             return floor === void 0 ? !replaced : group.groupId <= floor;
           });
         });
-        const landing = nextStart + Math.min(0.01, ((nextEnd ?? nextStart) - nextStart) / 2);
-        const covered = [this.videoBuffer, ...this.audioBuffer ? [this.audioBuffer] : []].every((buffer) => this.nativeRanges(buffer)?.some(([start, end]) => start <= landing && landing < end));
+        const landing2 = nextStart + Math.min(0.01, ((nextEnd ?? nextStart) - nextStart) / 2);
+        const covered = [this.videoBuffer, ...this.audioBuffer ? [this.audioBuffer] : []].every((buffer) => this.nativeRanges(buffer)?.some(([start, end]) => start <= landing2 && landing2 < end));
         if (receiving || !covered || this.switchRecovery && !crossed || this.gapRecoveryHeldByNativeWork() || this.destroyed || generation !== this.bufferGen || this.gapCandidate !== c || !this.playbackIntent || v.paused || v.seeking || v.error !== null || this.seekResource && !this.seekResource.released) {
           this.labLog("gap-recovery-held", () => JSON.stringify({
             receiving,
             covered,
-            landing,
+            landing: landing2,
             sw: this.switchRecovery !== null,
             crossed,
             pending: this.hasPendingNativeWork(),
@@ -71852,6 +71952,16 @@ var PlayaPlayer = (() => {
           return;
         }
       }
+      if (!crossed) {
+        const pendingWork = this.hasPendingNativeWork();
+        if (this.destroyed || generation !== this.bufferGen || !this.playTriggered || !this.playbackIntent || this.gapCandidate !== c || v.paused || v.error !== null || v.currentTime !== ct || v.seeking && !this.isPendingGapSeek()) {
+          if (this.gapCandidate === c)
+            this.disarmGap();
+          return;
+        }
+        if (pendingWork)
+          return;
+      }
       if (wide)
         this.switchRecovery = null;
       this.gapCandidate = null;
@@ -71859,10 +71969,20 @@ var PlayaPlayer = (() => {
       this.gapLastQuality = null;
       this.lastGapJumpAtMs = nowMs;
       this.cancelStallEpisode();
+      this.gapStallFromLanding = false;
       this.gapStallEpisode = true;
       this.gapEpisodeTicks = 0;
-      this.gapLanding = { to, jumpedAtMs: nowMs, waitingAtMs: null, spent: false };
+      const landing = {
+        to,
+        jumpedAtMs: nowMs,
+        waitingAtMs: null,
+        spent: false,
+        reported: Number.NaN,
+        awaitingSeeking: true
+      };
+      this.gapLanding = landing;
       v.currentTime = to;
+      landing.reported = v.currentTime;
       this.noteSelfSeek();
       try {
         this.onStall?.(stallDur, "media-gap");
@@ -72387,6 +72507,13 @@ var PlayaPlayer = (() => {
       this.resumeEdge = null;
       if (this.wedgeSeekTarget !== null && Math.abs(this.video.currentTime - this.wedgeSeekTarget) <= _MseMediaSource.GAP_MOVE_TOLERANCE_SEC)
         return;
+      const landing = this.gapLanding;
+      if (landing !== null) {
+        if (landing.awaitingSeeking)
+          landing.awaitingSeeking = false;
+        else if (this.video.currentTime !== landing.reported)
+          this.retireGapLanding();
+      }
       this.revokeSwitchRecovery();
       this.handleWatchdogSeeked();
       this.wedgeLastTime = null;
