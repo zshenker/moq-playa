@@ -166,7 +166,7 @@ import { LocRateOutput } from './loc-rate-output.js';
 import { StatsAccumulator } from './stats.js';
 import type { PlayerStats, TTFFBreakdown, VideoEncodeObservation, VideoPresentationObservation } from './stats.js';
 import type { CmafAssemblerLike, CmafSourceReceipt } from './interfaces.js';
-import { buildConnectUrl, buildSetupOptions, buildSubscribeOptions, invalidGoawayUriReason } from './player-connect.js';
+import { buildConnectUrl, buildDeliveryTimeoutOptions, buildSetupOptions, buildSubscribeOptions, invalidGoawayUriReason, withDefaultFilter } from './player-connect.js';
 import { computePlaybackDelayUs,
   createPipelines,
   configurePipelines,
@@ -723,8 +723,8 @@ interface CatalogSlots {
    * Staged recovery after a post-ready retriable PUBLISH_DONE: a CANDIDATE
    * coordinator + manager re-acquire the catalog on a fresh subscription while
    * the ACTIVE catalog stays ready and untouched. Adopted atomically at
-   * candidate readiness; discarded wholesale on failure; one attempt per
-   * bootstrap generation (no recursion). Ownership is transaction-local: the
+   * candidate readiness; discarded wholesale on failure. Successful adoptions
+   * re-arm recovery within the restart budget. Ownership is transaction-local: the
    * active `catalogRequestId`/`catalogTrackAlias` are not touched pre-adoption.
    */
   catalogRecovery: {
@@ -743,6 +743,7 @@ interface CatalogSlots {
     parked: Array<{ streamId: bigint; obj: MoqtObject }>;
     parkedBytes: number;
     parkedEvents: Map<bigint, DataStreamTerminal>;
+    endedAtMs: number | null;
     /** Candidate readiness held until the alias is BOUND: the joining fetch
      *  can legally complete on a Pending subscription, and adopting before
      *  SUBSCRIBE_OK would discard the transaction-local parked traffic. */
@@ -755,6 +756,9 @@ interface CatalogSlots {
   /** The coordinator's CURRENT fetch: connection-scoped ownership. */
   bootstrapFetch: { conn: MoqtConnection; reqId: bigint; attempt: number; gen: number } | null;
   recoveryAttempted: boolean;
+  recoveries: number;
+  recoveredAtMs: number | null;
+  feedEndedAtMs: number | null;
 }
 
 /** A holder for a fresh retrieval, every slot at its initial value. */
@@ -774,6 +778,9 @@ function createCatalogSlots(): CatalogSlots {
     catalogRecovery: null,
     bootstrapFetch: null,
     recoveryAttempted: false,
+    recoveries: 0,
+    recoveredAtMs: null,
+    feedEndedAtMs: null,
   };
 }
 
@@ -4237,11 +4244,13 @@ export class MoqtPlayer {
       // rejects live Objects below that floor when the publisher is behind it.
       const legacyJoin = prefixStart !== undefined
         && (switchConn.draftVersion === 14 || switchConn.draftVersion === 16);
-      const subscribeOptions = explicitFilter ? buildSubscribeOptions(this.config) : startGroup !== undefined
-        ? { subscriptionFilter: legacyJoin ? { type: 'LargestObject' as const }
+      // A switch that sets its own start still carries the configured delivery timeouts.
+      const subscribeOptions = explicitFilter ? buildSubscribeOptions(this.config, switchConn.draftVersion) : startGroup !== undefined
+        ? { ...buildDeliveryTimeoutOptions(this.config, switchConn.draftVersion),
+          subscriptionFilter: legacyJoin ? { type: 'LargestObject' as const }
           : { type: 'AbsoluteStart' as const, startGroup: varint(startGroup), startObject: varint(0n) },
           ...(fill ? { fill: { subscriberPriority: targetPriority, filter: { type: 'AbsoluteStart' as const, startGroup, startObject: 0n }, groupOrder: 'ascending' as const } } : {}) }
-        : (buildSubscribeOptions(this.config) ?? defaultMediaSubscriptionFilter(targetTrack.isLive === true));
+        : withDefaultFilter(buildSubscribeOptions(this.config, switchConn.draftVersion), defaultMediaSubscriptionFilter(targetTrack.isLive === true));
       const register = (id: bigint): void => {
         if (sw.newRequestId !== null) return;
         if (!this.switchIsCurrent(sw) || !this.subscriptionManager) throw new Error('Video switch retired before emission');
@@ -5851,7 +5860,7 @@ export class MoqtPlayer {
       });
 
       // Subscribe to catalog + pre-known media tracks in parallel
-      const subscribeOptions = buildSubscribeOptions(this.config);
+      const subscribeOptions = buildSubscribeOptions(this.config, conn.draftVersion);
       const promises: Promise<void>[] = [];
 
       promises.push(this.subscribeCatalog(conn));
@@ -5873,7 +5882,7 @@ export class MoqtPlayer {
           });
           if (!intent) return;
           this._mediaSubsExpected++;
-          const knownTrackOptions = subscribeOptions ?? defaultMediaSubscriptionFilter(true);
+          const knownTrackOptions = withDefaultFilter(subscribeOptions, defaultMediaSubscriptionFilter(true));
           // Pre-send ownership (§9.10): register inside onRequestId so a
           // zero-latency SUBSCRIBE_OK can never beat the registration; adapters
           // that don't invoke the callback fall back to post-await.
@@ -8022,7 +8031,7 @@ export class MoqtPlayer {
     assertLive: () => void, onClaim?: (id: bigint) => void, continuing = false): Promise<void> {
     const prep = txn.prep!;
     const conn = txn.conn;
-    const subscribeOptions = buildSubscribeOptions(this.config);
+    const subscribeOptions = buildSubscribeOptions(this.config, conn.draftVersion);
     // The candidate addresses each track by the identity the CATALOG gives
     // it, exactly as startup does — a request computed once from config would
     // send one namespace while the hook, the credentials and the selection
@@ -8082,7 +8091,7 @@ export class MoqtPlayer {
         // other subscribe options are configured; an explicit filter still wins.
         : continuing && isLive && this.config.subscriptionFilter === undefined
           ? { ...subscribeOptions, subscriptionFilter: { type: 'LargestObject' as const } }
-          : (subscribeOptions ?? defaultMediaSubscriptionFilter(isLive));
+          : withDefaultFilter(subscribeOptions, defaultMediaSubscriptionFilter(isLive));
       let allocated: bigint | null = null;
       const claim = (id: bigint): void => {
         assertLive();
@@ -10108,7 +10117,8 @@ export class MoqtPlayer {
    * second `catalog_received` and NO media churn (a removed-active-track
    * limitation documented in the plan). Any candidate terminal outcome —
    * including its own fallback ladder bottoming out — is FINAL: discard,
-   * degraded diagnostic, never a second candidate.
+   * degraded diagnostic, no retry of a failed candidate. Successful adoption
+   * permits later recovery within the catalog restart budget.
    */
 
   /** Dispatch a completed catalog terminal drain against the CURRENT catalog
@@ -10189,8 +10199,13 @@ export class MoqtPlayer {
 
   private beginCatalogRecovery(conn: MoqtConnection): void {
     if (this._destroyed || this.isTerminalState() || this.connection !== conn) return;
-    if (this.catalogSlots.recoveryAttempted || this.catalogSlots.catalogRecovery !== null) {
-      // Recovery declined: the feed is over for good — retire the route so a
+    const slots = this.catalogSlots;
+    // Only live uptime earns a fresh budget; payload preparation and drain do not.
+    if (slots.recoveredAtMs !== null && slots.feedEndedAtMs !== null
+        && slots.feedEndedAtMs - slots.recoveredAtMs >= this.config.livenessHealthyResetMs!) slots.recoveries = 0;
+    slots.feedEndedAtMs = null;
+    if (slots.recoveryAttempted || slots.catalogRecovery !== null || slots.recoveries >= this.config.livenessMaxRestarts!) {
+      // Recovery in flight, failed, or exhausted: retire the route so a
       // late post-drain object cannot keep mutating the frozen catalog.
       this.retireCatalogAliasRoute();
       this.emitError(createPlayerError(
@@ -10406,8 +10421,7 @@ export class MoqtPlayer {
       requestStagedRecovery: () => {
         if (ownedAsCandidate()) { failCandidate('candidate feed ended again'); return; }
         if (!ownedAsMain()) return;
-        // The ADOPTED catalog's feed ended retriably again — one recovery per
-        // generation: this reports degraded (documented limit, no recursion).
+        // An adopted feed may recover again within its own restart budget.
         this.beginCatalogRecovery(conn);
       },
       log: (msg, ...args) => this.log.debug(msg, ...args),
@@ -10425,7 +10439,7 @@ export class MoqtPlayer {
       fetchStreams: new Map(),
       retiredAlias: this.catalogSlots.catalogTrackAlias,
       parked: [], parkedBytes: 0, parkedEvents: new Map(),
-      readyState: null, replaying: false,
+      readyState: null, replaying: false, endedAtMs: null,
     };
     // RETIRE the old catalog alias route: its subscription is dead (retriable
     // DONE + completed drain), so nothing may mutate the preserved active
@@ -10827,6 +10841,7 @@ export class MoqtPlayer {
     this.catalogSlots.catalogRecovery = null;
     // Retire the OLD catalog machinery (its subscription already ended).
     this.catalogSlots.catalogBootstrapCoord?.abort();
+    if (this.catalogSlots.catalogRequestId !== null) this.catalogSlots.catalogFillRequests.delete(this.catalogSlots.catalogRequestId);
     this.catalogSlots.catalogBootstrapCoord = recovery.coord;
     this.catalogSlots.catalogManager = recovery.manager;
     this.catalogSlots.catalogRequestId = recovery.reqId;
@@ -10840,7 +10855,11 @@ export class MoqtPlayer {
     }
     if (recovery.fetch) {
       this.catalogSlots.bootstrapFetch = { conn: recovery.conn, reqId: recovery.fetch.reqId, attempt: recovery.fetch.attempt, gen: this.bootstrapGeneration };
-    }
+    } else this.catalogSlots.bootstrapFetch = null;
+    this.catalogSlots.recoveryAttempted = false;
+    this.catalogSlots.recoveries++;
+    this.catalogSlots.recoveredAtMs = performance.now();
+    this.catalogSlots.feedEndedAtMs = recovery.endedAtMs;
     // Adoption is an ordinary catalog update: no second catalog_received, no
     // second ready event. Draft-02 declaration changes reselect below; a
     // removal without a replacement retains the existing legacy behavior.
@@ -13485,14 +13504,16 @@ export class MoqtPlayer {
     txn.prep?.rejectCatalog(err);
   }
 
-  private handleControlMessage(msg: ControlMessage, conn: MoqtConnection): void {
+  private handleControlMessage(msg: ControlMessage, conn: MoqtConnection, receivedAtMs?: number): void {
+    // Preserve terminal receipt time across asynchronous payload preparation.
+    if (msg.type === 'PUBLISH_DONE') receivedAtMs ??= performance.now();
     if (msg.type === 'SUBSCRIBE_OK' || msg.type === 'FETCH_OK') {
       this.msfSource(conn).accept(BigInt(msg.requestId), msg.trackProperties ?? msg.trackExtensions ?? new Map(),
         msg.type === 'SUBSCRIBE_OK' ? BigInt(msg.trackAlias) : undefined);
     }
     if (msg.type === 'PUBLISH_DONE') {
       const owner = this.slotsFor(conn);
-      if (owner?.catalogRequestId === BigInt(msg.requestId) && this.msfQueue(owner).defer(() => this.handleControlMessage(msg, conn))) return;
+      if (owner?.catalogRequestId === BigInt(msg.requestId) && this.msfQueue(owner).defer(() => this.handleControlMessage(msg, conn, receivedAtMs))) return;
     }
     if (this.seekRequestsFor(conn).some(owner => owner.handleControl(msg))) return;
     if (this.handleSeekBridgeControl(msg, conn)) return;
@@ -13787,6 +13808,7 @@ export class MoqtPlayer {
       onRecoveryCatalogPublishDone: (reqId, statusCode) => {
         const r = slots?.catalogRecovery;
         if (!r || r.reqId !== reqId) return false;
+        r.endedAtMs ??= receivedAtMs!;
         const reason = this.normalizePublishDoneStatus(statusCode, conn);
         if (reason === 'going-away') {
           // The CANDIDATE's session is going away: it must not remain
@@ -13799,6 +13821,7 @@ export class MoqtPlayer {
         return true;
       },
       onCatalogPublishDone: (statusCode) => {
+        if (slots) slots.feedEndedAtMs ??= receivedAtMs!;
         const reason = this.normalizePublishDoneStatus(statusCode, conn);
         if (reason === 'going-away') {
           // GOAWAY semantics: quarantine THIS connection's catalog delivery
@@ -15171,7 +15194,7 @@ export class MoqtPlayer {
     }
 
     // §9.2.2: Build subscription options from config
-    const subscribeOptions = buildSubscribeOptions(this.config);
+    const subscribeOptions = buildSubscribeOptions(this.config, conn.draftVersion);
 
     // ── Create pipelines from SELECTED track info ─────────────────
     // Use the quality controller's selected tracks (not the first
@@ -15228,7 +15251,7 @@ export class MoqtPlayer {
           subscriptionFilter: { type: 'LargestObject' as const },
           ...(warmFill ? { fill: CURRENT_GROUP_FILL } : {}),
         }
-        : (subscribeOptions ?? defaultMediaSubscriptionFilter(track?.isLive === true));
+        : withDefaultFilter(subscribeOptions, defaultMediaSubscriptionFilter(track?.isLive === true));
       // Pre-send ownership (§9.10): register inside onRequestId — a
       // zero-latency SUBSCRIBE_OK must find the pending entry already in place. Adapters
       // that don't invoke the callback fall back to post-await registration.
@@ -15450,7 +15473,7 @@ export class MoqtPlayer {
       const nameBytes = this.enc.encode(evtTrack.name);
       // Eventtimeline objects are typically small JSON payloads; LargestObject
       // ensures we get recent events without waiting for the next group start.
-      const eventTimelineOptions = subscribeOptions ?? { subscriptionFilter: { type: 'LargestObject' as const } };
+      const eventTimelineOptions = withDefaultFilter(subscribeOptions, { subscriptionFilter: { type: 'LargestObject' as const } });
       const reqIdBigInt = await this.subscribeAuxTrackOwned(nsBytes, nameBytes, eventTimelineOptions, {
         trackName: evtTrack.name, mediaType: 'eventtimeline', packaging: 'eventtimeline',
       });
@@ -15473,7 +15496,7 @@ export class MoqtPlayer {
       if (!live()) break;
       const nsBytes = trackNamespaceFields(evtTrack, this.config.namespace).map(field => this.enc.encode(field));
       const nameBytes = this.enc.encode(evtTrack.name);
-      const eventOptions = subscribeOptions ?? { subscriptionFilter: { type: 'LargestObject' as const } };
+      const eventOptions = withDefaultFilter(subscribeOptions, { subscriptionFilter: { type: 'LargestObject' as const } });
       const reqIdBigInt = await this.subscribeAuxTrackOwned(nsBytes, nameBytes, eventOptions, {
         trackName: evtTrack.name, mediaType: 'eventtimeline', packaging: 'locmaf',
       });
@@ -15596,7 +15619,7 @@ export class MoqtPlayer {
     // §9.10 + pre-send ownership: registration (incl. pendingMediaSubs for
     // the SUBSCRIBE_OK alias remap) happens inside onRequestId.
     const timelineFill = isDraft22(timelineConnection.draftVersion);
-    const timelineOptions = { ...buildSubscribeOptions(this.config), subscriptionFilter: { type: 'LargestObject' as const },
+    const timelineOptions = { ...buildSubscribeOptions(this.config, timelineConnection.draftVersion), subscriptionFilter: { type: 'LargestObject' as const },
       ...(timelineFill ? { fill: CURRENT_GROUP_FILL } : {}) };
     const reqIdBigInt = await this.subscribeAuxTrackOwned(nsBytes, nameBytes, timelineOptions, {
       trackName: timelineTrack.name, mediaType: 'mediatimeline', packaging: 'mediatimeline',
@@ -16863,7 +16886,10 @@ export class MoqtPlayer {
     // makes the event's contract true — the replacement has really started.
     if (restart?.announced) restart.requestId = -1n; // No replacement owns an arrival until allocation.
     const pending = resubConn.subscribe(nsBytes, nameBytes,
-      { ...(filter ?? {}), ...this.subscriberPriorityFor(mediaType), ...this.mediaTerminalOptions(resubConn),
+      // A recovery rejoins with the default filter but keeps the configured
+      // delivery timeouts, so a liveness restart doesn't drop them.
+      { ...(filter ?? {}), ...buildDeliveryTimeoutOptions(this.config, resubConn.draftVersion),
+        ...this.subscriberPriorityFor(mediaType), ...this.mediaTerminalOptions(resubConn),
         onRequestId: (id: bigint) => registerResub(BigInt(id)) } as never,
     ).then((reqId) => {
       const reqIdBigInt = BigInt(reqId);
