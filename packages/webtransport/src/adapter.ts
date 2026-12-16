@@ -2173,6 +2173,13 @@ export class MoqtConnection {
     name: Uint8Array,
     options?: SubscribeOptions & RequestOwnershipOptions & TerminalDeliveryOptions,
   ): Promise<bigint> {
+    // LAB ONLY: the delivery timeouts each SUBSCRIBE requests.
+    try {
+      console.info(`[LAB] subscribe-timeouts: ${JSON.stringify({ track: new TextDecoder().decode(name),
+        filter: options?.subscriptionFilter?.type ?? null,
+        dto: options?.deliveryTimeout === undefined ? null : String(options.deliveryTimeout),
+        sdto: options?.subgroupDeliveryTimeout === undefined ? null : String(options.subgroupDeliveryTimeout) })}`);
+    } catch { /* lab log */ }
     // Terminal-delivery validation runs BEFORE any allocation or emission:
     // silently ignoring a dangling onDrained would hide bugs.
     if (options?.terminalDelivery !== undefined && options.terminalDelivery !== 'drain' && options.terminalDelivery !== 'discard') {

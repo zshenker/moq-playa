@@ -2512,6 +2512,24 @@ export class MoqtPlayer {
   private readonly enc = new TextEncoder();
 
   constructor(config: MoqtPlayerConfig) {
+    // LAB ONLY: page URL flags dto / sdto set deliveryTimeoutMs / subgroupDeliveryTimeoutMs
+    // (milliseconds). Absent leaves the option as the page configured it.
+    try {
+      const search = typeof location !== 'undefined' ? new URLSearchParams(location.search) : null;
+      if (search) {
+        const read = (key: string): number | undefined => {
+          const raw = search.get(key);
+          if (raw === null || raw === '') return undefined;
+          const value = Number(raw);
+          return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+        };
+        const dto = read('dto'), sdto = read('sdto');
+        if (dto !== undefined) config = { ...config, deliveryTimeoutMs: dto };
+        if (sdto !== undefined) config = { ...config, subgroupDeliveryTimeoutMs: sdto };
+        console.info(`[LAB] delivery-timeouts: ${JSON.stringify({ dtoFlag: search.get('dto'), sdtoFlag: search.get('sdto'),
+          deliveryTimeoutMs: config.deliveryTimeoutMs ?? null, subgroupDeliveryTimeoutMs: config.subgroupDeliveryTimeoutMs ?? null })}`);
+      }
+    } catch { /* lab flags */ }
     // Validate + merge defaults — bad config fails fast, not 30 seconds into a stream.
     validateConfig(config);
     const merged = { ...DEFAULT_PLAYER_CONFIG, ...config,
