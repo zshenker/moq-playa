@@ -71326,7 +71326,7 @@ var PlayaPlayer = (() => {
         return refused("no range at or below playhead");
       const ahead = ranges.filter((range) => range[0] > old[1]);
       if (ahead.length > 0) {
-        const why = this.playheadStranded() ? "stranded" : this.playheadOnUnplayableFragment() ? "fragment" : this.playheadStalledBeforeOnlyFragments(ahead) ? "fragments-ahead" : null;
+        const why = this.playheadStranded() ? "stranded" : this.playheadOnUnplayableFragment() ? "fragment" : this.playheadStalledWithNoLandingAhead(ahead) ? "no-landing-ahead" : null;
         if (why === null)
           return refused("video ahead");
         this.labLog("switch-stranded-allowed", () => JSON.stringify({ track: target.trackName, ct: this.video.currentTime, why }), 0);
@@ -71422,12 +71422,15 @@ var PlayaPlayer = (() => {
       }
     }
     /**
-     * A detected stall, the element unable to play, and every video range ahead of
-     * the playhead's range shorter than GAP_EDGE_WINDOW_SEC. Seen when a relay
-     * drops the late tail of each old-rendition group and keeps its first frames:
-     * the playhead stops at the end of real media with only those heads ahead.
+     * A detected stall, the element unable to play, and no video range ahead of the
+     * playhead's range long enough for a gap jump to land on: none of
+     * STRANDED_LANDING_MIN_SEC, or of GAP_EDGE_WINDOW_SEC at the live edge, the
+     * lengths the stranded-gap landing requires. Seen when a relay drops the late
+     * tail of each group: the old rendition leaves its first frames, and a
+     * replacement on the same constrained link can arrive as pieces of each group
+     * too. Only a further replacement supplies a landing.
      */
-    playheadStalledBeforeOnlyFragments(ahead) {
+    playheadStalledWithNoLandingAhead(ahead) {
       if (!this.stallDetected || ahead.length === 0)
         return false;
       try {
@@ -71437,7 +71440,7 @@ var PlayaPlayer = (() => {
       } catch {
         return false;
       }
-      return ahead.every(([start, end]) => end - start < _MseMediaSource.GAP_EDGE_WINDOW_SEC);
+      return ahead.every(([start, end], i) => end - start < (i === ahead.length - 1 ? _MseMediaSource.GAP_EDGE_WINDOW_SEC : _MseMediaSource.STRANDED_LANDING_MIN_SEC));
     }
     /** Ends the outstanding reservation, or only `record` when given. Nothing is crossed afterwards. */
     revokeSwitchRecovery(record) {
