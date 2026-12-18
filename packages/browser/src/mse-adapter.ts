@@ -913,6 +913,11 @@ export class MseMediaSource implements MediaSourceLike {
   private static readonly GAP_EDGE_WINDOW_SEC = 0.5;
   /** Playhead movement below this is "stuck" (gap detection only). */
   private static readonly GAP_MOVE_TOLERANCE_SEC = 0.05;
+  /**
+   * Shortest video range a play-through hop lands on: its landing (start +
+   * 0.01 s) must leave room to show progress past GAP_MOVE_TOLERANCE_SEC.
+   */
+  private static readonly PLAY_THROUGH_MIN_SEC = 0.1;
   /** Candidate identity comparison tolerance (never float equality). */
   private static readonly GAP_IDENTITY_TOLERANCE_SEC = 0.01;
   /** Per-attempt wait before jumping; 0 disables. */
@@ -3427,6 +3432,12 @@ export class MseMediaSource implements MediaSourceLike {
    * Both native buffers, not only the element, hold `start` (its landing) and
    * play on from it for at least `minSec` (GAP_EDGE_WINDOW_SEC by default).
    */
+  /** The audio buffer holds one range from `from` through `to`; false without audio. */
+  private audioCarries(from: number, to: number): boolean {
+    if (!this.audioBuffer) return false;
+    return this.nativeRanges(this.audioBuffer)?.some(([s, e]) => s <= from && e >= to) ?? false;
+  }
+
   private buffersPlayFrom(start: number, minSec: number = MseMediaSource.GAP_EDGE_WINDOW_SEC): boolean {
     const landing = start + 0.01, until = start + minSec;
     return [this.videoBuffer, ...(this.audioBuffer ? [this.audioBuffer] : [])].every(buffer =>
@@ -3832,6 +3843,7 @@ export class MseMediaSource implements MediaSourceLike {
       return;
     }
     // Locate the containing range and the next range ahead.
+    let curStart: number | null = null;
     let curEnd: number | null = null;
     let nextStart: number | null = null;
     let nextEnd: number | null = null;
@@ -3843,6 +3855,7 @@ export class MseMediaSource implements MediaSourceLike {
     }
     for (let i = 0; i < buffered.length; i++) {
       if (ct >= buffered.start(i) && ct <= buffered.end(i)) {
+        curStart = buffered.start(i);
         curEnd = buffered.end(i);
         if (i + 1 < buffered.length) {
           nextStart = buffered.start(i + 1);
@@ -3979,7 +3992,33 @@ export class MseMediaSource implements MediaSourceLike {
     // A landing range too short to play only strands the playhead again, and a
     // landing that cannot progress ends in a fatal. Aim past it, at the first
     // later range both tracks play from; the hole's width includes the skip.
+    // Play through: when audio is continuous from the playhead, a narrow hole
+    // followed by a short piece of video is hopped onto, not skipped past.
+    // Groups cut to their first frames leave one such piece per group; aiming
+    // past them all only widens the hole beyond the jump bound. Playback then
+    // advances piece by piece, without the jump rate limit.
+    let playThrough = false;
+    const playThroughTo = (start: number, end: number): [number, number] | null => {
+      if (curEnd === null || curStart === null || start - curEnd > MseMediaSource.GAP_JUMP_MAX_HOLE_SEC + 1e-9) return null;
+      // Only a short piece on either side of the hole is play-through; a
+      // playable range to playable range hole keeps the normal jump policy.
+      const onPiece = curEnd - curStart < MseMediaSource.GAP_EDGE_WINDOW_SEC;
+      if (!onPiece && end - start >= MseMediaSource.GAP_EDGE_WINDOW_SEC) return null;
+      try {
+        const ranges = v.buffered;
+        for (let i = 0; i < ranges.length; i++) {
+          const s = ranges.start(i), e = ranges.end(i);
+          if (s < start - tol) continue;
+          if (s - curEnd > MseMediaSource.GAP_JUMP_MAX_HOLE_SEC + 1e-9) return null;
+          if (e - s < MseMediaSource.PLAY_THROUGH_MIN_SEC) continue;
+          return this.audioCarries(ct, e) && this.buffersPlayFrom(s, MseMediaSource.PLAY_THROUGH_MIN_SEC) ? [s, e] : null;
+        }
+      } catch { /* Unreadable ranges grant no play-through. */ }
+      return null;
+    };
     const pastShort = (start: number, end: number): [number, number] => {
+      const through = playThroughTo(start, end);
+      if (through) { playThrough = true; return through; }
       if (end - start >= MseMediaSource.GAP_EDGE_WINDOW_SEC) return [start, end];
       try {
         const ranges = v.buffered;
@@ -4091,13 +4130,15 @@ export class MseMediaSource implements MediaSourceLike {
     // The candidate arms on a check, so a wait that is a whole number of check
     // intervals allows for timer jitter. Otherwise a check a fraction of a
     // millisecond early would put the jump off by a full interval.
-    const waitMs = this.carriedNarrowStall()
+    const waitMs = this.carriedNarrowStall() || playThrough
       ? Math.min(this.gapJumpMs, MseMediaSource.WEDGE_ADVANCING_FROZEN_MS) : this.gapJumpMs;
     if (nowMs - c.armedAtMs < waitMs - MseMediaSource.CHECK_JITTER_MS) {
       this.labLog('gap-wait', () => JSON.stringify({ recovery, waitedMs: Math.round(nowMs - c.armedAtMs), waitMs, hole: { e: curEnd, s: nextStart } }));
       return;
     }
-    if (nowMs - this.lastGapJumpAtMs < MseMediaSource.GAP_JUMP_MIN_INTERVAL_MS) return;
+    if (!playThrough && nowMs - this.lastGapJumpAtMs < MseMediaSource.GAP_JUMP_MIN_INTERVAL_MS) return;
+    if (playThrough) this.labLog('gap-play-through', () => JSON.stringify({ ct, from: curStart, e: curEnd, s: nextStart, tail: nextEnd,
+      waitedMs: Math.round(nowMs - c.armedAtMs) }));
 
     // Re-validate the landing at jump time (the tail may have grown; the
     // range must be nonempty).
@@ -4392,7 +4433,7 @@ export class MseMediaSource implements MediaSourceLike {
     // A decoder stopped inside media both tracks hold: readyState 2 with no
     // hole under the playhead and frames flat. No witnessed crossing is
     // needed; the native coverage itself shows nothing is missing.
-    const stoppedInside = !postHole && !wideHole && this.decoderStoppedInside(ct, aheadSec, qualitySampled);
+    const stoppedInside = !postHole && !wideHole && this.decoderStoppedInside(ct, aheadSec, qualitySampled, forwardSec);
     if (stoppedInside) this.labLog('wedge-stopped-inside', () => JSON.stringify({ ct, rs: v.readyState, aheadSec, forwardSec,
       frames: quality?.totalVideoFrames ?? null, frozenSinceMs: this.wedgeFrozenSinceMs, rung: this.wedgeRung }));
     if (v.paused || (v.seeking && !ownSeek) || !this.playbackIntent || (wideHole && (!postHole || (v.readyState ?? 0) < 2))
@@ -4431,8 +4472,12 @@ export class MseMediaSource implements MediaSourceLike {
    * crossed video-only hole leaves this shape; data is not what is missing.
    * A hidden document is excluded: browsers may stop decoding background video.
    */
-  private decoderStoppedInside(ct: number, aheadSec: number, framesSampled: boolean): boolean {
-    const v = this.video, min = MseMediaSource.WEDGE_STOPPED_INSIDE_MIN_SEC;
+  private decoderStoppedInside(ct: number, aheadSec: number, framesSampled: boolean, forwardSec = aheadSec): boolean {
+    const v = this.video;
+    // Media that continues past narrow holes beyond the containing range needs
+    // only the edge window inside it: the stop is not at a range end.
+    const min = forwardSec > MseMediaSource.WEDGE_STOPPED_INSIDE_MIN_SEC
+      ? MseMediaSource.GAP_EDGE_WINDOW_SEC : MseMediaSource.WEDGE_STOPPED_INSIDE_MIN_SEC;
     if (v.readyState !== 2 || !this.stallDetected || !framesSampled || !this.firstFrameFired || this.isDocumentHidden()
         || v.ended || v.error !== null || aheadSec < min || !this.videoBuffer) return false;
     try {
