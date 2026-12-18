@@ -4360,12 +4360,38 @@ export class MoqtPlayer {
       if (this.pendingRetypes.get('video')?.owner === sw) {
         this.failCatalogPlayback(createPlayerError('fatal', 'player', PlayerErrorCode.CMAF_INIT_INVALID,
           'Video reconfiguration did not settle before its deadline'));
+      } else if (this.extendStalledDownshift(sw)) {
+        // Still waiting on the lower rung's first media while playback is stalled.
       } else if (!this.yieldWarmVideoSwitch(sw)) {
         if (sw.warmCapMs !== undefined) this.lastAbrSwitchFailureUs = this.clock.now();
         this.abortPendingVideoSwitch(sw, new Error('Video switch deadline elapsed without a usable target'));
       }
     }, delayMs);
     this.switchStagingTimeout = timer;
+  }
+
+  /**
+   * Keep an accepted automatic downshift staging past its turn deadline while
+   * playback is stalled and nothing of the target has staged yet, up to the
+   * switch's warm cap. Yielding here hands the subscription to a re-check that
+   * only keeps it when the bandwidth evaluation repeats the same downshift in
+   * that instant; during a stall that often fails, the target is unsubscribed,
+   * and the next attempt starts from a new SUBSCRIBE seconds later while the
+   * hole ahead of the playhead keeps widening. On a long path the target's
+   * first media can need more than the turn deadline after SUBSCRIBE_OK.
+   */
+  private extendStalledDownshift(sw: NonNullable<MoqtPlayer['pendingVideoSwitch']>): boolean {
+    if (sw.phase !== 'staging' || sw.abrAction !== 'downshift' || sw.warmCapMs === undefined
+        || sw.stagedObjects !== 0 || sw.newRequestId === null || !this.switchIsCurrent(sw)
+        || this.playbackIntent !== true || this.state !== PlayerState.PLAYING) return false;
+    const remainingMs = sw.warmCapMs - performance.now();
+    if (!(remainingMs > 0)) return false;
+    let stalledMs: number | null = null;
+    try { stalledMs = this.mediaSource?.getDetectedStallElapsedMs?.() ?? null; }
+    catch { return false; }
+    if (stalledMs === null || !Number.isFinite(stalledMs)) return false;
+    this.armVideoSwitchTimeout(sw, Math.min(SWITCH_STAGING_TIMEOUT_MS, remainingMs), true);
+    return true;
   }
 
   private yieldWarmVideoSwitch(sw: NonNullable<MoqtPlayer['pendingVideoSwitch']>): boolean {
