@@ -1274,3 +1274,31 @@ it.each([false, true])('a wide hole first crossed while hidden keeps its bounded
     expect(f.video.currentTime).toBe(4.1); expect(f.video.pauseCalls).toBe(0); expect(errors).toHaveLength(1);
   } finally { f.adapter.destroy(); }
 });
+
+// Lab shape: at 1 Mb/s each 1 s video group arrives as only its first 0.2-0.6 s,
+// while audio arrives whole. Aiming past every short piece makes the hole wider
+// than the jump bound, and playback ends. With audio continuous from the
+// playhead, a narrow hole onto a short piece is hopped after the short wait,
+// and the next hop is not held by the jump rate limit. Without continuous
+// audio the landing still aims past the short pieces.
+it.each(['continuous', 'holed'] as const)('plays through short video pieces when audio is %s', async audio => {
+  const f = await ready();
+  const video: [number, number][] = [[0, 1], [1.6, 1.95], [2.6, 2.95], [3.6, 3.95], [7, 10]];
+  source.videoBuffer.buffered = makeTimeRanges(video);
+  source.audioBuffer.buffered = makeTimeRanges(audio === 'continuous' ? [[0, 10]] : [[0, 1.2], [1.4, 10]]);
+  f.video.buffered = makeTimeRanges(video);
+  try {
+    f.video.advancePlayback(0.99); f.video.readyState = 2;
+    await vi.advanceTimersByTimeAsync(2500);
+    if (audio === 'holed') {
+      expect(f.jumps).toHaveLength(0);
+      return;
+    }
+    expect(f.jumps).toHaveLength(1);
+    expect((f.jumps[0] as { to: number }).to).toBeCloseTo(1.61, 6);
+    f.video.advancePlayback(1.95); f.video.readyState = 2;
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(f.jumps).toHaveLength(2);
+    expect((f.jumps[1] as { to: number }).to).toBeCloseTo(2.61, 6);
+  } finally { f.adapter.destroy(); }
+});
