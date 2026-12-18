@@ -50659,9 +50659,8 @@ var PlayaPlayer = (() => {
           return;
         }
       } else if (!(this.pendingVideoSwitch && mediaType === "video" && this.isVideoSwitchAlias(BigInt(obj.trackAlias), "new"))) {
-        const floor = sourceKey === void 0 ? this.mediaSource?.getCommittedGroupFloor?.(mediaType, trackName) : this.mediaSource?.getCommittedGroupFloor?.(mediaType, trackName, sourceKey);
-        if (floor !== void 0 && groupId < floor) {
-          console.warn(`[player] stale discard (early): ${mediaType} track="${trackName}" group=${groupId} object=${obj.objectId} floor=${floor}`);
+        if (this.isStaleMediaGroup(mediaType, trackName, groupId, sourceKey)) {
+          console.warn(`[player] stale discard (early): ${mediaType} track="${trackName}" group=${groupId} object=${obj.objectId} floor=${String(this.mediaSource?.getCommittedGroupFloor?.(mediaType, trackName, sourceKey))}`);
           this.discardMediaInput(input, "stale group");
           return;
         }
@@ -50726,17 +50725,28 @@ var PlayaPlayer = (() => {
         }
         return;
       }
-      if (this.mediaSource && "getCommittedGroupFloor" in this.mediaSource) {
-        const floor = sourceKey === void 0 ? this.mediaSource.getCommittedGroupFloor?.(mediaType, trackName) : this.mediaSource.getCommittedGroupFloor?.(mediaType, trackName, sourceKey);
-        if (floor !== void 0 && groupId < floor) {
-          console.warn(`[player] stale discard (early): ${mediaType} track="${trackName}" group=${groupId} object=${obj.objectId} floor=${floor}`);
-          this.discardMediaInput(input, "stale group");
-          return;
-        }
+      if (this.isStaleMediaGroup(mediaType, trackName, groupId, sourceKey)) {
+        console.warn(`[player] stale discard (early): ${mediaType} track="${trackName}" group=${groupId} object=${obj.objectId} floor=${String(this.mediaSource?.getCommittedGroupFloor?.(mediaType, trackName, sourceKey))}`);
+        this.discardMediaInput(input, "stale group");
+        return;
       }
       if (this.cmafAssembler)
         this.recordDeliveredObject(obj);
       this.pushCmafInput(mediaType, trackName, groupId, decoded.bytes, input, sourceKey, void 0, lagOwner);
+    }
+    /**
+     * Early stale-group check: the sink's own verdict when it has one (an audio
+     * group playback has not yet passed is not stale), else the committed floor.
+     */
+    isStaleMediaGroup(mediaType, trackName, groupId, sourceKey) {
+      const sink = this.mediaSource;
+      if (!sink)
+        return false;
+      if (sink.isStaleGroup) {
+        return sourceKey === void 0 ? sink.isStaleGroup(mediaType, trackName, groupId) : sink.isStaleGroup(mediaType, trackName, groupId, sourceKey);
+      }
+      const floor = sourceKey === void 0 ? sink.getCommittedGroupFloor?.(mediaType, trackName) : sink.getCommittedGroupFloor?.(mediaType, trackName, sourceKey);
+      return floor !== void 0 && groupId < floor;
     }
     /** Count reconstruction and pre-init rawBoxes validation through the same group-health policy. */
     recordLocmafObjectResult(mediaType, trackName, trackAlias, groupId, objectId, error) {
@@ -52866,13 +52876,10 @@ var PlayaPlayer = (() => {
           return;
         }
         const groupId = BigInt(obj.groupId);
-        if (this.mediaSource && "getCommittedGroupFloor" in this.mediaSource) {
-          const floor = sourceKey === void 0 ? this.mediaSource.getCommittedGroupFloor?.(mediaType, trackName) : this.mediaSource.getCommittedGroupFloor?.(mediaType, trackName, sourceKey);
-          if (floor !== void 0 && groupId < floor) {
-            console.warn(`[player] stale discard (early): ${mediaType} track="${trackName}" group=${groupId} object=${obj.objectId} floor=${floor}`);
-            this.discardMediaInput(input, "stale group");
-            return;
-          }
+        if (this.isStaleMediaGroup(mediaType, trackName, groupId, sourceKey)) {
+          console.warn(`[player] stale discard (early): ${mediaType} track="${trackName}" group=${groupId} object=${obj.objectId} floor=${String(this.mediaSource?.getCommittedGroupFloor?.(mediaType, trackName, sourceKey))}`);
+          this.discardMediaInput(input, "stale group");
+          return;
         }
         if (this.cmafAssembler)
           this.recordDeliveredObject(obj);
@@ -68770,6 +68777,15 @@ var PlayaPlayer = (() => {
     endRequested = false;
     /** Per-(mediaType:tagged identity) committed group high-water mark. */
     committedGroupFloor = /* @__PURE__ */ new Map();
+    /**
+     * Per audio track identity: presentation start (seconds) of each recently
+     * committed group, so a group older than the floor can be told apart from
+     * one playback has already passed. Bounded to AUDIO_GROUP_STARTS_MAX.
+     */
+    audioGroupStarts = /* @__PURE__ */ new Map();
+    static AUDIO_GROUP_STARTS_MAX = 64;
+    /** Last older audio group kept per track identity, so the debug line is once per group. */
+    lateAudioGroupLogged = /* @__PURE__ */ new Map();
     video;
     objectUrl = null;
     destroyed = false;
@@ -69973,8 +69989,7 @@ var PlayaPlayer = (() => {
     currentReceivingGroups(mediaType) {
       const groups = this.receivingGroups[mediaType];
       for (const group of [...groups]) {
-        const floor = this.committedGroupFloor.get(`${mediaType}:${group.trackIdentity}`);
-        if (floor !== void 0 && group.groupId < floor) {
+        if (this.staleGroup(mediaType, group.trackIdentity, group.groupId)) {
           this.retireReceivingGroup(mediaType, group);
           continue;
         }
@@ -70030,13 +70045,9 @@ var PlayaPlayer = (() => {
         return;
       }
       const trackIdentity = mediaTrackIdentity(trackName, sourceKey);
-      if (groupId !== void 0) {
-        const key = `${mediaType}:${trackIdentity}`;
-        const floor = this.committedGroupFloor.get(key);
-        if (floor !== void 0 && groupId < floor) {
-          this.appendOutcome(token, "discarded", "stale group");
-          return;
-        }
+      if (groupId !== void 0 && this.staleGroup(mediaType, trackIdentity, groupId)) {
+        this.appendOutcome(token, "discarded", "stale group");
+        return;
       }
       const entry = this.appendEntry(data, trackName, trackIdentity, groupId, token, sourceKey);
       if (!this.enqueueAppend(mediaType, entry))
@@ -70433,6 +70444,116 @@ var PlayaPlayer = (() => {
       return this.committedGroupFloor.get(`${mediaType}:${mediaTrackIdentity(trackName, sourceKey)}`);
     }
     /**
+     * Whether media from `groupId` must be dropped as stale: older than the
+     * committed group floor and, for audio, already passed by playback.
+     */
+    isStaleGroup(mediaType, trackName, groupId, sourceKey) {
+      return this.staleGroup(mediaType, mediaTrackIdentity(trackName, sourceKey), groupId);
+    }
+    /**
+     * A group below the committed floor is stale for video. For audio it is stale
+     * only once playback has reached a later committed group: groups are delivered
+     * on separate streams (MOQT §2.4.1), so on a constrained link group N+1 can
+     * arrive while N is still in flight, or before it when N's first bytes are
+     * lost. Every audio frame is a random access point, so N's media can still be
+     * appended into the unbuffered range ahead of the playhead; dropping it leaves
+     * a hole that nothing will fill.
+     */
+    staleGroup(mediaType, trackIdentity, groupId) {
+      const floor = this.committedGroupFloor.get(`${mediaType}:${trackIdentity}`);
+      if (floor === void 0 || groupId >= floor)
+        return false;
+      if (mediaType !== "audio")
+        return true;
+      const starts = this.audioGroupStarts.get(trackIdentity);
+      if (starts === void 0)
+        return true;
+      let position;
+      try {
+        position = this.video.currentTime;
+      } catch {
+        return true;
+      }
+      if (!Number.isFinite(position))
+        return true;
+      let later = false;
+      for (const [group, start] of starts) {
+        if (group <= groupId)
+          continue;
+        later = true;
+        if (start <= position)
+          return true;
+      }
+      if (!later)
+        return true;
+      if (this.lateAudioGroupLogged.get(trackIdentity) !== groupId) {
+        this.lateAudioGroupLogged.set(trackIdentity, groupId);
+        this.diag("late audio group %s kept on %s (floor %s): playback at %s has not reached a later group", String(groupId), trackIdentity, String(floor), position.toFixed(3));
+        try {
+          console.info(`[LAB] late-audio-kept: ${JSON.stringify({ rule: "stale-group", group: String(groupId), floor: String(floor), ct: position, track: trackIdentity })}`);
+        } catch {
+        }
+      }
+      return false;
+    }
+    /**
+     * Whether playback has passed every audio range. Late audio inside a skipped
+     * gap still fills a hole the playhead has not reached (see staleGroup);
+     * without a timescale or a readable playhead it counts as passed.
+     */
+    audioRangesPassed(ranges) {
+      const scale = this.timescale.audio;
+      const buffer = this.audioBuffer;
+      if (!scale || !buffer)
+        return true;
+      let position, offset;
+      try {
+        position = this.video.currentTime;
+        offset = buffer.timestampOffset;
+      } catch {
+        return true;
+      }
+      if (!Number.isFinite(position) || !Number.isFinite(offset))
+        return true;
+      return ranges.every((range) => Number(range.endTime) / scale + offset <= position);
+    }
+    /** Remember where a committed audio group starts on the presentation timeline. */
+    recordAudioGroupStart(trackIdentity, groupId, ranges) {
+      const scale = this.timescale.audio;
+      const buffer = this.audioBuffer;
+      if (!scale || !buffer || ranges.length === 0)
+        return;
+      let first = ranges[0].startTime;
+      for (const range of ranges)
+        if (range.startTime < first)
+          first = range.startTime;
+      let start;
+      try {
+        start = Number(first) / scale + buffer.timestampOffset;
+      } catch {
+        return;
+      }
+      if (!Number.isFinite(start))
+        return;
+      let starts = this.audioGroupStarts.get(trackIdentity);
+      if (starts === void 0) {
+        starts = /* @__PURE__ */ new Map();
+        this.audioGroupStarts.set(trackIdentity, starts);
+      }
+      const known = starts.get(groupId);
+      if (known !== void 0 && known <= start)
+        return;
+      starts.set(groupId, start);
+      if (starts.size > _MseMediaSource.AUDIO_GROUP_STARTS_MAX) {
+        let oldest;
+        for (const group of starts.keys())
+          if (oldest === void 0 || group < oldest)
+            oldest = group;
+        if (oldest !== void 0)
+          starts.delete(oldest);
+      }
+    }
+    /**
      * Clear a specific track's timeline index.
      * Called on decode-time discontinuity so old ranges don't cause
      * overlap drops on segments from the new epoch. Scoped to the
@@ -70459,6 +70580,8 @@ var PlayaPlayer = (() => {
         }
       const timelines = mediaType === "video" ? this.videoTimelines : this.audioTimelines;
       timelines.delete(trackIdentity);
+      if (mediaType === "audio")
+        this.audioGroupStarts.delete(trackIdentity);
       if (mediaType === "video" && this.pendingVideoTrackIdentity === trackIdentity) {
         this.pendingVideoRanges = [];
         this.pendingVideoTrackName = null;
@@ -70537,6 +70660,8 @@ var PlayaPlayer = (() => {
       this.videoTimelines.clear();
       this.audioTimelines.clear();
       this.committedGroupFloor.clear();
+      this.audioGroupStarts.clear();
+      this.lateAudioGroupLogged.clear();
       this.pendingVideoRanges = [];
       this.pendingAudioRanges = [];
       this.pendingVideoTrackName = null;
@@ -70784,8 +70909,7 @@ var PlayaPlayer = (() => {
         const index2 = this.nextAppendIndex(mediaType, queue);
         const entry = queue[index2];
         if (entry.groupId !== void 0) {
-          const floor = this.committedGroupFloor.get(`${mediaType}:${entry.trackIdentity}`);
-          if (floor !== void 0 && entry.groupId < floor) {
+          if (this.staleGroup(mediaType, entry.trackIdentity, entry.groupId)) {
             queue.splice(index2, 1);
             if (this.appendGapWait[mediaType]?.entry === entry)
               this.clearAppendGap(mediaType);
@@ -72770,7 +72894,13 @@ var PlayaPlayer = (() => {
           return;
         }
         const lateFloor = this.lateAppendFloor[mediaType].get(trackIdentity);
-        if (lateFloor !== void 0 && ranges.every((range) => range.endTime <= lateFloor)) {
+        if (lateFloor !== void 0 && mediaType === "audio" && ranges.every((range) => range.endTime <= lateFloor) && !this.audioRangesPassed(ranges)) {
+          try {
+            console.info(`[LAB] late-audio-kept: ${JSON.stringify({ rule: "late-segment", group: groupId === void 0 ? null : String(groupId), ct: this.video.currentTime, track: trackIdentity })}`);
+          } catch {
+          }
+        }
+        if (lateFloor !== void 0 && ranges.every((range) => range.endTime <= lateFloor) && (mediaType !== "audio" || this.audioRangesPassed(ranges))) {
           this.appendOutcome(token, "discarded", "late segment");
           return;
         }
@@ -72997,6 +73127,8 @@ var PlayaPlayer = (() => {
             if (existing === void 0 || pendingGroup > existing) {
               this.committedGroupFloor.set(floorKey, pendingGroup);
             }
+            if (mediaType === "audio")
+              this.recordAudioGroupStart(pendingTrack, pendingGroup, pending);
           }
           this.quotaRetried[mediaType] = false;
           if (this.chaseAfterFlush) {
