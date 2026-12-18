@@ -2396,6 +2396,8 @@ export class MseMediaSource implements MediaSourceLike {
       this.lateAudioGroupLogged.set(trackIdentity, groupId);
       this.diag('late audio group %s kept on %s (floor %s): playback at %s has not reached a later group',
         String(groupId), trackIdentity, String(floor), position.toFixed(3));
+      // LAB ONLY: count kept older audio groups.
+      try { console.info(`[LAB] late-audio-kept: ${JSON.stringify({ rule: 'stale-group', group: String(groupId), floor: String(floor), ct: position, track: trackIdentity })}`); } catch { /* lab log */ }
     }
     return false;
   }
@@ -4905,6 +4907,10 @@ export class MseMediaSource implements MediaSourceLike {
       }
 
       const lateFloor = this.lateAppendFloor[mediaType].get(trackIdentity);
+      // LAB ONLY: log late audio inside a skipped gap that is kept because playback has not passed it.
+      if (lateFloor !== undefined && mediaType === 'audio' && ranges.every(range => range.endTime <= lateFloor) && !this.audioRangesPassed(ranges)) {
+        try { console.info(`[LAB] late-audio-kept: ${JSON.stringify({ rule: 'late-segment', group: groupId === undefined ? null : String(groupId), ct: this.video.currentTime, track: trackIdentity })}`); } catch { /* lab log */ }
+      }
       if (lateFloor !== undefined && ranges.every(range => range.endTime <= lateFloor)
           && (mediaType !== 'audio' || this.audioRangesPassed(ranges))) {
         this.appendOutcome(token, 'discarded', 'late segment');
