@@ -928,6 +928,37 @@ describe.each([16, 18, 22] as const)('live downshift adoption, draft %s', draft 
       }
     } finally { await f.destroy(); }
   });
+  it.each([true, false])('keeps an unstaged downshift past its deadline while stalled=%s, without a repeated evaluation', async stalled => {
+    const { f, target } = await waiting();
+    try {
+      // A healthy buffer reading: the yield's re-check would not repeat this downshift.
+      vi.mocked(f.adapter.getBufferAheadUs).mockReturnValue(2_000_000);
+      vi.spyOn(f.adapter, 'getDetectedStallElapsedMs').mockReturnValue(stalled ? 1_500 : null);
+      await f.advance(3_001);
+      expect(f.unsubscribed.filter(entry => entry.id === target.id)).toHaveLength(stalled ? 0 : 1);
+      expect(f.events.filter(event => event.startsWith('quality_switch_failed'))).toEqual([]);
+      if (!stalled) return;
+      await f.pub.publish('nextVideo', 2n, 0n);
+      await settle();
+      expect(f.events.filter(event => event.startsWith('quality_switched'))).toHaveLength(1);
+      expect(f.requests.filter(request => request.name === 'nextVideo')).toHaveLength(1);
+      expect(f.errors).toEqual([]);
+    } finally { await f.destroy(); }
+  });
+
+  it('ends a stalled unstaged downshift at its warm cap', async () => {
+    const { f, target } = await waiting();
+    try {
+      vi.mocked(f.adapter.getBufferAheadUs).mockReturnValue(2_000_000);
+      vi.spyOn(f.adapter, 'getDetectedStallElapsedMs').mockReturnValue(1_500);
+      await f.advance(3_001); await f.advance(3_001); await f.advance(3_001);
+      expect(f.unsubscribed.filter(entry => entry.id === target.id)).toHaveLength(0);
+      await f.advance(1_001);
+      expect(f.unsubscribed.filter(entry => entry.id === target.id)).toHaveLength(1);
+      expect(f.events.filter(event => event.startsWith('quality_switch_failed'))).toHaveLength(1);
+    } finally { await f.destroy(); }
+  });
+
   it('lands inside the first deadline', async () => {
     const { f } = await waiting();
     try {

@@ -4360,12 +4360,57 @@ export class MoqtPlayer {
       if (this.pendingRetypes.get('video')?.owner === sw) {
         this.failCatalogPlayback(createPlayerError('fatal', 'player', PlayerErrorCode.CMAF_INIT_INVALID,
           'Video reconfiguration did not settle before its deadline'));
+      } else if (this.extendStalledDownshift(sw)) {
+        // Still waiting on the lower rung's first media while playback is stalled.
+        this.labSwitchDeadline(sw, 'extended');
       } else if (!this.yieldWarmVideoSwitch(sw)) {
+        this.labSwitchDeadline(sw, 'abort');
         if (sw.warmCapMs !== undefined) this.lastAbrSwitchFailureUs = this.clock.now();
         this.abortPendingVideoSwitch(sw, new Error('Video switch deadline elapsed without a usable target'));
       }
     }, delayMs);
     this.switchStagingTimeout = timer;
+  }
+
+  /**
+   * Keep an accepted automatic downshift staging past its turn deadline while
+   * playback is stalled and nothing of the target has staged yet, up to the
+   * switch's warm cap. Yielding here hands the subscription to a re-check that
+   * only keeps it when the bandwidth evaluation repeats the same downshift in
+   * that instant; during a stall that often fails, the target is unsubscribed,
+   * and the next attempt starts from a new SUBSCRIBE seconds later while the
+   * hole ahead of the playhead keeps widening. On a long path the target's
+   * first media can need more than the turn deadline after SUBSCRIBE_OK.
+   */
+  private extendStalledDownshift(sw: NonNullable<MoqtPlayer['pendingVideoSwitch']>): boolean {
+    if (sw.phase !== 'staging' || sw.abrAction !== 'downshift' || sw.warmCapMs === undefined
+        || sw.stagedObjects !== 0 || sw.newRequestId === null || !this.switchIsCurrent(sw)
+        || this.playbackIntent !== true || this.state !== PlayerState.PLAYING) return false;
+    const remainingMs = sw.warmCapMs - performance.now();
+    if (!(remainingMs > 0)) return false;
+    let stalledMs: number | null = null;
+    try { stalledMs = this.mediaSource?.getDetectedStallElapsedMs?.() ?? null; }
+    catch { return false; }
+    if (stalledMs === null || !Number.isFinite(stalledMs)) return false;
+    this.armVideoSwitchTimeout(sw, Math.min(SWITCH_STAGING_TIMEOUT_MS, remainingMs), true);
+    return true;
+  }
+
+  /** LAB ONLY: why a switch turn deadline ended the way it did. */
+  private labSwitchDeadline(sw: NonNullable<MoqtPlayer['pendingVideoSwitch']>, outcome: string, extra: Record<string, unknown> = {}): void {
+    try {
+      const subscription = sw.newRequestId === null ? undefined : this.activeSubscriptions.get(sw.newRequestId);
+      const head = subscription && this.warmMediaOwners.get(subscription)?.head;
+      console.info(`[LAB] switch-deadline: ${JSON.stringify({ outcome, track: sw.newTrackName, from: sw.oldTrackName, phase: sw.phase,
+        reason: sw.reason, abr: sw.abrAction ?? null, liveRestart: sw.liveRestart === true, warmed: sw.warmed === true,
+        staged: sw.stagedObjects, stagedBytes: sw.stagedBytes, alias: subscription?.trackAlias == null ? null : String(subscription.trackAlias),
+        aliasPending: sw.newRequestId !== null && this.pendingAliasBinds.has(sw.newRequestId),
+        head: head?.state ?? null, retained: head?.retainedObjects ?? null,
+        capLeftMs: sw.warmCapMs === undefined ? null : Math.round(sw.warmCapMs - performance.now()),
+        stalledMs: this.mediaSource?.getDetectedStallElapsedMs?.() ?? null, aheadUs: this.mediaSource?.getBufferAheadUs?.() ?? null,
+        state: this.state, intent: this.playbackIntent, auto: this.qualityController?.isAutoQuality ?? null,
+        starved: this.starvedDuringSwitch !== null, goaway: this.pendingGoaway !== null, ...extra })}`);
+    } catch { /* lab log */ }
   }
 
   private yieldWarmVideoSwitch(sw: NonNullable<MoqtPlayer['pendingVideoSwitch']>): boolean {
@@ -4384,6 +4429,12 @@ export class MoqtPlayer {
     this.discardPendingVideoSwitch(sw, new Error('Video switch yielded its subscription'), true);
     this.warmVideoSwitch = held;
     if (!superseded) this.checkBandwidthAdaptation();
+    const adopted = this.pendingVideoSwitch !== null && this.pendingVideoSwitch.newRequestId === held.newRequestId;
+    this.labSwitchDeadline(held, adopted ? 'yield-adopted' : 'yield-retired', { superseded,
+      pending: this.pendingVideoSwitch?.newTrackName ?? null, inProgress: this.switchInProgress,
+      lag: this.videoDeliveryLag !== null, lagAttemptAgoMs: this.videoDeliveryLag?.lastAttemptUs == null ? null
+        : Math.round((this.clock.now() - this.videoDeliveryLag.lastAttemptUs) / 1000),
+      lastFailAgoMs: Number.isFinite(this.lastAbrSwitchFailureUs) ? Math.round((this.clock.now() - this.lastAbrSwitchFailureUs) / 1000) : null });
     this.retireWarmVideoSwitch();
     return true;
   }
