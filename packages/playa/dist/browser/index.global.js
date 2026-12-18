@@ -68923,6 +68923,11 @@ var PlayaPlayer = (() => {
     static GAP_EDGE_WINDOW_SEC = 0.5;
     /** Playhead movement below this is "stuck" (gap detection only). */
     static GAP_MOVE_TOLERANCE_SEC = 0.05;
+    /**
+     * Shortest video range a play-through hop lands on: its landing (start +
+     * 0.01 s) must leave room to show progress past GAP_MOVE_TOLERANCE_SEC.
+     */
+    static PLAY_THROUGH_MIN_SEC = 0.1;
     /** Candidate identity comparison tolerance (never float equality). */
     static GAP_IDENTITY_TOLERANCE_SEC = 0.01;
     /** Per-attempt wait before jumping; 0 disables. */
@@ -71500,6 +71505,12 @@ var PlayaPlayer = (() => {
      * Both native buffers, not only the element, hold `start` (its landing) and
      * play on from it for at least `minSec` (GAP_EDGE_WINDOW_SEC by default).
      */
+    /** The audio buffer holds one range from `from` through `to`; false without audio. */
+    audioCarries(from, to) {
+      if (!this.audioBuffer)
+        return false;
+      return this.nativeRanges(this.audioBuffer)?.some(([s, e]) => s <= from && e >= to) ?? false;
+    }
     buffersPlayFrom(start, minSec = _MseMediaSource.GAP_EDGE_WINDOW_SEC) {
       const landing = start + 0.01, until = start + minSec;
       return [this.videoBuffer, ...this.audioBuffer ? [this.audioBuffer] : []].every((buffer) => this.nativeRanges(buffer)?.some(([s, e]) => s <= landing && e >= until) ?? false);
@@ -71919,6 +71930,7 @@ var PlayaPlayer = (() => {
         this.gapLastPlayheadTime = ct;
         return;
       }
+      let curStart = null;
       let curEnd = null;
       let nextStart = null;
       let nextEnd = null;
@@ -71930,6 +71942,7 @@ var PlayaPlayer = (() => {
       }
       for (let i = 0; i < buffered.length; i++) {
         if (ct >= buffered.start(i) && ct <= buffered.end(i)) {
+          curStart = buffered.start(i);
           curEnd = buffered.end(i);
           if (i + 1 < buffered.length) {
             nextStart = buffered.start(i + 1);
@@ -72062,7 +72075,35 @@ var PlayaPlayer = (() => {
           }));
         }
       }
+      let playThrough = false;
+      const playThroughTo = (start, end) => {
+        if (curEnd === null || curStart === null || start - curEnd > _MseMediaSource.GAP_JUMP_MAX_HOLE_SEC + 1e-9)
+          return null;
+        const onPiece = curEnd - curStart < _MseMediaSource.GAP_EDGE_WINDOW_SEC;
+        if (!onPiece && end - start >= _MseMediaSource.GAP_EDGE_WINDOW_SEC)
+          return null;
+        try {
+          const ranges = v.buffered;
+          for (let i = 0; i < ranges.length; i++) {
+            const s = ranges.start(i), e = ranges.end(i);
+            if (s < start - tol)
+              continue;
+            if (s - curEnd > _MseMediaSource.GAP_JUMP_MAX_HOLE_SEC + 1e-9)
+              return null;
+            if (e - s < _MseMediaSource.PLAY_THROUGH_MIN_SEC)
+              continue;
+            return this.audioCarries(ct, e) && this.buffersPlayFrom(s, _MseMediaSource.PLAY_THROUGH_MIN_SEC) ? [s, e] : null;
+          }
+        } catch {
+        }
+        return null;
+      };
       const pastShort = (start, end) => {
+        const through = playThroughTo(start, end);
+        if (through) {
+          playThrough = true;
+          return through;
+        }
         if (end - start >= _MseMediaSource.GAP_EDGE_WINDOW_SEC)
           return [start, end];
         try {
@@ -72159,13 +72200,22 @@ var PlayaPlayer = (() => {
         }
         return;
       }
-      const waitMs = this.carriedNarrowStall() ? Math.min(this.gapJumpMs, _MseMediaSource.WEDGE_ADVANCING_FROZEN_MS) : this.gapJumpMs;
+      const waitMs = this.carriedNarrowStall() || playThrough ? Math.min(this.gapJumpMs, _MseMediaSource.WEDGE_ADVANCING_FROZEN_MS) : this.gapJumpMs;
       if (nowMs - c.armedAtMs < waitMs - _MseMediaSource.CHECK_JITTER_MS) {
         this.labLog("gap-wait", () => JSON.stringify({ recovery, waitedMs: Math.round(nowMs - c.armedAtMs), waitMs, hole: { e: curEnd, s: nextStart } }));
         return;
       }
-      if (nowMs - this.lastGapJumpAtMs < _MseMediaSource.GAP_JUMP_MIN_INTERVAL_MS)
+      if (!playThrough && nowMs - this.lastGapJumpAtMs < _MseMediaSource.GAP_JUMP_MIN_INTERVAL_MS)
         return;
+      if (playThrough)
+        this.labLog("gap-play-through", () => JSON.stringify({
+          ct,
+          from: curStart,
+          e: curEnd,
+          s: nextStart,
+          tail: nextEnd,
+          waitedMs: Math.round(nowMs - c.armedAtMs)
+        }));
       if (nextEnd === null || nextEnd - nextStart <= (crossed ? 0 : tol)) {
         this.disarmGap();
         return;
@@ -72395,7 +72445,7 @@ var PlayaPlayer = (() => {
           this.handleWatchdogSeeked();
         }
       }
-      const stoppedInside = !postHole && !wideHole && this.decoderStoppedInside(ct, aheadSec, qualitySampled);
+      const stoppedInside = !postHole && !wideHole && this.decoderStoppedInside(ct, aheadSec, qualitySampled, forwardSec);
       if (stoppedInside)
         this.labLog("wedge-stopped-inside", () => JSON.stringify({
           ct,
@@ -72449,8 +72499,9 @@ var PlayaPlayer = (() => {
      * crossed video-only hole leaves this shape; data is not what is missing.
      * A hidden document is excluded: browsers may stop decoding background video.
      */
-    decoderStoppedInside(ct, aheadSec, framesSampled) {
-      const v = this.video, min = _MseMediaSource.WEDGE_STOPPED_INSIDE_MIN_SEC;
+    decoderStoppedInside(ct, aheadSec, framesSampled, forwardSec = aheadSec) {
+      const v = this.video;
+      const min = forwardSec > _MseMediaSource.WEDGE_STOPPED_INSIDE_MIN_SEC ? _MseMediaSource.GAP_EDGE_WINDOW_SEC : _MseMediaSource.WEDGE_STOPPED_INSIDE_MIN_SEC;
       if (v.readyState !== 2 || !this.stallDetected || !framesSampled || !this.firstFrameFired || this.isDocumentHidden() || v.ended || v.error !== null || aheadSec < min || !this.videoBuffer)
         return false;
       try {
