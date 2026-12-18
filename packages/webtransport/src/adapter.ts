@@ -2173,6 +2173,16 @@ export class MoqtConnection {
     name: Uint8Array,
     options?: SubscribeOptions & RequestOwnershipOptions & TerminalDeliveryOptions,
   ): Promise<bigint> {
+    // LAB ONLY: page flag dtomedia=video keeps the delivery timeouts on video tracks
+    // only (lab track names start with "vide"); every other track subscribes without them.
+    try {
+      const media = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('dtomedia') : null;
+      if (media === 'video' && options !== undefined && !new TextDecoder().decode(name).startsWith('vide')
+          && (options.deliveryTimeout !== undefined || options.subgroupDeliveryTimeout !== undefined)) {
+        const { deliveryTimeout: _dto, subgroupDeliveryTimeout: _sdto, ...rest } = options;
+        options = rest;
+      }
+    } catch { /* lab flag */ }
     // LAB ONLY: the delivery timeouts each SUBSCRIBE requests.
     try {
       console.info(`[LAB] subscribe-timeouts: ${JSON.stringify({ track: new TextDecoder().decode(name),
