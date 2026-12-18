@@ -37350,6 +37350,14 @@ var PlayaPlayer = (() => {
      */
     async subscribe(namespace, name, options) {
       try {
+        const media = typeof location !== "undefined" ? new URLSearchParams(location.search).get("dtomedia") : null;
+        if (media === "video" && options !== void 0 && !new TextDecoder().decode(name).startsWith("vide") && (options.deliveryTimeout !== void 0 || options.subgroupDeliveryTimeout !== void 0)) {
+          const { deliveryTimeout: _dto, subgroupDeliveryTimeout: _sdto, ...rest } = options;
+          options = rest;
+        }
+      } catch {
+      }
+      try {
         console.info(`[LAB] subscribe-timeouts: ${JSON.stringify({
           track: new TextDecoder().decode(name),
           filter: options?.subscriptionFilter?.type ?? null,
