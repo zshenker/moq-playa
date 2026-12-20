@@ -65515,7 +65515,9 @@ var PlayaPlayer = (() => {
           if (this._destroyed || this.mediaSource !== ms || !isCurrent())
             return;
           const tracks = ["video", "audio"].filter((role) => this._selection[role] !== null).map((role) => this.subscribedTrack(role));
-          ms.setLiveStartupCushion?.(!this.hasCallerRange() && tracks.length > 0 && tracks.every((track) => track?.isLive === true) ? this.liveBufferTargetUs(tracks) : null);
+          const live = !this.hasCallerRange() && tracks.length > 0 && tracks.every((track) => track?.isLive === true) ? tracks : null;
+          ms.setLiveStartupCushion?.(live ? this.liveBufferTargetUs(live) : null);
+          ms.setLiveHoleWait?.(live !== null && this.config.subscriptionFilter === void 0);
           const observation = this.observeCmafAppend(ms, inputs);
           if (this._destroyed || this.mediaSource !== ms || !isCurrent()) {
             observation?.discard("decoder reset");
@@ -68910,6 +68912,12 @@ var PlayaPlayer = (() => {
     static GAP_JUMP_MIN_INTERVAL_MS = 5e3;
     /** A persistent unjumpable hole escalates to a fatal error after this long. */
     static GAP_WIDE_HOLE_FATAL_MS = 1e4;
+    /** Live: a video append this recent shows media is still arriving, which holds a wide hole's escalation. */
+    static WIDE_HOLE_SUPPLY_MS = 5e3;
+    /** Live: the longest a held wide hole waits, from its first hold, before escalating. */
+    static WIDE_HOLE_HOLD_MAX_MS = 3e4;
+    /** Live: a held wide hole lands on the first range both tracks play from for this long. */
+    static WIDE_HOLE_LANDING_MIN_SEC = 2;
     /** Escalation delay for a wide hole the playhead is stranded in. */
     static STRANDED_WIDE_ESCALATION_MS = 3e3;
     /**
@@ -70379,6 +70387,66 @@ var PlayaPlayer = (() => {
     startupObjectSec = { video: 0, audio: 0 };
     setLiveStartupCushion(cushionUs) {
       this.liveStartupCushionUs = cushionUs;
+    }
+    liveHoleWait = false;
+    /** One held wide hole, keyed by the end of the range the playhead stopped in. */
+    wideHoleHold = null;
+    /** See {@link MediaSourceLike.setLiveHoleWait}. */
+    setLiveHoleWait(enabled) {
+      this.liveHoleWait = enabled;
+      if (!enabled)
+        this.wideHoleHold = null;
+    }
+    /**
+     * Whether a wide hole that reached its escalation bound keeps waiting:
+     * live playback, a video append within WIDE_HOLE_SUPPLY_MS, and less than
+     * WIDE_HOLE_HOLD_MAX_MS since this stop was first held.
+     */
+    holdWideHole(nowMs, curEnd, ct) {
+      if (!this.liveHoleWait)
+        return false;
+      const last = this.lastAppendWallMs.video;
+      if (last === null || nowMs - last > _MseMediaSource.WIDE_HOLE_SUPPLY_MS) {
+        if (this.wideHoleHold !== null)
+          this.labLog("wide-hole-supply-stopped", () => JSON.stringify({
+            ct,
+            curEnd,
+            lastVideoAppendAgoMs: last === null ? null : Math.round(nowMs - last),
+            heldMs: Math.round(nowMs - this.wideHoleHold.sinceMs)
+          }), 0);
+        return false;
+      }
+      const held = this.wideHoleHold;
+      if (held === null || held.generation !== this.bufferGen || Math.abs(held.curEnd - curEnd) > _MseMediaSource.GAP_IDENTITY_TOLERANCE_SEC) {
+        this.wideHoleHold = { curEnd, generation: this.bufferGen, sinceMs: nowMs };
+        this.logWarn(`[MSE] wide hole held at t=${ct.toFixed(2)}s: video is still arriving`);
+        this.labLog("wide-hole-held", () => JSON.stringify({ ct, curEnd, lastVideoAppendAgoMs: Math.round(nowMs - last) }), 0);
+        return true;
+      }
+      const keep = nowMs - held.sinceMs < _MseMediaSource.WIDE_HOLE_HOLD_MAX_MS;
+      if (!keep)
+        this.labLog("wide-hole-hold-expired", () => JSON.stringify({ ct, curEnd, heldMs: Math.round(nowMs - held.sinceMs) }), 0);
+      return keep;
+    }
+    /** Whether the stop at `curEnd` is already held, so a re-armed candidate need not wait out the bound again. */
+    wideHoleHeldAt(curEnd) {
+      const held = this.wideHoleHold;
+      return held !== null && held.generation === this.bufferGen && Math.abs(held.curEnd - curEnd) <= _MseMediaSource.GAP_IDENTITY_TOLERANCE_SEC;
+    }
+    /** The first video range from `from` that both tracks play for WIDE_HOLE_LANDING_MIN_SEC. */
+    playableLandingAfter(from) {
+      const tol = _MseMediaSource.GAP_IDENTITY_TOLERANCE_SEC, min = _MseMediaSource.WIDE_HOLE_LANDING_MIN_SEC;
+      const video = this.nativeRanges(this.videoBuffer);
+      const audio = this.audioBuffer ? this.nativeRanges(this.audioBuffer) : null;
+      if (!video || this.audioBuffer && !audio)
+        return null;
+      for (const [start, end] of video) {
+        if (start < from - tol || end - start < min)
+          continue;
+        if (!audio || audio.some(([s, e]) => s <= start + tol && e >= start + min))
+          return [start, end];
+      }
+      return null;
     }
     startupBufferedAt(position) {
       if (this.liveStartupCushionUs === null)
@@ -72078,7 +72146,7 @@ var PlayaPlayer = (() => {
       };
       if (kind === "combined" && nextStart !== null && nextEnd !== null)
         [nextStart, nextEnd] = pastShort(nextStart, nextEnd);
-      const holeSec = curEnd !== null && nextStart !== null ? nextStart - curEnd : 0;
+      let holeSec = curEnd !== null && nextStart !== null ? nextStart - curEnd : 0;
       const atHole = curEnd !== null && nextStart !== null && (kind === "video" || curEnd - ct < _MseMediaSource.GAP_EDGE_WINDOW_SEC) && holeSec > tol;
       if (!atHole) {
         this.disarmGap();
@@ -72145,7 +72213,21 @@ var PlayaPlayer = (() => {
           c.wideWarned = true;
           this.logWarn(`[MSE] gap-too-wide: ${holeSec.toFixed(2)}s buffered hole at t=${ct.toFixed(2)}s exceeds the ${_MseMediaSource.GAP_JUMP_MAX_HOLE_SEC}s jump bound \u2014 not skipping`);
         }
-        if (nowMs - c.armedAtMs >= (stranded ? _MseMediaSource.STRANDED_WIDE_ESCALATION_MS : _MseMediaSource.GAP_WIDE_HOLE_FATAL_MS)) {
+        const bound = stranded ? _MseMediaSource.STRANDED_WIDE_ESCALATION_MS : _MseMediaSource.GAP_WIDE_HOLE_FATAL_MS;
+        let held = false;
+        if (!stranded && (nowMs - c.armedAtMs >= bound || this.wideHoleHeldAt(curEnd)) && this.holdWideHole(nowMs, curEnd, ct)) {
+          const landing2 = crossed ? null : this.playableLandingAfter(nextStart);
+          if (landing2 === null) {
+            this.labLog("wide-hole-waiting", () => JSON.stringify({ ct, curEnd, nextStart, crossed, heldMs: Math.round(nowMs - this.wideHoleHold.sinceMs) }), 2e3);
+            return;
+          }
+          this.labLog("wide-hole-landing", () => JSON.stringify({ ct, curEnd, landing: landing2, heldMs: Math.round(nowMs - this.wideHoleHold.sinceMs) }), 0);
+          nextStart = landing2[0];
+          nextEnd = landing2[1];
+          holeSec = nextStart - curEnd;
+          held = true;
+        }
+        if (!held && nowMs - c.armedAtMs >= bound) {
           c.spent = true;
           const err = new Error(`[MSE] unrecoverable buffered hole (${holeSec.toFixed(2)}s) at t=${ct.toFixed(2)}s \u2014 MediaSource rebuild required`);
           err.name = "MediaGapUnrecoverableError";
@@ -72157,7 +72239,8 @@ var PlayaPlayer = (() => {
             this.recoverableGapError = null;
           }
         }
-        return;
+        if (!held)
+          return;
       }
       const waitMs = this.carriedNarrowStall() ? Math.min(this.gapJumpMs, _MseMediaSource.WEDGE_ADVANCING_FROZEN_MS) : this.gapJumpMs;
       if (nowMs - c.armedAtMs < waitMs - _MseMediaSource.CHECK_JITTER_MS) {
