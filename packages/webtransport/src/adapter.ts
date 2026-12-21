@@ -7644,12 +7644,17 @@ export class MoqtConnection {
           // §10.4.3: "A subscriber MAY send a QUIC STOP_SENDING frame
           // for a subgroup stream if the Group or Subgroup is no longer
           // of interest to it."
-          // In WebTransport, reader.cancel() sends STOP_SENDING.
+          // In WebTransport, reader.cancel() sends STOP_SENDING. The code
+          // reaches the wire only through the binding's stream error; a plain
+          // Error cancels with code 0.
           const reader = this.dataStreamReaders.get(action.streamId);
           if (reader) {
-            await this.discardLocalReader(
-              action.streamId, reader, new Error(`STOP_SENDING: ${action.error}`),
-            );
+            const cause = new Error(`STOP_SENDING: ${action.error}`);
+            let reason: Error = cause;
+            try {
+              reason = this.transport?.createStreamError?.(Number(action.error), cause) ?? cause;
+            } catch { /* Stop sending anyway, without the code. */ }
+            await this.discardLocalReader(action.streamId, reader, reason);
           }
           break;
         }

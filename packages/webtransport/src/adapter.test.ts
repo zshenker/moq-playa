@@ -72,6 +72,8 @@ interface MockDataStream {
   reset: (errorCode: number) => void;
   /** Fail the read with NO stream error code — a generic failure, not a RESET. */
   fail: (error: Error) => void;
+  /** The reason the consumer cancelled the readable with (STOP_SENDING), if it did. */
+  cancelReason: () => { readonly reason: unknown } | null;
 }
 
 /**
@@ -244,9 +246,13 @@ function createMockTransport(): MockTransport {
 
   function addIncomingStream(cancelBehavior?: CancelBehavior): MockDataStream {
     let streamController!: ReadableStreamDefaultController<Uint8Array>;
+    let cancelled: { readonly reason: unknown } | null = null;
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
         streamController = controller;
+      },
+      cancel(reason) {
+        cancelled = { reason };
       },
     });
     // The adapter takes exactly one reader per stream; intercept `getReader`
@@ -292,6 +298,7 @@ function createMockTransport(): MockTransport {
       },
       /** A read failure carrying NO stream error code — not a RESET_STREAM. */
       fail: (err: Error) => streamController.error(err),
+      cancelReason: () => cancelled,
     };
   }
 
@@ -1798,6 +1805,47 @@ describe('MoqtConnection', () => {
 
       // onStreamClosed should fire (the reader.cancel causes an error
       // in the read loop which triggers stream closure)
+      expect(onStreamClosed).toHaveBeenCalled();
+    });
+
+    it('stopSending() cancels with the binding stream error carrying the code', async () => {
+      const mock = createMockTransport();
+      const createStreamError = vi.fn((code: number, cause?: unknown) =>
+        Object.assign(new Error(`stream error ${code}`), { streamErrorCode: code, cause }));
+      Object.assign(mock.transport, { createStreamError });
+      const adapter = await connectAdapter(mock);
+      const onDataStream = vi.fn();
+      adapter.onDataStream = onDataStream;
+      const stream = mock.addIncomingStream();
+      stream.push(encodeSubgroupHeader(makeSubgroupHeader()));
+      await deepFlush();
+      const streamId = onDataStream.mock.calls[0]![0] as bigint;
+
+      await adapter.stopSending(streamId, varint(0x1));
+      await deepFlush();
+
+      expect(createStreamError).toHaveBeenCalledTimes(1);
+      expect(createStreamError.mock.calls[0]![0]).toBe(1);
+      expect((stream.cancelReason()?.reason as { streamErrorCode?: number } | undefined)?.streamErrorCode).toBe(1);
+    });
+
+    it('stopSending() still cancels when the binding cannot build a stream error', async () => {
+      const mock = createMockTransport();
+      Object.assign(mock.transport, { createStreamError: () => { throw new Error('unavailable'); } });
+      const adapter = await connectAdapter(mock);
+      const onDataStream = vi.fn();
+      const onStreamClosed = vi.fn();
+      adapter.onDataStream = onDataStream;
+      adapter.onStreamClosed = onStreamClosed;
+      const stream = mock.addIncomingStream();
+      stream.push(encodeSubgroupHeader(makeSubgroupHeader()));
+      await deepFlush();
+      const streamId = onDataStream.mock.calls[0]![0] as bigint;
+
+      await adapter.stopSending(streamId, varint(0x1));
+      await deepFlush();
+
+      expect(stream.cancelReason()).not.toBeNull();
       expect(onStreamClosed).toHaveBeenCalled();
     });
 
