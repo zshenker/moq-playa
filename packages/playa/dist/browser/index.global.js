@@ -72244,13 +72244,13 @@ var PlayaPlayer = (() => {
           return;
         }
       }
+      let held = false;
       if (wide && !recovery && (crossed || !this.switchRecoveryCovers(curEnd, nextStart))) {
         if (!c.wideWarned) {
           c.wideWarned = true;
           this.logWarn(`[MSE] gap-too-wide: ${holeSec.toFixed(2)}s buffered hole at t=${ct.toFixed(2)}s exceeds the ${_MseMediaSource.GAP_JUMP_MAX_HOLE_SEC}s jump bound \u2014 not skipping`);
         }
         const bound = stranded ? _MseMediaSource.STRANDED_WIDE_ESCALATION_MS : _MseMediaSource.GAP_WIDE_HOLE_FATAL_MS;
-        let held = false;
         if (!stranded && (nowMs - c.armedAtMs >= bound || this.wideHoleHeldAt(curEnd)) && this.holdWideHole(nowMs, curEnd, ct)) {
           const landing2 = crossed ? null : this.playableLandingAfter(nextStart);
           if (landing2 === null) {
@@ -72285,6 +72285,17 @@ var PlayaPlayer = (() => {
       }
       if (nowMs - this.lastGapJumpAtMs < _MseMediaSource.GAP_JUMP_MIN_INTERVAL_MS)
         return;
+      if (!held && !recovery && !crossed && nextEnd !== null && nextEnd - nextStart < _MseMediaSource.WIDE_HOLE_LANDING_MIN_SEC && this.holdWideHole(nowMs, curEnd, ct)) {
+        const landing2 = this.playableLandingAfter(nextStart);
+        if (landing2 === null) {
+          this.labLog("short-hole-waiting", () => JSON.stringify({ ct, curEnd, nextStart, nextEnd, heldMs: Math.round(nowMs - this.wideHoleHold.sinceMs) }), 2e3);
+          return;
+        }
+        this.labLog("short-hole-landing", () => JSON.stringify({ ct, curEnd, nextStart, nextEnd, landing: landing2, heldMs: Math.round(nowMs - this.wideHoleHold.sinceMs) }), 0);
+        nextStart = landing2[0];
+        nextEnd = landing2[1];
+        holeSec = nextStart - curEnd;
+      }
       if (nextEnd === null || nextEnd - nextStart <= (crossed ? 0 : tol)) {
         this.disarmGap();
         return;
