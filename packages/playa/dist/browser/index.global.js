@@ -42164,7 +42164,13 @@ var PlayaPlayer = (() => {
           case "stop_sending": {
             const reader = this.dataStreamReaders.get(action.streamId);
             if (reader) {
-              await this.discardLocalReader(action.streamId, reader, new Error(`STOP_SENDING: ${action.error}`));
+              const cause = new Error(`STOP_SENDING: ${action.error}`);
+              let reason = cause;
+              try {
+                reason = this.transport?.createStreamError?.(Number(action.error), cause) ?? cause;
+              } catch {
+              }
+              await this.discardLocalReader(action.streamId, reader, reason);
             }
             break;
           }
@@ -50661,7 +50667,7 @@ var PlayaPlayer = (() => {
       } else if (!(this.pendingVideoSwitch && mediaType === "video" && this.isVideoSwitchAlias(BigInt(obj.trackAlias), "new"))) {
         if (this.isStaleMediaGroup(mediaType, trackName, groupId, sourceKey)) {
           console.warn(`[player] stale discard (early): ${mediaType} track="${trackName}" group=${groupId} object=${obj.objectId} floor=${String(this.mediaSource?.getCommittedGroupFloor?.(mediaType, trackName, sourceKey))}`);
-          this.discardMediaInput(input, "stale group");
+          this.discardStaleGroup(input, mediaType, trackName, BigInt(obj.trackAlias), sourceKey);
           return;
         }
       }
@@ -50727,7 +50733,7 @@ var PlayaPlayer = (() => {
       }
       if (this.isStaleMediaGroup(mediaType, trackName, groupId, sourceKey)) {
         console.warn(`[player] stale discard (early): ${mediaType} track="${trackName}" group=${groupId} object=${obj.objectId} floor=${String(this.mediaSource?.getCommittedGroupFloor?.(mediaType, trackName, sourceKey))}`);
-        this.discardMediaInput(input, "stale group");
+        this.discardStaleGroup(input, mediaType, trackName, BigInt(obj.trackAlias), sourceKey);
         return;
       }
       if (this.cmafAssembler)
@@ -50747,6 +50753,36 @@ var PlayaPlayer = (() => {
       }
       const floor = sourceKey === void 0 ? sink.getCommittedGroupFloor?.(mediaType, trackName) : sink.getCommittedGroupFloor?.(mediaType, trackName, sourceKey);
       return floor !== void 0 && groupId < floor;
+    }
+    /**
+     * §10.4.3: a subscriber MAY send STOP_SENDING for a subgroup stream whose
+     * group is no longer of interest. Stop the current session's streams on this
+     * alias whose group the sink now calls stale, leaving the link to groups that
+     * can still play. (Lab port: the sink's audio verdict can keep an older group,
+     * so each stream's group is checked rather than compared with the floor.)
+     */
+    discardStaleGroup(input, mediaType, trackName, trackAlias, sourceKey) {
+      this.stopSendingStaleGroups(mediaType, trackName, trackAlias, sourceKey);
+      this.discardMediaInput(input, "stale group");
+    }
+    stopSendingStaleGroups(mediaType, trackName, trackAlias, sourceKey) {
+      const connection = this.connection;
+      if (!connection)
+        return;
+      for (const [streamId, stream] of this.subgroupStreams) {
+        if (stream.connection !== connection || stream.trackAlias !== trackAlias || !this.isStaleMediaGroup(mediaType, trackName, stream.groupId, sourceKey))
+          continue;
+        console.info(`[LAB] stop-sending: ${JSON.stringify({
+          streamId: String(streamId),
+          media: mediaType,
+          track: trackName,
+          alias: String(trackAlias),
+          group: String(stream.groupId),
+          floor: String(this.mediaSource?.getCommittedGroupFloor?.(mediaType, trackName, sourceKey))
+        })}`);
+        void connection.stopSending(streamId, varint(1)).catch(() => {
+        });
+      }
     }
     /** Count reconstruction and pre-init rawBoxes validation through the same group-health policy. */
     recordLocmafObjectResult(mediaType, trackName, trackAlias, groupId, objectId, error) {
@@ -52878,7 +52914,7 @@ var PlayaPlayer = (() => {
         const groupId = BigInt(obj.groupId);
         if (this.isStaleMediaGroup(mediaType, trackName, groupId, sourceKey)) {
           console.warn(`[player] stale discard (early): ${mediaType} track="${trackName}" group=${groupId} object=${obj.objectId} floor=${String(this.mediaSource?.getCommittedGroupFloor?.(mediaType, trackName, sourceKey))}`);
-          this.discardMediaInput(input, "stale group");
+          this.discardStaleGroup(input, mediaType, trackName, BigInt(obj.trackAlias), sourceKey);
           return;
         }
         if (this.cmafAssembler)
