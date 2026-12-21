@@ -27,7 +27,7 @@ async function connectedPair(draft: 14 | 16 | 18 | 22) {
   const errors: Error[] = [];
   client.onError = server.onError = error => { errors.push(error); };
   await Promise.all([client.connect(a, { maxRequestId: varint(1000) }), server.connect(b, { maxRequestId: varint(1000) })]);
-  return { a, client, server, errors };
+  return { a, b, client, server, errors };
 }
 async function fixture(options: { draft?: 14 | 16 | 18 | 22; transform?: MoqtPlayerConfig['objectTransform']; onRelease?: () => void; onRetain?: (player: MoqtPlayer, group: bigint, sourceKey?: string) => void; switching?: boolean; largestProvider?: boolean } = {}) {
   const pair = await connectedPair(options.draft ?? 18), requests: Array<{ id: bigint; ns: string[]; name: string }> = [];
@@ -58,10 +58,11 @@ async function fixture(options: { draft?: 14 | 16 | 18 | 22; transform?: MoqtPla
   const largest = new Map<bigint, { group: bigint; object: bigint }>();
   if (options.largestProvider) pair.server.setLargestLocationProvider(id => largest.get(id) ?? null);
   const streams = new Map<string, bigint>();
+  const pipes = new Map<string, (typeof pair.b.uniOut)[number]>();
   const send = async (group: bigint, object: bigint, dts: number, last = false, subgroup = 0n, endOfGroup = true, alias = 10n) => {
     const key = `${alias === 10n ? '' : String(alias) + ':'}${group}:${subgroup}`;
     let stream = streams.get(key);
-    if (stream === undefined) { stream = await pair.server.openSubgroup(alias, group, subgroup, { publisherPriority: 128, endOfGroup }); streams.set(key, stream); }
+    if (stream === undefined) { stream = await pair.server.openSubgroup(alias, group, subgroup, { publisherPriority: 128, endOfGroup }); streams.set(key, stream); pipes.set(key, pair.b.uniOut.at(-1)!); }
     const bytes = buildChunk({ trackId: 1, bmdt: BigInt(dts), samples: [{ duration: 20, size: 4,
       flags: object === 0n ? SYNC_FLAGS : NON_SYNC_FLAGS }], mdat: Uint8Array.of(Number(group), Number(object), 3, 4) });
     await pair.server.sendObject(stream, object, bytes);
@@ -82,7 +83,9 @@ async function fixture(options: { draft?: 14 | 16 | 18 | 22; transform?: MoqtPla
     .map(bytes => Number(readCmafChunkSamples(bytes, parseLocmafTrackContext(init)).effective.baseMediaDecodeTime));
   const destroy = async () => { await player.destroy(); await pair.client.close(); await pair.server.close(); };
   const finish = async () => { await pair.server.publishDone(requests[0]!.id, varint(2n), 'finite complete'); await settle(); };
-  return { client: pair.client, server: pair.server, player, adapter, send, open, close, output, finish, requests, async acceptName(name: string, alias: bigint) { const request = requests.find(r => r.name === name); expect(request).toBeDefined(); await pair.server.acceptSubscribe(request!.id, alias); aliases.set(alias, request!.id); await settle(); }, native: source, errors, wireErrors: pair.errors, destroy };
+  /** Whether the player sent STOP_SENDING on the server's subgroup stream for `group`. */
+  const stopped = (group: bigint, subgroup = 0n) => pipes.get(`${group}:${subgroup}`)?.readCancelled ?? null;
+  return { client: pair.client, server: pair.server, player, adapter, send, stopped, open, close, output, finish, requests, async acceptName(name: string, alias: bigint) { const request = requests.find(r => r.name === name); expect(request).toBeDefined(); await pair.server.acceptSubscribe(request!.id, alias); aliases.set(alias, request!.id); await settle(); }, native: source, errors, wireErrors: pair.errors, destroy };
 }
 
 it.each([100, 1500])('MSE public player preserves old-group tail received after %s ms before releasing the successor', async stallMs => {
@@ -445,9 +448,46 @@ it.each([true, false])('early stale-group drop follows the sink verdict for an o
     expect(f.adapter.getCommittedGroupFloor('video', 'video', JSON.stringify([['review', 'picture'], 'video']))).toBe(2n);
     const verdict = vi.spyOn(f.adapter, 'isStaleGroup').mockReturnValue(stale);
     const appended = vi.spyOn(f.adapter, 'appendChunk');
-    await f.send(1n, 1n, 20, true);
+    await f.send(1n, 1n, 20);
+    expect(f.stopped(1n)).toBe(stale);
     expect(verdict).toHaveBeenCalledWith('video', 'video', 1n, JSON.stringify([['review', 'picture'], 'video']));
     expect(appended.mock.calls.some(call => call[3] === 1n)).toBe(!stale);
     expect(f.errors).toEqual([]);
+  } finally { await f.destroy(); }
+});
+
+// Transport §10.4.3: a subscriber MAY send STOP_SENDING for a subgroup whose
+// group is no longer of interest. Below the committed floor, every object is
+// discarded on arrival.
+it('stops sending older groups once the committed floor passes them, keeping the current group', async () => {
+  const f = await fixture();
+  const key = JSON.stringify([['review', 'picture'], 'video']);
+  const stopSending = vi.spyOn(f.client, 'stopSending');
+  try {
+    await f.send(1n, 0n, 0); await f.send(2n, 0n, 600); await f.send(3n, 0n, 1200);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(f.adapter.getCommittedGroupFloor('video', 'video', key)).toBe(3n);
+    expect([f.stopped(1n), f.stopped(2n), f.stopped(3n)]).toEqual([false, false, false]);
+    // A late object of group 1 is discarded and stops both groups below the floor.
+    await f.send(1n, 1n, 20); await f.send(2n, 1n, 620);
+    expect([f.stopped(1n), f.stopped(2n), f.stopped(3n)]).toEqual([true, true, false]);
+    expect(stopSending).toHaveBeenCalledTimes(2);
+    expect(stopSending.mock.calls.map(([, code]) => code)).toEqual([1n, 1n]);
+    await f.send(3n, 1n, 1220);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(f.output()).toEqual([0, 600, 1200, 1220]);
+    expect(f.errors).toEqual([]); expect(f.wireErrors).toEqual([]);
+  } finally { await f.destroy(); }
+});
+
+it('does not stop an older group whose tail is still accepted below a held floor', async () => {
+  const f = await fixture();
+  try {
+    await f.send(1n, 0n, 0); await f.send(2n, 0n, 60, true);
+    await vi.advanceTimersByTimeAsync(100);
+    await f.send(1n, 1n, 20); await f.send(1n, 2n, 40, true);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(f.output()).toEqual([0, 20, 40, 60]);
+    expect(f.stopped(1n)).toBe(false);
   } finally { await f.destroy(); }
 });
