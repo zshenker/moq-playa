@@ -4116,6 +4116,7 @@ export class MseMediaSource implements MediaSourceLike {
     }
     // A crossed wide gap never borrows the switch allowance: it is only
     // reported, and escalated if it persists, so the player can recover.
+    let held = false;
     if (wide && !recovery && (crossed || !this.switchRecoveryCovers(curEnd!, nextStart!))) {
       if (!c.wideWarned) {
         c.wideWarned = true;
@@ -4130,7 +4131,6 @@ export class MseMediaSource implements MediaSourceLike {
       // Live media still arriving holds the escalation. A held hole the
       // playhead stopped at (not crossed) jumps once a range both tracks can
       // play from appears; otherwise it waits.
-      let held = false;
       // A stranded hole keeps its own faster escalation and recovery landing.
       if (!stranded && (nowMs - c.armedAtMs >= bound || this.wideHoleHeldAt(curEnd!)) && this.holdWideHole(nowMs, curEnd!, ct)) {
         const landing = crossed ? null : this.playableLandingAfter(nextStart!);
@@ -4175,6 +4175,22 @@ export class MseMediaSource implements MediaSourceLike {
       return;
     }
     if (nowMs - this.lastGapJumpAtMs < MseMediaSource.GAP_JUMP_MIN_INTERVAL_MS) return;
+    // A live jump onto a range too short to play only stalls again, and the
+    // landing watch fails it. While video is still arriving, a hole the
+    // playhead stopped at waits for a range both tracks can play from instead,
+    // under the same hold as a wide hole. Crossed jumps re-read their exact
+    // gap before committing, so they cannot be retargeted.
+    if (!held && !recovery && !crossed && nextEnd !== null
+        && nextEnd - nextStart! < MseMediaSource.WIDE_HOLE_LANDING_MIN_SEC
+        && this.holdWideHole(nowMs, curEnd!, ct)) {
+      const landing = this.playableLandingAfter(nextStart!);
+      if (landing === null) {
+        this.labLog('short-hole-waiting', () => JSON.stringify({ ct, curEnd, nextStart, nextEnd, heldMs: Math.round(nowMs - this.wideHoleHold!.sinceMs) }), 2000);
+        return;
+      }
+      this.labLog('short-hole-landing', () => JSON.stringify({ ct, curEnd, nextStart, nextEnd, landing, heldMs: Math.round(nowMs - this.wideHoleHold!.sinceMs) }), 0);
+      nextStart = landing[0]; nextEnd = landing[1]; holeSec = nextStart - curEnd!;
+    }
 
     // Re-validate the landing at jump time (the tail may have grown; the
     // range must be nonempty).
