@@ -2511,6 +2511,9 @@ export class MoqtPlayer {
   /** TextEncoder for namespace/name byte encoding. */
   private readonly enc = new TextEncoder();
 
+  /** LAB ONLY: page URL flag swyield=1 (read in the constructor). */
+  private static labSwitchYield = false;
+
   constructor(config: MoqtPlayerConfig) {
     // LAB ONLY: page URL flags dto / sdto set deliveryTimeoutMs / subgroupDeliveryTimeoutMs
     // (milliseconds). Absent leaves the option as the page configured it.
@@ -2523,10 +2526,12 @@ export class MoqtPlayer {
           const value = Number(raw);
           return Number.isSafeInteger(value) && value > 0 ? value : undefined;
         };
+        // LAB ONLY: swyield=1 keeps a yielded downshift target while video coverage is thin.
+        MoqtPlayer.labSwitchYield = search.get('swyield') === '1';
         const dto = read('dto'), sdto = read('sdto');
         if (dto !== undefined) config = { ...config, deliveryTimeoutMs: dto };
         if (sdto !== undefined) config = { ...config, subgroupDeliveryTimeoutMs: sdto };
-        console.info(`[LAB] delivery-timeouts: ${JSON.stringify({ dtoFlag: search.get('dto'), sdtoFlag: search.get('sdto'),
+        console.info(`[LAB] delivery-timeouts: ${JSON.stringify({ dtoFlag: search.get('dto'), sdtoFlag: search.get('sdto'), swyield: MoqtPlayer.labSwitchYield,
           deliveryTimeoutMs: config.deliveryTimeoutMs ?? null, subgroupDeliveryTimeoutMs: config.subgroupDeliveryTimeoutMs ?? null })}`);
       }
     } catch { /* lab flags */ }
@@ -4420,9 +4425,34 @@ export class MoqtPlayer {
     const superseded = this.starvedDuringSwitch !== null || this.pendingGoaway !== null;
     this.discardPendingVideoSwitch(sw, new Error('Video switch yielded its subscription'), true);
     this.warmVideoSwitch = held;
-    if (!superseded) this.checkBandwidthAdaptation();
+    if (!superseded) this.checkBandwidthAdaptation(MoqtPlayer.labSwitchYield);
+    // An evaluation that holds still leaves the downshift wanted while video
+    // coverage is below the low threshold: a stall a few milliseconds short of
+    // the buffered end reads as thin, not empty, and must not cost the target.
+    // LAB ONLY: behind the page URL flag swyield=1.
+    const evaluated = this.warmVideoSwitch !== held;
+    const thin = !superseded && !evaluated && MoqtPlayer.labSwitchYield && this.videoCoverageThin();
+    const adopted = thin && this.adoptWarmVideoSwitch(held.reason, held.abrAction);
+    try {
+      let aheadUs: number | null | undefined = null;
+      try { aheadUs = this.mediaSource?.getBufferAheadUs?.(); } catch { /* unreadable */ }
+      console.info(`[LAB] switch-yield: ${JSON.stringify({ track: held.targetTrack?.name ?? null, flag: MoqtPlayer.labSwitchYield,
+        superseded, adoptedByAbr: evaluated && this.pendingVideoSwitch !== null, thin, adoptedThin: adopted, aheadUs: aheadUs ?? null })}`);
+    } catch { /* lab log only */ }
+    if (adopted) return true;
     this.retireWarmVideoSwitch();
     return true;
+  }
+
+  /** Video buffered ahead of the playhead is known and below the ABR's low threshold. */
+  private videoCoverageThin(): boolean {
+    const abr = this.bufferAbrController;
+    let ahead: number | null | undefined;
+    try { ahead = this.mediaSource?.getBufferAheadUs?.(); } catch { return false; }
+    // The same session and control state the bandwidth evaluation requires to act.
+    return abr !== null && this.qualityController?.isAutoQuality === true && this.playbackIntent === true
+      && this.state === PlayerState.PLAYING && this.connection?.session?.state === SessionState.ESTABLISHED
+      && typeof ahead === 'number' && Number.isFinite(ahead) && ahead >= 0 && ahead < abr.lowThresholdUs;
   }
 
   private adoptWarmVideoSwitch(reason: string, abrAction?: 'downshift' | 'upshift'): boolean {
@@ -11458,14 +11488,15 @@ export class MoqtPlayer {
     }
   }
 
-  private checkBandwidthAdaptation(): void {
+  /** keepWarm: a held target the evaluation did not adopt stays held for the caller to settle. */
+  private checkBandwidthAdaptation(keepWarm = false): void {
     if (this.evaluatingBandwidth) return;
     this.evaluatingBandwidth = true;
     const warm = this.warmVideoSwitch;
     try { this.evaluateBandwidthAdaptation(); }
     finally {
       this.evaluatingBandwidth = false;
-      if (warm && this.warmVideoSwitch === warm) this.retireWarmVideoSwitch();
+      if (!keepWarm && warm && this.warmVideoSwitch === warm) this.retireWarmVideoSwitch();
     }
   }
 
