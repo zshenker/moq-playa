@@ -812,6 +812,61 @@ describe.each([18, 22] as const)('accepted automatic live target across timeout,
       expect(f.requests.filter(request => request.name === 'nextVideo')).toHaveLength(1);
     } finally { await f.destroy(); }
   });
+
+  // A slow path: the target is accepted, but its history answer (Joining FETCH
+  // or fill) is still in flight at the first staging deadline. The refused-history
+  // case above keeps the subscription warm; this one has made more progress and
+  // must not do worse by being abandoned and requested again from scratch.
+  // A playhead stalled a few milliseconds before the end of its video (Firefox
+  // stops about one frame short; Chrome plays to the end) reads as thin, not
+  // empty, coverage. The yielded target must still be kept warm, as it is when
+  // the buffer reads exactly empty. CONTROL: healthy coverage retires it.
+  it.each([
+    ['exactly empty', 0, true],
+    ['a few milliseconds ahead', 8_000, true],
+    ['two seconds ahead (CONTROL)', 2_000_000, false],
+  ] as const)('across the first deadline with video %s, the accepted subscription is kept: %s (LAB swyield=1)', async (_label, aheadUs, kept) => {
+    const f = await fixture(draft, { controlledClock: true, warmDownshift: true });
+    const lab = MoqtPlayer as unknown as { labSwitchYield: boolean };
+    lab.labSwitchYield = true;
+    try {
+      await playOldPartial(f);
+      f.pub.setMode('refuse');
+      await f.pub.publishGroup('nextVideo', 3n);
+      await f.pub.publishGroup('nextVideo', 4n);
+      f.player.setAutoQuality(true);
+      const ahead = vi.spyOn(f.adapter, 'getBufferAheadUs').mockReturnValue(0);
+      await f.player.selectVideoTrack('nextVideo', 'bandwidth', 'downshift');
+      await settle();
+      const target = await f.pub.accept('nextVideo');
+      if (draft === 22) await f.pub.answerFill('nextVideo');
+      ahead.mockReturnValue(aheadUs);
+      await f.advance(3_001);
+      expect(f.unsubscribed.filter(entry => entry.id === target.id), 'target retirements at the first deadline').toHaveLength(kept ? 0 : 1);
+      expect(f.events.filter(event => event.startsWith('quality_switch_failed'))).toEqual([]);
+      expect(f.errors).toEqual([]);
+      expect(f.requests.filter(request => request.name === 'nextVideo')).toHaveLength(1);
+    } finally { lab.labSwitchYield = false; await f.destroy(); }
+  });
+
+  it('LAB without swyield the yielded target is retired with video a few milliseconds ahead (baseline)', async () => {
+    const f = await fixture(draft, { controlledClock: true, warmDownshift: true });
+    try {
+      await playOldPartial(f);
+      f.pub.setMode('refuse');
+      await f.pub.publishGroup('nextVideo', 3n);
+      await f.pub.publishGroup('nextVideo', 4n);
+      f.player.setAutoQuality(true);
+      const ahead = vi.spyOn(f.adapter, 'getBufferAheadUs').mockReturnValue(0);
+      await f.player.selectVideoTrack('nextVideo', 'bandwidth', 'downshift');
+      await settle();
+      const target = await f.pub.accept('nextVideo');
+      if (draft === 22) await f.pub.answerFill('nextVideo');
+      ahead.mockReturnValue(8_000);
+      await f.advance(3_001);
+      expect(f.unsubscribed.filter(entry => entry.id === target.id)).toHaveLength(1);
+    } finally { await f.destroy(); }
+  });
 });
 
 
