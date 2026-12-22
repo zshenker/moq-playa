@@ -4432,16 +4432,66 @@ export class MoqtPlayer {
     // LAB ONLY: behind the page URL flag swyield=1.
     const evaluated = this.warmVideoSwitch !== held;
     const thin = !superseded && !evaluated && MoqtPlayer.labSwitchYield && this.videoCoverageThin();
+    // LAB ONLY: every adoption precondition as it stands just before the attempt.
+    let pre: Record<string, unknown> | null = null;
+    if (thin) {
+      try {
+        const prior = this.warmVideoSwitch;
+        pre = {
+          warmHeld: prior === held,
+          capPassed: prior ? performance.now() >= prior.warmCapMs! : null,
+          capLeftMs: prior?.warmCapMs !== undefined ? Math.round(prior.warmCapMs - performance.now()) : null,
+          pendingVideoSwitch: this.pendingVideoSwitch !== null,
+          pendingVideoSwitchTrack: this.pendingVideoSwitch?.targetTrack?.name ?? null,
+          pendingVideoSwitchPhase: this.pendingVideoSwitch?.phase ?? null,
+          switchInProgress: !!this.switchInProgress,
+          currentMigration: this.currentMigration !== null,
+          mediaSelection: this.mediaSelection !== null,
+          catalogReselection: this.catalogReselection !== null,
+          pendingRetypes: [...this.pendingRetypes.keys()],
+          state: this.state,
+          seekIsPreparing: this.seekIsPreparing(),
+          destroyed: this._destroyed,
+          terminal: this.isTerminalState(),
+          playbackIntent: this.playbackIntent,
+          connectionSame: prior ? this.connection === prior.connection : null,
+          generationSame: prior ? this.bootstrapGeneration === prior.generation : null,
+          mediaSourceSame: prior ? this.mediaSource === prior.mediaSource : null,
+          catalogSame: prior ? this._catalogState === prior.catalog : null,
+        };
+      } catch (error) { pre = { error: String(error).slice(0, 120) }; }
+    }
     const adopted = thin && this.adoptWarmVideoSwitch(held.reason, held.abrAction);
     try {
       let aheadUs: number | null | undefined = null;
       try { aheadUs = this.mediaSource?.getBufferAheadUs?.(); } catch { /* unreadable */ }
       console.info(`[LAB] switch-yield: ${JSON.stringify({ track: held.targetTrack?.name ?? null, flag: MoqtPlayer.labSwitchYield,
-        superseded, adoptedByAbr: evaluated && this.pendingVideoSwitch !== null, thin, adoptedThin: adopted, aheadUs: aheadUs ?? null })}`);
+        superseded, adoptedByAbr: evaluated && this.pendingVideoSwitch !== null, thin, adoptedThin: adopted, aheadUs: aheadUs ?? null,
+        ...(pre && !adopted ? { refusedBy: MoqtPlayer.labFirstRefusal(pre), pre } : {}) })}`);
     } catch { /* lab log only */ }
     if (adopted) return true;
     this.retireWarmVideoSwitch();
     return true;
+  }
+
+  /** LAB ONLY: the first adoption precondition that fails, in adoptWarmVideoSwitch's order. */
+  private static labFirstRefusal(pre: Record<string, unknown>): string {
+    if ('error' in pre) return 'unreadable';
+    if (pre.warmHeld === false) return 'warmNotHeld';
+    if (pre.capPassed === true) return 'cap';
+    for (const key of ['pendingVideoSwitch', 'switchInProgress', 'currentMigration', 'mediaSelection', 'catalogReselection'] as const) {
+      if (pre[key] === true) return key;
+    }
+    if (Array.isArray(pre.pendingRetypes) && pre.pendingRetypes.length > 0) return 'pendingRetype';
+    if (pre.state !== PlayerState.PLAYING) return 'state';
+    if (pre.seekIsPreparing === true) return 'seekIsPreparing';
+    if (pre.destroyed === true) return 'destroyed';
+    if (pre.terminal === true) return 'terminal';
+    if (pre.playbackIntent !== true) return 'playbackIntent';
+    for (const key of ['connectionSame', 'generationSame', 'mediaSourceSame', 'catalogSame'] as const) {
+      if (pre[key] === false) return key.replace('Same', 'Changed');
+    }
+    return 'none';
   }
 
   /** Video buffered ahead of the playhead is known and below the ABR's low threshold. */
