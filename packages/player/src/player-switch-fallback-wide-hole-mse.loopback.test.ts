@@ -849,6 +849,36 @@ describe.each([18, 22] as const)('accepted automatic live target across timeout,
     } finally { lab.labSwitchYield = false; await f.destroy(); }
   });
 
+  it('LAB swyield=1 logs the first failed adoption precondition when thin coverage cannot adopt', async () => {
+    const f = await fixture(draft, { controlledClock: true, warmDownshift: true });
+    const lab = MoqtPlayer as unknown as { labSwitchYield: boolean };
+    lab.labSwitchYield = true;
+    const info = vi.spyOn(console, 'info');
+    try {
+      await playOldPartial(f);
+      f.pub.setMode('refuse');
+      await f.pub.publishGroup('nextVideo', 3n);
+      await f.pub.publishGroup('nextVideo', 4n);
+      f.player.setAutoQuality(true);
+      const ahead = vi.spyOn(f.adapter, 'getBufferAheadUs').mockReturnValue(0);
+      await f.player.selectVideoTrack('nextVideo', 'bandwidth', 'downshift');
+      await settle();
+      const target = await f.pub.accept('nextVideo');
+      if (draft === 22) await f.pub.answerFill('nextVideo');
+      ahead.mockReturnValue(8_000);
+      // A media selection in flight at the deadline: the evaluation holds, coverage is thin, adoption refuses.
+      (f.player as unknown as { mediaSelection: unknown }).mediaSelection = {};
+      await f.advance(3_001);
+      (f.player as unknown as { mediaSelection: unknown }).mediaSelection = null;
+      const line = info.mock.calls.map(call => String(call[0])).find(text => text.startsWith('[LAB] switch-yield: '));
+      expect(line).toBeDefined();
+      const logged = JSON.parse(line!.slice('[LAB] switch-yield: '.length));
+      expect(logged).toMatchObject({ thin: true, adoptedThin: false, refusedBy: 'mediaSelection',
+        pre: { mediaSelection: true, pendingVideoSwitch: false, capPassed: false, connectionSame: true } });
+      expect(f.unsubscribed.filter(entry => entry.id === target.id)).toHaveLength(1);
+    } finally { lab.labSwitchYield = false; info.mockRestore(); await f.destroy(); }
+  });
+
   it('LAB without swyield the yielded target is retired with video a few milliseconds ahead (baseline)', async () => {
     const f = await fixture(draft, { controlledClock: true, warmDownshift: true });
     try {
