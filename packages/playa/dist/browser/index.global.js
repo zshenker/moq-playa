@@ -49862,6 +49862,8 @@ var PlayaPlayer = (() => {
     }
     /** TextEncoder for namespace/name byte encoding. */
     enc = new TextEncoder();
+    /** LAB ONLY: page URL flag swyield=1 (read in the constructor). */
+    static labSwitchYield = false;
     constructor(config) {
       try {
         const search = typeof location !== "undefined" ? new URLSearchParams(location.search) : null;
@@ -49873,6 +49875,7 @@ var PlayaPlayer = (() => {
             const value = Number(raw);
             return Number.isSafeInteger(value) && value > 0 ? value : void 0;
           };
+          _MoqtPlayer.labSwitchYield = search.get("swyield") === "1";
           const dto = read("dto"), sdto = read("sdto");
           if (dto !== void 0)
             config = { ...config, deliveryTimeoutMs: dto };
@@ -49881,6 +49884,7 @@ var PlayaPlayer = (() => {
           console.info(`[LAB] delivery-timeouts: ${JSON.stringify({
             dtoFlag: search.get("dto"),
             sdtoFlag: search.get("sdto"),
+            swyield: _MoqtPlayer.labSwitchYield,
             deliveryTimeoutMs: config.deliveryTimeoutMs ?? null,
             subgroupDeliveryTimeoutMs: config.subgroupDeliveryTimeoutMs ?? null
           })}`);
@@ -51782,9 +51786,42 @@ var PlayaPlayer = (() => {
       this.discardPendingVideoSwitch(sw, new Error("Video switch yielded its subscription"), true);
       this.warmVideoSwitch = held;
       if (!superseded)
-        this.checkBandwidthAdaptation();
+        this.checkBandwidthAdaptation(_MoqtPlayer.labSwitchYield);
+      const evaluated = this.warmVideoSwitch !== held;
+      const thin = !superseded && !evaluated && _MoqtPlayer.labSwitchYield && this.videoCoverageThin();
+      const adopted = thin && this.adoptWarmVideoSwitch(held.reason, held.abrAction);
+      try {
+        let aheadUs = null;
+        try {
+          aheadUs = this.mediaSource?.getBufferAheadUs?.();
+        } catch {
+        }
+        console.info(`[LAB] switch-yield: ${JSON.stringify({
+          track: held.targetTrack?.name ?? null,
+          flag: _MoqtPlayer.labSwitchYield,
+          superseded,
+          adoptedByAbr: evaluated && this.pendingVideoSwitch !== null,
+          thin,
+          adoptedThin: adopted,
+          aheadUs: aheadUs ?? null
+        })}`);
+      } catch {
+      }
+      if (adopted)
+        return true;
       this.retireWarmVideoSwitch();
       return true;
+    }
+    /** Video buffered ahead of the playhead is known and below the ABR's low threshold. */
+    videoCoverageThin() {
+      const abr = this.bufferAbrController;
+      let ahead;
+      try {
+        ahead = this.mediaSource?.getBufferAheadUs?.();
+      } catch {
+        return false;
+      }
+      return abr !== null && this.qualityController?.isAutoQuality === true && this.playbackIntent === true && this.state === PlayerState.PLAYING && this.connection?.session?.state === SessionState.ESTABLISHED && typeof ahead === "number" && Number.isFinite(ahead) && ahead >= 0 && ahead < abr.lowThresholdUs;
     }
     adoptWarmVideoSwitch(reason, abrAction) {
       const prior = this.warmVideoSwitch;
@@ -58425,7 +58462,8 @@ var PlayaPlayer = (() => {
         return null;
       }
     }
-    checkBandwidthAdaptation() {
+    /** keepWarm: a held target the evaluation did not adopt stays held for the caller to settle. */
+    checkBandwidthAdaptation(keepWarm = false) {
       if (this.evaluatingBandwidth)
         return;
       this.evaluatingBandwidth = true;
@@ -58434,7 +58472,7 @@ var PlayaPlayer = (() => {
         this.evaluateBandwidthAdaptation();
       } finally {
         this.evaluatingBandwidth = false;
-        if (warm && this.warmVideoSwitch === warm)
+        if (!keepWarm && warm && this.warmVideoSwitch === warm)
           this.retireWarmVideoSwitch();
       }
     }
