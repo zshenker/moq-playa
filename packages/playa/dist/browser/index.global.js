@@ -49710,6 +49710,17 @@ var PlayaPlayer = (() => {
      * default, clamped at priority 0. This is a scheduling preference. Video keeps
      * whatever the configured parameters say (or none: the relay's default).
      */
+    /**
+     * LAB ONLY, behind catprio=1: the catalog one step more urgent than both
+     * media priorities, clamped at 0 (125 with the defaults). Lab port of c2aa61b.
+     */
+    labCatalogPriorityOption() {
+      if (!_MoqtPlayer.labCatalogPriority)
+        return {};
+      const base = this.config.subscriberPriority ?? DEFAULT_SUBSCRIBER_PRIORITY;
+      const audio = this.config.audioSubscriberPriority ?? Math.max(0, base - 2);
+      return { subscriberPriority: varint(BigInt(Math.max(0, Math.min(base, audio) - 1))) };
+    }
     subscriberPriorityFor(mediaType) {
       if (mediaType !== "audio")
         return {};
@@ -49864,6 +49875,8 @@ var PlayaPlayer = (() => {
     enc = new TextEncoder();
     /** LAB ONLY: page URL flag swyield=1 (read in the constructor). */
     static labSwitchYield = false;
+    /** LAB ONLY: page URL flag catprio=1 (read in the constructor). */
+    static labCatalogPriority = false;
     constructor(config) {
       try {
         const search = typeof location !== "undefined" ? new URLSearchParams(location.search) : null;
@@ -49876,6 +49889,7 @@ var PlayaPlayer = (() => {
             return Number.isSafeInteger(value) && value > 0 ? value : void 0;
           };
           _MoqtPlayer.labSwitchYield = search.get("swyield") === "1";
+          _MoqtPlayer.labCatalogPriority = search.get("catprio") === "1";
           const dto = read("dto"), sdto = read("sdto");
           if (dto !== void 0)
             config = { ...config, deliveryTimeoutMs: dto };
@@ -49885,6 +49899,7 @@ var PlayaPlayer = (() => {
             dtoFlag: search.get("dto"),
             sdtoFlag: search.get("sdto"),
             swyield: _MoqtPlayer.labSwitchYield,
+            catprio: _MoqtPlayer.labCatalogPriority,
             deliveryTimeoutMs: config.deliveryTimeoutMs ?? null,
             subgroupDeliveryTimeoutMs: config.subgroupDeliveryTimeoutMs ?? null
           })}`);
@@ -56899,6 +56914,7 @@ var PlayaPlayer = (() => {
       const gen = this.bootstrapGeneration;
       return {
         subscriptionFilter: { type: "LargestObject" },
+        ...this.labCatalogPriorityOption(),
         ...this.usesCatalogFill(conn) ? { fill: CATALOG_FILL } : {},
         onRequestId: (id) => {
           if (gen !== this.bootstrapGeneration)
@@ -56962,6 +56978,7 @@ var PlayaPlayer = (() => {
               await conn.joiningFetch({
                 joiningFetchType: "relative",
                 joiningRequestId: slots.catalogRequestId,
+                ...this.labCatalogPriorityOption(),
                 joiningStart: 0n,
                 groupOrder: varint(0x1n),
                 // ascending — explicit on every bootstrap fetch
@@ -57402,6 +57419,7 @@ var PlayaPlayer = (() => {
               await conn.joiningFetch({
                 joiningFetchType: "relative",
                 joiningRequestId: subReqId,
+                ...this.labCatalogPriorityOption(),
                 joiningStart: 0n,
                 groupOrder: varint(0x1n),
                 onRequestId: (id) => {
