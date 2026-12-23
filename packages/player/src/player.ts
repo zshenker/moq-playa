@@ -2807,6 +2807,8 @@ export class MoqtPlayer {
       });
     this.refusedVideoTargets.clear();
     this._catalogState = state;
+    // LAB ONLY: behind the page URL flag swyield=1.
+    if (MoqtPlayer.labSwitchYield && !changed && previous) this.carrySwitchCatalog(previous, state);
     // Retire excluded routes synchronously, before observers can deliver more media.
     if (state.msfDraft === 'draft-02' && this.connection) {
       const excluded = buildCatalogSelection(state, { catalogNamespace: this.config.namespace }).excluded;
@@ -2846,6 +2848,35 @@ export class MoqtPlayer {
       });
     }
     this.refreshMediaSelection();
+  }
+
+  /**
+   * A live publisher may send a new catalog object with every group. When the
+   * update leaves the switch target's declaration as it was, a pending or held
+   * switch stays valid under the new object; one that replaced it is refused at
+   * adoption. (Lab port of 23245f7.)
+   */
+  private carrySwitchCatalog(previous: CatalogState, state: CatalogState): void {
+    for (const [kind, sw] of [['pending', this.pendingVideoSwitch], ['held', this.warmVideoSwitch]] as const) {
+      if (!sw || sw.catalog !== previous) continue;
+      const key = this.initKey(sw.targetTrack);
+      const before = previous.tracks.find(track => this.initKey(track) === key);
+      const after = state.tracks.find(track => this.initKey(track) === key);
+      const why = previous.msfDraft !== state.msfDraft ? 'draft' : !before || !after ? 'undeclared'
+        : !this.catalogTrackAllowed(after, state) ? 'excluded'
+        : (['codec', 'packaging', 'initData', 'initRef', 'initTrack', 'role', 'altGroup', 'renderGroup', 'keyframeSpacing', 'samplerate', 'channelConfig'] as const)
+          .find(field => before[field] !== after[field])
+        ?? (this.resolveInlineInitData(before, previous) !== this.resolveInlineInitData(after, state) ? 'inlineInit' : null);
+      if (why === null) {
+        sw.catalog = state;
+        const carried = sw as { labCatalogCarried?: number };
+        carried.labCatalogCarried = (carried.labCatalogCarried ?? 0) + 1;
+      }
+      try {
+        console.info(`[LAB] switch-catalog: ${JSON.stringify({ track: sw.targetTrack?.name ?? null, kind, carried: why === null,
+          ...(why === null ? {} : { why }) })}`);
+      } catch { /* lab log only */ }
+    }
   }
 
   /** Remove the old presentation before adding a new one, retaining the session and user intent. */
@@ -4467,6 +4498,7 @@ export class MoqtPlayer {
       try { aheadUs = this.mediaSource?.getBufferAheadUs?.(); } catch { /* unreadable */ }
       console.info(`[LAB] switch-yield: ${JSON.stringify({ track: held.targetTrack?.name ?? null, flag: MoqtPlayer.labSwitchYield,
         superseded, adoptedByAbr: evaluated && this.pendingVideoSwitch !== null, thin, adoptedThin: adopted, aheadUs: aheadUs ?? null,
+        catalogCarried: (held as { labCatalogCarried?: number }).labCatalogCarried ?? 0,
         ...(pre && !adopted ? { refusedBy: MoqtPlayer.labFirstRefusal(pre), pre } : {}) })}`);
     } catch { /* lab log only */ }
     if (adopted) return true;
