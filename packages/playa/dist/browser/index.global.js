@@ -50138,6 +50138,8 @@ var PlayaPlayer = (() => {
       });
       this.refusedVideoTargets.clear();
       this._catalogState = state;
+      if (_MoqtPlayer.labSwitchYield && !changed && previous)
+        this.carrySwitchCatalog(previous, state);
       if (state.msfDraft === "draft-02" && this.connection) {
         const excluded = buildCatalogSelection(state, { catalogNamespace: this.config.namespace }).excluded;
         for (const [id, sub] of this.activeSubscriptions) {
@@ -50186,6 +50188,36 @@ var PlayaPlayer = (() => {
         });
       }
       this.refreshMediaSelection();
+    }
+    /**
+     * A live publisher may send a new catalog object with every group. When the
+     * update leaves the switch target's declaration as it was, a pending or held
+     * switch stays valid under the new object; one that replaced it is refused at
+     * adoption. (Lab port of 23245f7.)
+     */
+    carrySwitchCatalog(previous, state) {
+      for (const [kind, sw] of [["pending", this.pendingVideoSwitch], ["held", this.warmVideoSwitch]]) {
+        if (!sw || sw.catalog !== previous)
+          continue;
+        const key = this.initKey(sw.targetTrack);
+        const before3 = previous.tracks.find((track) => this.initKey(track) === key);
+        const after = state.tracks.find((track) => this.initKey(track) === key);
+        const why = previous.msfDraft !== state.msfDraft ? "draft" : !before3 || !after ? "undeclared" : !this.catalogTrackAllowed(after, state) ? "excluded" : ["codec", "packaging", "initData", "initRef", "initTrack", "role", "altGroup", "renderGroup", "keyframeSpacing", "samplerate", "channelConfig"].find((field) => before3[field] !== after[field]) ?? (this.resolveInlineInitData(before3, previous) !== this.resolveInlineInitData(after, state) ? "inlineInit" : null);
+        if (why === null) {
+          sw.catalog = state;
+          const carried = sw;
+          carried.labCatalogCarried = (carried.labCatalogCarried ?? 0) + 1;
+        }
+        try {
+          console.info(`[LAB] switch-catalog: ${JSON.stringify({
+            track: sw.targetTrack?.name ?? null,
+            kind,
+            carried: why === null,
+            ...why === null ? {} : { why }
+          })}`);
+        } catch {
+        }
+      }
     }
     /** Remove the old presentation before adding a new one, retaining the session and user intent. */
     async reselectUpdatedCatalog(current, cancelled) {
@@ -51834,6 +51866,7 @@ var PlayaPlayer = (() => {
           thin,
           adoptedThin: adopted,
           aheadUs: aheadUs ?? null,
+          catalogCarried: held.labCatalogCarried ?? 0,
           ...pre && !adopted ? { refusedBy: _MoqtPlayer.labFirstRefusal(pre), pre } : {}
         })}`);
       } catch {
