@@ -2377,6 +2377,17 @@ export class MoqtPlayer {
    * default, clamped at priority 0. This is a scheduling preference. Video keeps
    * whatever the configured parameters say (or none: the relay's default).
    */
+  /**
+   * LAB ONLY, behind catprio=1: the catalog one step more urgent than both
+   * media priorities, clamped at 0 (125 with the defaults). Lab port of c2aa61b.
+   */
+  private labCatalogPriorityOption(): { subscriberPriority?: ReturnType<typeof varint> } {
+    if (!MoqtPlayer.labCatalogPriority) return {};
+    const base = this.config.subscriberPriority ?? DEFAULT_SUBSCRIBER_PRIORITY;
+    const audio = this.config.audioSubscriberPriority ?? Math.max(0, base - 2);
+    return { subscriberPriority: varint(BigInt(Math.max(0, Math.min(base, audio) - 1))) };
+  }
+
   private subscriberPriorityFor(mediaType: string): { subscriberPriority?: ReturnType<typeof varint> } {
     if (mediaType !== 'audio') return {};
     const base = this.config.subscriberPriority ?? DEFAULT_SUBSCRIBER_PRIORITY;
@@ -2513,6 +2524,8 @@ export class MoqtPlayer {
 
   /** LAB ONLY: page URL flag swyield=1 (read in the constructor). */
   private static labSwitchYield = false;
+  /** LAB ONLY: page URL flag catprio=1 (read in the constructor). */
+  private static labCatalogPriority = false;
 
   constructor(config: MoqtPlayerConfig) {
     // LAB ONLY: page URL flags dto / sdto set deliveryTimeoutMs / subgroupDeliveryTimeoutMs
@@ -2528,10 +2541,12 @@ export class MoqtPlayer {
         };
         // LAB ONLY: swyield=1 keeps a yielded downshift target while video coverage is thin.
         MoqtPlayer.labSwitchYield = search.get('swyield') === '1';
+        // LAB ONLY: catprio=1 requests the catalog ahead of media (lab port of c2aa61b).
+        MoqtPlayer.labCatalogPriority = search.get('catprio') === '1';
         const dto = read('dto'), sdto = read('sdto');
         if (dto !== undefined) config = { ...config, deliveryTimeoutMs: dto };
         if (sdto !== undefined) config = { ...config, subgroupDeliveryTimeoutMs: sdto };
-        console.info(`[LAB] delivery-timeouts: ${JSON.stringify({ dtoFlag: search.get('dto'), sdtoFlag: search.get('sdto'), swyield: MoqtPlayer.labSwitchYield,
+        console.info(`[LAB] delivery-timeouts: ${JSON.stringify({ dtoFlag: search.get('dto'), sdtoFlag: search.get('sdto'), swyield: MoqtPlayer.labSwitchYield, catprio: MoqtPlayer.labCatalogPriority,
           deliveryTimeoutMs: config.deliveryTimeoutMs ?? null, subgroupDeliveryTimeoutMs: config.subgroupDeliveryTimeoutMs ?? null })}`);
       }
     } catch { /* lab flags */ }
@@ -9860,6 +9875,7 @@ export class MoqtPlayer {
     const gen = this.bootstrapGeneration;
     return {
       subscriptionFilter: { type: 'LargestObject' as const },
+      ...this.labCatalogPriorityOption(),
       ...(this.usesCatalogFill(conn) ? { fill: CATALOG_FILL } : {}),
       onRequestId: (id: bigint) => {
         if (gen !== this.bootstrapGeneration) return;
@@ -9929,6 +9945,7 @@ export class MoqtPlayer {
             await conn.joiningFetch({
               joiningFetchType: 'relative',
               joiningRequestId: slots.catalogRequestId,
+              ...this.labCatalogPriorityOption(),
               joiningStart: 0n,
               groupOrder: varint(0x1n), // ascending — explicit on every bootstrap fetch
               onRequestId: (id: bigint) => {
@@ -10428,6 +10445,7 @@ export class MoqtPlayer {
             await conn.joiningFetch({
               joiningFetchType: 'relative',
               joiningRequestId: subReqId,
+              ...this.labCatalogPriorityOption(),
               joiningStart: 0n,
               groupOrder: varint(0x1n),
               onRequestId: (id: bigint) => {
