@@ -879,6 +879,48 @@ describe.each([18, 22] as const)('accepted automatic live target across timeout,
     } finally { lab.labSwitchYield = false; info.mockRestore(); await f.destroy(); }
   });
 
+  // A live publisher may send a new catalog object with every group. One that
+  // repeats the target's declaration between the request and the deadline is
+  // carried; one that changes it is refused as catalogChanged.
+  it.each([
+    ['repeats the target declaration', false, true],
+    ['changes the target declaration (CONTROL)', true, false],
+  ] as const)('LAB swyield=1 across the first deadline with thin video, a catalog refresh that %s', async (_label, change, kept) => {
+    const f = await fixture(draft, { controlledClock: true, warmDownshift: true });
+    const lab = MoqtPlayer as unknown as { labSwitchYield: boolean };
+    lab.labSwitchYield = true;
+    const info = vi.spyOn(console, 'info');
+    try {
+      await playOldPartial(f);
+      f.pub.setMode('refuse');
+      await f.pub.publishGroup('nextVideo', 3n);
+      await f.pub.publishGroup('nextVideo', 4n);
+      f.player.setAutoQuality(true);
+      const ahead = vi.spyOn(f.adapter, 'getBufferAheadUs').mockReturnValue(0);
+      await f.player.selectVideoTrack('nextVideo', 'bandwidth', 'downshift');
+      await settle();
+      const target = await f.pub.accept('nextVideo');
+      if (draft === 22) await f.pub.answerFill('nextVideo');
+      const state = f.player as unknown as { _catalogState: CatalogState; adoptUpdatedCatalog(state: CatalogState): void };
+      const refreshed = structuredClone(state._catalogState);
+      if (change) (refreshed.tracks.find(track => track.name === 'nextVideo') as { keyframeSpacing?: number }).keyframeSpacing = 4_000;
+      state.adoptUpdatedCatalog(refreshed);
+      await settle();
+      ahead.mockReturnValue(8_000);
+      await f.advance(3_001);
+      expect(f.unsubscribed.filter(entry => entry.id === target.id), 'target retirements at the first deadline').toHaveLength(kept ? 0 : 1);
+      expect(f.errors).toEqual([]);
+      const lines = info.mock.calls.map(call => String(call[0]));
+      const carry = lines.filter(text => text.startsWith('[LAB] switch-catalog: ')).map(text => JSON.parse(text.slice('[LAB] switch-catalog: '.length)));
+      expect(carry).toEqual([change ? { track: 'nextVideo', kind: 'pending', carried: false, why: 'keyframeSpacing' }
+        : { track: 'nextVideo', kind: 'pending', carried: true }]);
+      const yieldLine = lines.find(text => text.startsWith('[LAB] switch-yield: '));
+      const logged = JSON.parse(yieldLine!.slice('[LAB] switch-yield: '.length));
+      expect(logged).toMatchObject(change ? { thin: true, adoptedThin: false, catalogCarried: 0, refusedBy: 'catalogChanged' }
+        : { thin: true, adoptedThin: true, catalogCarried: 1 });
+    } finally { lab.labSwitchYield = false; info.mockRestore(); await f.destroy(); }
+  });
+
   it('LAB without swyield the yielded target is retired with video a few milliseconds ahead (baseline)', async () => {
     const f = await fixture(draft, { controlledClock: true, warmDownshift: true });
     try {
