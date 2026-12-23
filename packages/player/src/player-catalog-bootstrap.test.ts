@@ -746,6 +746,20 @@ describe('catalog bootstrap wiring — subscribe + join', () => {
         expect(BigInt(join.groupOrder)).toBe(0x1n);
     });
 
+    it.each([false, true])('LAB catprio=%s: catalog SUBSCRIBE and Joining FETCH priority', async flag => {
+        const lab = MoqtPlayer as unknown as { labCatalogPriority: boolean };
+        lab.labCatalogPriority = flag;
+        try {
+            const adapter = createMockAdapter(16);
+            await loadPlayer(adapter);
+            await flush();
+            const sub = adapter.subscribe.mock.calls[0]![2].subscriberPriority;
+            const join = adapter.joiningFetch.mock.calls[0]![0].subscriberPriority;
+            if (flag) { expect(BigInt(sub)).toBe(125n); expect(BigInt(join)).toBe(125n); }
+            else { expect(sub).toBeUndefined(); expect(join).toBeUndefined(); }
+        } finally { lab.labCatalogPriority = false; }
+    });
+
     it('#4c: the catalog subscribe carries the terminal-drain opt-in AND onDrained', async () => {
         const adapter = createMockAdapter(16);
         await loadPlayer(adapter);
