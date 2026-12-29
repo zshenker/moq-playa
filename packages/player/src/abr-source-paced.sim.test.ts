@@ -49,7 +49,7 @@ const CMAF_FRAME_TICKS = CMAF_TIMESCALE / FPS;
 
 interface Rung { readonly name: string; readonly bitrateBps: number }
 
-const LADDER: readonly Rung[] = [
+let LADDER: readonly Rung[] = [
   { name: 'v6000', bitrateBps: 6_000_000 },
   { name: 'v3000', bitrateBps: 3_000_000 },
   { name: 'v1500', bitrateBps: 1_500_000 },
@@ -171,8 +171,8 @@ class SourcePacedRelay {
    * burst delays the live frames behind it. 0 sends each frame as the link frees.
    */
   sendAheadUs = 0;
-  /** From this time the link carries this rate instead. */
-  capacityDrop: { readonly atUs: number; readonly bps: number } | null = null;
+  /** From this time the link carries this rate instead, until `endUs` if set. */
+  capacityDrop: { readonly atUs: number; readonly bps: number; readonly endUs?: number } | null = null;
   private readonly fetches: JoiningFetch[] = [];
   private readonly cancelledFetches = new Set<bigint>();
 
@@ -351,7 +351,7 @@ class SourcePacedRelay {
       }
       const [q] = this.queued.splice(best, 1);
       const start = Math.max(this.serverFreeUs, q!.releaseUs);
-      const bps = this.capacityDrop && start >= this.capacityDrop.atUs ? this.capacityDrop.bps
+      const bps = this.capacityDrop && start >= this.capacityDrop.atUs && start < (this.capacityDrop.endUs ?? Infinity) ? this.capacityDrop.bps
         : start < this.congestedUntilUs ? this.capacityBps : 30_000_000;
       this.serverFreeUs = start + (q!.bytes * 8 * 1_000_000) / bps;
       this.inFlight.push({ ...q!, arrivalUs: Math.round(this.serverFreeUs + PATH_DELAY_US) });
@@ -553,7 +553,13 @@ interface Scenario {
   /** Link time (µs) the relay commits ahead of the bottleneck, where priority no longer applies. Default 0. */
   readonly sendAheadUs?: number;
   /** From this time (µs) the link carries this rate instead. */
-  readonly capacityDrop?: { readonly atUs: number; readonly bps: number };
+  readonly capacityDrop?: { readonly atUs: number; readonly bps: number; readonly endUs?: number };
+  /**
+   * Drive buffer depth, stalls and freezes from a playhead instead of the
+   * scripted buffer and late-frame stalls. Video that runs out leaves the
+   * playhead moving on audio for `audioCarryUs`; then it stops.
+   */
+  readonly playhead?: { readonly startBufferUs: number; readonly audioCarryUs: number };
   /**
    * From this time (µs) the source is gone: the relay ends the playing video
    * subscription with PUBLISH_DONE, sends nothing more, and refuses every
@@ -601,6 +607,10 @@ interface Run {
   readonly recoveryReservations: number;
   readonly latency: readonly { atUs: number; latencyUs: number }[];
   readonly jumps: readonly number[];
+  /** With `playhead`: spans with no new video frame shown. */
+  readonly freezes: readonly { atUs: number; durationUs: number }[];
+  /** With `playhead`: rung changes as shown on screen. */
+  readonly shown: readonly { atUs: number; track: string }[];
 }
 
 async function flushMicrotasks(): Promise<void> {
@@ -648,6 +658,45 @@ async function runScenario(s: Scenario): Promise<Run> {
     flush: vi.fn(() => Promise.resolve()),
     reset: vi.fn(), queueDepth: 0, onFrame: null as any, onError: null as any, destroy: vi.fn(),
   };
+  const received = new Map<number, string>();
+  let head: number | null = null, starvedUs = 0, stallReported = false, lastShown = -1, lastShownAtUs = 0;
+  const freezes: { atUs: number; durationUs: number }[] = [], shown: { atUs: number; track: string }[] = [];
+  const modelAheadUs = () => {
+    if (head === null) return null;
+    let i = Math.floor(head / FRAME_US);
+    if (!received.has(i)) return 0;
+    while (received.has(i)) i++;
+    return i * FRAME_US - head;
+  };
+  /** One tick of the playhead model: play, carry on audio, stop, or cross a hole. */
+  const stepPlayhead = () => {
+    if (head === null) {
+      const first = Math.min(...received.keys()), last = Math.max(...received.keys());
+      if (received.size === 0 || (last - first) * FRAME_US < s.playhead!.startBufferUs) return;
+      head = first * FRAME_US; lastShownAtUs = clockUs;
+    }
+    const at = Math.floor(head / FRAME_US);
+    if (received.has(at)) {
+      if (at !== lastShown) {
+        if (clockUs - lastShownAtUs >= 250_000) freezes.push({ atUs: lastShownAtUs, durationUs: clockUs - lastShownAtUs });
+        lastShown = at; lastShownAtUs = clockUs;
+        if (shown.at(-1)?.track !== received.get(at)) shown.push({ atUs: clockUs, track: received.get(at)! });
+      }
+      starvedUs = 0; stallReported = false;
+      head += TICK_US;
+      return;
+    }
+    starvedUs += TICK_US;
+    const next = [...received.keys()].filter(i => i > at).sort((a, b) => a - b)[0];
+    if (starvedUs <= s.playhead!.audioCarryUs) { head += TICK_US; return; }
+    const stoppedUs = starvedUs - s.playhead!.audioCarryUs;
+    // A narrow hole is crossed about a second after the stop, as in the lab.
+    if (next !== undefined && stoppedUs >= 1_000_000) { head = next * FRAME_US; return; }
+    if (stoppedUs >= 250_000 && !stallReported) {
+      stallReported = true;
+      if (s.packaging === 'loc') renderer.onStall?.(stoppedUs / 1000); else mediaSource.onStall?.(stoppedUs / 1000);
+    }
+  };
   const elementRates: number[] = [];
   const mediaSource = {
     initialize: vi.fn(), appendChunk: vi.fn(), endOfStream: vi.fn(), reset: vi.fn(), destroy: vi.fn(),
@@ -662,7 +711,7 @@ async function runScenario(s: Scenario): Promise<Run> {
     changeType: vi.fn(() => Promise.resolve()),
     reserveSwitchRecovery: vi.fn(() => s.allowLiveRestart ? { activate: vi.fn(), revoke: vi.fn() } : null),
     setPlaybackRate: vi.fn((rate: number) => { elementRates.push(rate); }),
-    getBufferAheadUs: vi.fn(() => firstVideoUs === null ? null : s.bufferAheadUs?.(clockUs) ?? null),
+    getBufferAheadUs: vi.fn(() => firstVideoUs === null ? null : s.playhead ? modelAheadUs() : s.bufferAheadUs?.(clockUs) ?? null),
     // The highest group handed to the assembler stands in for what MSE committed.
     getCommittedGroupFloor: vi.fn((_mt: string, trackName: string) => assembledGroups.get(trackName)?.at(-1)),
   };
@@ -734,8 +783,9 @@ async function runScenario(s: Scenario): Promise<Run> {
     firstVideoUs ??= clockUs;
     lastDeliveryUs.set(trackName, clockUs);
     if (trackName !== internals.subscribedTrack('video')?.name) return;
+    if (s.playhead) received.set(Math.round(captureUs / FRAME_US), trackName);
     const lateUs = clockUs - (captureUs + playoutOffsetUs);
-    if (lateUs > 0) {
+    if (lateUs > 0 && !s.playhead) {
       playoutOffsetUs += lateUs + REBUFFER_US;
       stallsAtUs.push(clockUs);
       const stallMs = (lateUs + REBUFFER_US) / 1000;
@@ -766,6 +816,7 @@ async function runScenario(s: Scenario): Promise<Run> {
       }
       relay.advanceTo(t, setClock);
       vi.advanceTimersByTime(TICK_US / 1000);
+      if (s.playhead) stepPlayhead();
       player.tick();
       await flushMicrotasks();
       // Read the real shared timeline; the simulated renderer does not schedule frames.
@@ -776,7 +827,7 @@ async function runScenario(s: Scenario): Promise<Run> {
       }
     }
     return {
-      errors, elementRates, lastDeliveryUs, latency, jumps, recoveryReservations: mediaSource.reserveSwitchRecovery.mock.calls.length,
+      freezes, shown, errors, elementRates, lastDeliveryUs, latency, jumps, recoveryReservations: mediaSource.reserveSwitchRecovery.mock.calls.length,
       qualitySwitchCount: player.stats.qualitySwitchCount,
       finalTrack: internals.subscribedTrack('video')?.name,
       switches,
@@ -1416,4 +1467,37 @@ describe('delivery trend across six-second Groups', () => {
     expect(run.errors).toEqual([]);
   });
 
+});
+
+/**
+ * Study of downshifts that go straight to the rung a cut link can carry. Not a
+ * test: it runs only with RUNG_STUDY=<output file>, split by RUNG_SHARD=i/n.
+ */
+describe.skipIf(!process.env['RUNG_STUDY'])('study: downshift to a fitting rung', () => {
+  const lab: readonly Rung[] = [{ name: 'p720', bitrateBps: 2_500_000 }, { name: 'p480', bitrateBps: 1_200_000 }, { name: 'p360', bitrateBps: 600_000 }];
+  const previous = LADDER;
+  beforeAll(() => { LADDER = lab; });
+  afterAll(() => { LADDER = previous; });
+  it('writes the matrix', async () => {
+    const { appendFileSync, readFileSync } = await import('node:fs');
+    const [shard, shards] = (process.env['RUNG_SHARD'] ?? '0/1').split('/').map(Number) as [number, number];
+    const matrix = JSON.parse(readFileSync(process.env['RUNG_MATRIX']!, 'utf8')) as { name: string; fit?: object; scenario: Partial<Scenario> & { playerConfig?: object } }[];
+    for (const [i, entry] of matrix.entries()) {
+      if (i % shards !== shard) continue;
+      const cutUs = entry.scenario.capacityDrop!.atUs;
+      let row: object;
+      try {
+        const run = await runScenario({ packaging: 'cmaf', capacityBps: 20_000_000, durationUs: cutUs + SECONDS(14), startLevel: 0,
+          playhead: { startBufferUs: 550_000, audioCarryUs: 2_700_000 }, allowLiveRestart: true, ...entry.scenario,
+          playerConfig: { abrUpshiftProbe: false, ...entry.scenario.playerConfig, ...(entry.fit ? { abrDownshiftFit: entry.fit as any } : {}) } });
+        const rel = (us: number) => Math.round((us - cutUs) / 1000);
+        row = { freezeMs: Math.round(run.freezes.filter(f => f.atUs > cutUs - SECONDS(1)).reduce((n, f) => n + f.durationUs, 0) / 1000),
+          requests: run.subscribes.filter(q => q.atUs > cutUs).map(q => [rel(q.atUs), q.trackName]),
+          commits: run.switches.filter(w => w.atUs > cutUs).map(w => [rel(w.atUs), w.to, w.reason]),
+          shown: run.shown.filter(w => w.atUs > cutUs).map(w => [rel(w.atUs), w.track]), final: run.finalTrack,
+          failed: run.failedSwitches.length, fatal: run.errors.filter(e => e.severity === 'fatal').length };
+      } catch (error) { row = { error: String(error) }; }
+      appendFileSync(process.env['RUNG_STUDY']!, JSON.stringify({ name: entry.name, ...row }) + '\n');
+    }
+  }, 600_000);
 });

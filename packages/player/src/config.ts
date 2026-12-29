@@ -461,6 +461,14 @@ export interface QualityConfig {
    */
   readonly abrUpshiftProbe?: boolean;
 
+  /**
+   * PROTOTYPE. When video is arriving late enough to show a saturated link, an
+   * automatic downshift goes straight to the highest lower rung whose bitrate
+   * is at most `margin` of the rate received over the last `windowMs`, or the
+   * lowest rung. Without that evidence it moves one rung. Default: off.
+   */
+  readonly abrDownshiftFit?: { readonly margin: number; readonly windowMs: number; readonly excessMs: number; readonly retarget?: boolean };
+
 
   /**
    * Constraints for initial video track selection from altGroup.

@@ -11806,6 +11806,60 @@ export class MoqtPlayer {
     }
   }
 
+  /** PROTOTYPE: bytes that share the link with the playing rung, and its own, except audio. */
+  private linkVideoBytes: { connection: MoqtConnection; arrivals: { atUs: number; bytes: number }[] } | null = null;
+  private recordLinkVideoBytes(alias: bigint, bytes: number, connection: MoqtConnection): void {
+    // Fetched Objects carry no alias, so everything but audio counts: a switch
+    // target's catch-up FETCH takes link time from the playing rung.
+    if (!this.config.abrDownshiftFit || connection !== this.connection
+        || this.subscriptionManager?.getMediaType(alias) === 'audio') return;
+    const nowUs = this.clock.now();
+    if (this.linkVideoBytes?.connection !== connection) this.linkVideoBytes = { connection, arrivals: [] };
+    const arrivals = this.linkVideoBytes.arrivals;
+    arrivals.push({ atUs: nowUs, bytes });
+    while (arrivals[0]!.atUs < nowUs - 2_000_000) arrivals.shift();
+  }
+
+  /** PROTOTYPE: the rung a downshift to `next` should go to instead, from the rate a saturated link delivers. */
+  private fitDownshift(next: CatalogTrack): CatalogTrack {
+    const fit = this.config.abrDownshiftFit, controller = this.qualityController;
+    if (!fit || !controller) return next;
+    const rateKbps = this.saturatedVideoRateKbps();
+    const from = controller.alternatives.indexOf(next);
+    if (rateKbps === null || from < 0) return next;
+    const lower = controller.alternatives.slice(from);
+    if (lower.some(track => !(typeof track.bitrate === 'number' && track.bitrate > 0))) return next;
+    return lower.find(track => track.bitrate! / 1000 <= rateKbps * fit.margin) ?? lower.at(-1)!;
+  }
+
+  /** PROTOTYPE: move an automatic downshift that has received nothing to a lower rung once the link's rate shows its target will not fit. */
+  private retargetPendingDownshift(): void {
+    const sw = this.pendingVideoSwitch, controller = this.qualityController;
+    if (!sw || !controller?.isAutoQuality || sw.abrAction !== 'downshift' || (sw.reason !== 'bandwidth' && sw.reason !== 'recovery')
+        || sw.stagedObjects !== 0 || this.switchInProgress || this.mediaSelection || this.seekIsPreparing()) return;
+    const target = this.fitDownshift(sw.targetTrack);
+    if (this.initKey(target) === this.initKey(sw.targetTrack)) return;
+    this.log.warn('Downshift target %s does not fit; moving to %s', sw.targetTrack.name, target.name);
+    this.lastAbrDownshiftUs = this.clock.now();
+    this.selectVideoTrack({ name: target.name, namespace: trackNamespaceFields(target, this.config.namespace) }, sw.reason, 'downshift')
+      .catch((err) => { this.lastAbrSwitchFailureUs = this.clock.now(); this.log.warn('Retarget to "%s" failed: %s', target.name, err); });
+  }
+
+  /** Video rate over the recent window while video is arriving late; null without that evidence. */
+  private saturatedVideoRateKbps(): number | null {
+    const fit = this.config.abrDownshiftFit, state = this.videoDeliveryLag, link = this.linkVideoBytes;
+    if (!fit || !state || !link || link.connection !== this.connection
+        || !this.sameVideoMeasurementOwner(state.owner, this.videoLagOwner())) return null;
+    const now = this.clock.now(), windowUs = fit.windowMs * 1000;
+    let excessUs: number | null;
+    try { excessUs = state.detector.excessLagUs(now - state.arrivalOriginUs); } catch { return null; }
+    // Nothing at all in the recent window is an outage, not a rate.
+    if (excessUs === null || excessUs <= fit.excessMs * 1000) return null;
+    let bytes = 0;
+    for (const arrival of link.arrivals) if (arrival.atUs > now - windowUs) bytes += arrival.bytes;
+    return bytes * 8000 / windowUs;
+  }
+
   /** keepWarm: a held target the evaluation did not adopt stays held for the caller to settle. */
   private checkBandwidthAdaptation(keepWarm = false): void {
     if (this.evaluatingBandwidth) return;
@@ -11837,6 +11891,7 @@ export class MoqtPlayer {
       && this.bufferAbrController === abr && this.subscriptionManager === manager
       && manager?.mediaInputGeneration === generation && this.videoMeasurementMode === mode
       && !this.pendingVideoSwitch && !this.switchInProgress && !this.mediaSelection && !this.currentMigration && (!this.seekIsPreparing() || this.playingLocQualityAvailable());
+    if (this.config.abrDownshiftFit?.retarget) this.retargetPendingDownshift();
     if (!live()) return;
     // A probe's burst can lift the delivery trend on a relay that does not
     // fully honour its low priority, or in a queue past the relay; a probe that
@@ -11940,9 +11995,8 @@ export class MoqtPlayer {
     const isDown = decision.action === 'downshift';
     const isEmergency = !lag && isDown && effectiveBufferUs < abr.lowThresholdUs;
     // Non-mutating peek — state only changes on commit.
-    const newTrack = isDown
-      ? controller.peekLowerVideoQuality(isEmergency)
-      : controller.peekHigherVideoQuality();
+    const lower = isDown ? controller.peekLowerVideoQuality(isEmergency) : null;
+    const newTrack = isDown ? lower && this.fitDownshift(lower) : controller.peekHigherVideoQuality();
 
     // Nothing to switch from while video delivery is being re-established
     // (e.g. a liveness resubscribe was refused): selectVideoTrack would only
@@ -14993,6 +15047,7 @@ export class MoqtPlayer {
             onQualityReduced: (newTrack) => {
               if (!this.mediaRecoveryOwnsConnection(this.connection)) return;
               // No stats here — deferred to completePendingVideoSwitch.
+              newTrack = this.fitDownshift(newTrack);
               this.selectVideoTrack({ name: newTrack.name, namespace: trackNamespaceFields(newTrack, this.config.namespace) }, 'recovery', 'downshift').catch((err) => {
                 this.log.warn('Quality switch to "%s" failed: %s', newTrack.name, err);
               });
@@ -15263,7 +15318,8 @@ export class MoqtPlayer {
 
         // Emergency downshift: non-mutating peek, deferred commit.
         if (this.qualityController && this.bufferAbrController) {
-          const newTrack = this.qualityController.peekLowerVideoQuality(true);
+          const lower = this.qualityController.peekLowerVideoQuality(true);
+          const newTrack = lower && this.fitDownshift(lower);
           if (newTrack && this.mediaRecoveryOwnsConnection(this.connection)) {
             this.lastAbrDownshiftUs = this.clock.now();
             this.log.warn('MSE stall %dms → emergency downshift to %s', durationMs, newTrack.name);
@@ -16490,6 +16546,7 @@ export class MoqtPlayer {
           doRecoveryAction(result, mediaType, this.qualityController, this.log, {
             onQualityReduced: (newTrack) => {
               if (!this.mediaRecoveryOwnsConnection(this.connection)) return;
+              newTrack = this.fitDownshift(newTrack);
               this.selectVideoTrack({ name: newTrack.name, namespace: trackNamespaceFields(newTrack, this.config.namespace) }, 'recovery', 'downshift').catch((err) => {
                 this.log.warn('Quality switch to "%s" failed: %s', newTrack.name, err);
               });
@@ -16980,6 +17037,7 @@ export class MoqtPlayer {
     readonly bytes: number; readonly nowUs: number;
     readonly encode?: NonNullable<MoqtPlayer['videoEncodeRecord']>;
   } | undefined {
+    this.recordLinkVideoBytes(alias, bytes, connection);
     const owner = this.captureVideoMeasurementOwner();
     if (!owner) { this.videoPayloadMeasurement = null; return; }
     if (owner.kind !== 'ordinary' || owner.connection !== connection || owner.alias !== alias) return;
