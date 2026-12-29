@@ -11811,7 +11811,7 @@ export class MoqtPlayer {
   private recordLinkVideoBytes(alias: bigint, bytes: number, connection: MoqtConnection): void {
     // Fetched Objects carry no alias, so everything but audio counts: a switch
     // target's catch-up FETCH takes link time from the playing rung.
-    if (!this.config.abrDownshiftFit || connection !== this.connection
+    if (!this.downshiftFit() || connection !== this.connection
         || this.subscriptionManager?.getMediaType(alias) === 'audio') return;
     const nowUs = this.clock.now();
     if (this.linkVideoBytes?.connection !== connection) this.linkVideoBytes = { connection, arrivals: [] };
@@ -11821,8 +11821,36 @@ export class MoqtPlayer {
   }
 
   /** PROTOTYPE: the rung a downshift to `next` should go to instead, from the rate a saturated link delivers. */
-  private fitDownshift(next: CatalogTrack): CatalogTrack {
-    const fit = this.config.abrDownshiftFit, controller = this.qualityController;
+  private fitDownshift(next: CatalogTrack, site = 'decision'): CatalogTrack {
+    const fit = this.downshiftFit(), controller = this.qualityController;
+    const chosen = this.chooseFittingRung(next, fit, controller);
+    // LAB ONLY: one line per choice, and per change while a switch is pending. With the flag off the rate is not measured.
+    const nowMs = performance.now(), key = `${site}:${next.name}:${chosen.name}`;
+    if (this.labFitLogged?.key === key && nowMs - this.labFitLogged.atMs < 1_000) return chosen;
+    this.labFitLogged = { key, atMs: nowMs };
+    const rateKbps = this.saturatedVideoRateKbps(MoqtPlayer.LAB_FIT);
+    if (site === 'decision' || chosen !== next) {
+      console.info(`[LAB] abr-downshift-fit: ${JSON.stringify({ on: fit !== undefined, site, next: next.name, chosen: chosen.name, rateKbps: rateKbps === null ? null : Math.round(rateKbps) })}`);
+    }
+    return chosen;
+  }
+
+  /** LAB ONLY: the study's best setting, on with the page URL flag dsfit=1. */
+  private static readonly LAB_FIT = { margin: 0.9, windowMs: 800, excessMs: 300, retarget: true } as const;
+  private labDownshiftFit: boolean | null = null;
+  private labFitLogged: { key: string; atMs: number } | null = null;
+  private downshiftFit(): MoqtPlayerConfig['abrDownshiftFit'] {
+    if (this.config.abrDownshiftFit) return this.config.abrDownshiftFit;
+    if (this.labDownshiftFit === null) {
+      let on = false;
+      try { on = new URLSearchParams((globalThis as { location?: { search?: string } }).location?.search ?? '').get('dsfit') === '1'; } catch { /* no page */ }
+      this.labDownshiftFit = on;
+      console.info(`[LAB] abr-downshift-fit flag: ${on}`);
+    }
+    return this.labDownshiftFit ? MoqtPlayer.LAB_FIT : undefined;
+  }
+
+  private chooseFittingRung(next: CatalogTrack, fit: MoqtPlayerConfig['abrDownshiftFit'], controller: QualityController | null): CatalogTrack {
     if (!fit || !controller) return next;
     const rateKbps = this.saturatedVideoRateKbps();
     const from = controller.alternatives.indexOf(next);
@@ -11837,7 +11865,7 @@ export class MoqtPlayer {
     const sw = this.pendingVideoSwitch, controller = this.qualityController;
     if (!sw || !controller?.isAutoQuality || sw.abrAction !== 'downshift' || (sw.reason !== 'bandwidth' && sw.reason !== 'recovery')
         || sw.stagedObjects !== 0 || this.switchInProgress || this.mediaSelection || this.seekIsPreparing()) return;
-    const target = this.fitDownshift(sw.targetTrack);
+    const target = this.fitDownshift(sw.targetTrack, 'retarget');
     if (this.initKey(target) === this.initKey(sw.targetTrack)) return;
     this.log.warn('Downshift target %s does not fit; moving to %s', sw.targetTrack.name, target.name);
     this.lastAbrDownshiftUs = this.clock.now();
@@ -11846,8 +11874,8 @@ export class MoqtPlayer {
   }
 
   /** Video rate over the recent window while video is arriving late; null without that evidence. */
-  private saturatedVideoRateKbps(): number | null {
-    const fit = this.config.abrDownshiftFit, state = this.videoDeliveryLag, link = this.linkVideoBytes;
+  private saturatedVideoRateKbps(fit = this.downshiftFit()): number | null {
+    const state = this.videoDeliveryLag, link = this.linkVideoBytes;
     if (!fit || !state || !link || link.connection !== this.connection
         || !this.sameVideoMeasurementOwner(state.owner, this.videoLagOwner())) return null;
     const now = this.clock.now(), windowUs = fit.windowMs * 1000;
@@ -11891,7 +11919,7 @@ export class MoqtPlayer {
       && this.bufferAbrController === abr && this.subscriptionManager === manager
       && manager?.mediaInputGeneration === generation && this.videoMeasurementMode === mode
       && !this.pendingVideoSwitch && !this.switchInProgress && !this.mediaSelection && !this.currentMigration && (!this.seekIsPreparing() || this.playingLocQualityAvailable());
-    if (this.config.abrDownshiftFit?.retarget) this.retargetPendingDownshift();
+    if (this.downshiftFit()?.retarget) this.retargetPendingDownshift();
     if (!live()) return;
     // A probe's burst can lift the delivery trend on a relay that does not
     // fully honour its low priority, or in a queue past the relay; a probe that
