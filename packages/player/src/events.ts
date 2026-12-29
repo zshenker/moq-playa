@@ -499,6 +499,35 @@ export interface QualitySwitchFailedEvent {
 }
 
 /**
+ * An ABR capacity probe finished. `upshift` is true when its estimate
+ * justified stepping up to `targetTrackName`; the switch itself is reported
+ * by `quality_switching` / `quality_switched` as usual.
+ */
+export interface AbrProbeEvent {
+  readonly type: 'abr_probe';
+  readonly result: 'measured' | 'inconclusive' | 'failed';
+  /** Estimated link capacity (kbps): spare capacity plus the live rate. */
+  readonly estimateKbps: number | null;
+  readonly targetTrackName: string;
+  readonly upshift: boolean;
+  /** Why a probe was inconclusive or failed. */
+  readonly reason?: string;
+  /** A measured probe: bytes counted and the window they were timed over. */
+  readonly bytes?: number;
+  readonly durationMs?: number;
+  /** The burst arrived too fast to time from its own first object: `estimateKbps` is a lower bound. */
+  readonly lowerBound?: boolean;
+  /** The verdict came before the burst ended, and the rest was cancelled. */
+  readonly early?: boolean;
+  /** No upshift: the burst was too small to judge, and a larger one follows soon. */
+  readonly retryLarger?: boolean;
+  /** No upshift: a full measurement below the rate already being played. */
+  readonly belowCurrent?: boolean;
+  /** No upshift: how long until the next probe may start. */
+  readonly nextProbeInMs?: number;
+}
+
+/**
  * Live catch-up state changed — activated, rate adjusted, or deactivated.
  *
  * Emitted when the player adjusts playback rate to catch up to the live
@@ -769,6 +798,7 @@ export interface PlayerEventMap {
   quality_switching: QualitySwitchingEvent;
   quality_switched: QualitySwitchedEvent;
   quality_switch_failed: QualitySwitchFailedEvent;
+  abr_probe: AbrProbeEvent;
   catch_up_changed: CatchUpChangedEvent;
 
   // Namespace discovery
