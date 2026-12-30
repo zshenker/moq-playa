@@ -11847,6 +11847,7 @@ export class MoqtPlayer {
     const nowMs = performance.now(), key = `${site}:${next.name}:${chosen.name}`;
     if (this.labFitLogged?.key === key && nowMs - this.labFitLogged.atMs < 1_000) return chosen;
     this.labFitLogged = { key, atMs: nowMs };
+    this.labDumpBytes(site);
     const rateKbps = this.saturatedVideoRateKbps(MoqtPlayer.LAB_FIT);
     if (site === 'decision' || chosen !== next) {
       console.info(`[LAB] abr-downshift-fit: ${JSON.stringify({ on: fit !== undefined, site, next: next.name, chosen: chosen.name, rateKbps: rateKbps === null ? null : Math.round(rateKbps) })}`);
@@ -11858,7 +11859,40 @@ export class MoqtPlayer {
   private static readonly LAB_FIT = { margin: 0.9, windowMs: 800, excessMs: 300, retarget: true } as const;
   private labDownshiftFit: boolean | null = null;
   private labFitLogged: { key: string; atMs: number } | null = null;
+  /** LAB ONLY, page URL flag bytelog=1: stream bytes as they are read, in 50 ms bins, whole objects or not. */
+  private labBytes: Map<number, number> | null | undefined;
+  private labInstallByteLog(): void {
+    if (this.labBytes !== undefined) return;
+    this.labBytes = null;
+    try {
+      if (new URLSearchParams((globalThis as { location?: { search?: string } }).location?.search ?? '').get('bytelog') !== '1') return;
+      const proto = (globalThis as unknown as { ReadableStreamDefaultReader: { prototype: { read: (this: unknown) => Promise<{ value?: unknown }> } } }).ReadableStreamDefaultReader.prototype;
+      const read = proto.read, bins = this.labBytes = new Map<number, number>();
+      proto.read = function (this: unknown) {
+        const result = read.call(this);
+        result.then(({ value }) => {
+          if (!ArrayBuffer.isView(value)) return;
+          const bin = Math.floor(Date.now() / 50);
+          bins.set(bin, (bins.get(bin) ?? 0) + value.byteLength);
+          for (const key of bins.keys()) { if (key >= bin - 200) break; bins.delete(key); }
+        }, () => {});
+        return result;
+      };
+      console.info('[LAB] byte log on');
+    } catch { /* no page */ }
+  }
+  /** The 2 s before a downshift choice and the 3 s after it. */
+  private labDumpBytes(site: string): void {
+    const bins = this.labBytes;
+    if (!bins || site !== 'decision') return;
+    const at = Date.now(), first = Math.floor(at / 50) - 40;
+    setTimeout(() => {
+      console.info(`[LAB] abr-bytes: ${JSON.stringify({ at, binMs: 50, first: first * 50, bytes: Array.from({ length: 100 }, (_, i) => bins.get(first + i) ?? 0) })}`);
+    }, 3_000);
+  }
+
   private downshiftFit(): MoqtPlayerConfig['abrDownshiftFit'] {
+    this.labInstallByteLog();
     if (this.config.abrDownshiftFit) return this.config.abrDownshiftFit;
     if (this.labDownshiftFit === null) {
       let on = false;
