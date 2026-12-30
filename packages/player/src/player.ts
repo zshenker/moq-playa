@@ -11840,23 +11840,25 @@ export class MoqtPlayer {
   }
 
   /** PROTOTYPE: the rung a downshift to `next` should go to instead, from the rate a saturated link delivers. */
-  private fitDownshift(next: CatalogTrack, site = 'decision'): CatalogTrack {
+  private fitDownshift(next: CatalogTrack, site = 'decision', starved = false): CatalogTrack {
     const fit = this.downshiftFit(), controller = this.qualityController;
-    const chosen = this.chooseFittingRung(next, fit, controller);
+    const chosen = this.chooseFittingRung(next, fit, controller, starved);
+    // A retarget check that changes nothing keeps the earlier choice's mark.
+    if (site !== 'retarget' || chosen !== next) this.fitSkippedRung = chosen !== next;
     // LAB ONLY: one line per choice, and per change while a switch is pending. With the flag off the rate is not measured.
     const nowMs = performance.now(), key = `${site}:${next.name}:${chosen.name}`;
     if (this.labFitLogged?.key === key && nowMs - this.labFitLogged.atMs < 1_000) return chosen;
     this.labFitLogged = { key, atMs: nowMs };
     this.labDumpBytes(site);
-    const rateKbps = this.saturatedVideoRateKbps(MoqtPlayer.LAB_FIT);
+    const rateKbps = this.saturatedVideoRateKbps(MoqtPlayer.LAB_FIT, starved);
     if (site === 'decision' || chosen !== next) {
-      console.info(`[LAB] abr-downshift-fit: ${JSON.stringify({ on: fit !== undefined, site, next: next.name, chosen: chosen.name, rateKbps: rateKbps === null ? null : Math.round(rateKbps) })}`);
+      console.info(`[LAB] abr-downshift-fit: ${JSON.stringify({ on: fit !== undefined, site, next: next.name, chosen: chosen.name, starved, rateKbps: rateKbps === null ? null : Math.round(rateKbps) })}`);
     }
     return chosen;
   }
 
   /** LAB ONLY: the study's best setting, on with the page URL flag dsfit=1. */
-  private static readonly LAB_FIT = { margin: 0.9, windowMs: 800, excessMs: 300, retarget: true } as const;
+  private static readonly LAB_FIT = { margin: 0.9, windowMs: 800, excessMs: 300, retarget: true, starved: true, reprobeMs: 4_000 } as const;
   private labDownshiftFit: boolean | null = null;
   private labFitLogged: { key: string; atMs: number } | null = null;
   /** LAB ONLY, page URL flag bytelog=1: stream bytes as they are read, in 50 ms bins, whole objects or not. */
@@ -11916,9 +11918,9 @@ export class MoqtPlayer {
     return this.labSwitchSeek;
   }
 
-  private chooseFittingRung(next: CatalogTrack, fit: MoqtPlayerConfig['abrDownshiftFit'], controller: QualityController | null): CatalogTrack {
+  private chooseFittingRung(next: CatalogTrack, fit: MoqtPlayerConfig['abrDownshiftFit'], controller: QualityController | null, starved: boolean): CatalogTrack {
     if (!fit || !controller) return next;
-    const rateKbps = this.saturatedVideoRateKbps();
+    const rateKbps = this.saturatedVideoRateKbps(fit, starved);
     const from = controller.alternatives.indexOf(next);
     if (rateKbps === null || from < 0) return next;
     const lower = controller.alternatives.slice(from);
@@ -11939,18 +11941,25 @@ export class MoqtPlayer {
       .catch((err) => { this.lastAbrSwitchFailureUs = this.clock.now(); this.log.warn('Retarget to "%s" failed: %s', target.name, err); });
   }
 
-  /** Video rate over the recent window while video is arriving late; null without that evidence. */
-  private saturatedVideoRateKbps(fit = this.downshiftFit()): number | null {
+  /** The last automatic downshift passed over a rung, which an early probe may give back. */
+  private fitSkippedRung = false;
+  /**
+   * Video rate over the recent window while video is arriving late, or (with
+   * the `starved` option) once buffered video has run out, which on a sharp cut
+   * can come before the lateness shows. Null without that evidence.
+   */
+  private saturatedVideoRateKbps(fit = this.downshiftFit(), starved = false): number | null {
     const state = this.videoDeliveryLag, link = this.linkVideoBytes;
-    if (!fit || !state || !link || link.connection !== this.connection
-        || !this.sameVideoMeasurementOwner(state.owner, this.videoLagOwner())) return null;
+    if (!fit || !link || link.connection !== this.connection) return null;
     const now = this.clock.now(), windowUs = fit.windowMs * 1000;
-    let excessUs: number | null;
-    try { excessUs = state.detector.excessLagUs(now - state.arrivalOriginUs); } catch { return null; }
-    // Nothing at all in the recent window is an outage, not a rate.
-    if (excessUs === null || excessUs <= fit.excessMs * 1000) return null;
     let bytes = 0;
     for (const arrival of link.arrivals) if (arrival.atUs > now - windowUs) bytes += arrival.bytes;
+    // With no bytes in the window, only the lateness can say the link is short.
+    if (bytes > 0 && starved && fit.starved) return bytes * 8000 / windowUs;
+    if (!state || !this.sameVideoMeasurementOwner(state.owner, this.videoLagOwner())) return null;
+    let excessUs: number | null;
+    try { excessUs = state.detector.excessLagUs(now - state.arrivalOriginUs); } catch { return null; }
+    if (excessUs === null || excessUs <= fit.excessMs * 1000) return null;
     return bytes * 8000 / windowUs;
   }
 
@@ -12090,7 +12099,7 @@ export class MoqtPlayer {
     const isEmergency = !lag && isDown && effectiveBufferUs < abr.lowThresholdUs;
     // Non-mutating peek — state only changes on commit.
     const lower = isDown ? controller.peekLowerVideoQuality(isEmergency) : null;
-    const newTrack = isDown ? lower && this.fitDownshift(lower) : controller.peekHigherVideoQuality();
+    const newTrack = isDown ? lower && this.fitDownshift(lower, 'decision', isEmergency) : controller.peekHigherVideoQuality();
 
     // Nothing to switch from while video delivery is being re-established
     // (e.g. a liveness resubscribe was refused): selectVideoTrack would only
@@ -12188,7 +12197,13 @@ export class MoqtPlayer {
     this.refreshProbePathRtt(connection);
     if (!probe.due()) return;
     const now = this.clock.now();
-    if (this.lastAbrDownshiftUs > 0 && now - this.lastAbrDownshiftUs < MoqtPlayer.ABR_UPSHIFT_STABILITY_US) return;
+    // The early reading that skipped a rung is often below what the link carries
+    // (the sender is still recovering), so the skip is checked sooner.
+    const reprobeMs = this.fitSkippedRung ? this.downshiftFit()?.reprobeMs : undefined;
+    const stableUs = reprobeMs === undefined ? MoqtPlayer.ABR_UPSHIFT_STABILITY_US : reprobeMs * 1000;
+    if (this.lastAbrDownshiftUs > 0 && now - this.lastAbrDownshiftUs < stableUs) return;
+    const downshiftUs = this.lastAbrDownshiftUs;
+    const early = downshiftUs > 0 && now - downshiftUs < MoqtPlayer.ABR_UPSHIFT_STABILITY_US;
     if (this.videoPipeline) {
       const lastBad = Math.max(this.lastLocStallUs, this.lastLocDecodeErrorUs, this.lastLocPartialAbandonUs, this.lastLocQueuePressureUs);
       if (lastBad > 0 && now - lastBad < MoqtPlayer.PROBE_QUIET_US) return;
@@ -12298,6 +12313,13 @@ export class MoqtPlayer {
         this.probeTrendHold = { minUntilUs: endedUs + MoqtPlayer.PROBE_TREND_DRAIN_US,
           maxUntilUs: endedUs + MoqtPlayer.PROBE_TREND_HOLD_MAX_US,
           maxExcessUs: burstUs + MoqtPlayer.PROBE_TREND_SETTLED_US, last: null };
+        if (early && !verdict.upshift && !verdict.retryLarger && this.lastAbrDownshiftUs === downshiftUs) {
+          // The early probe is an extra one: failing it must not delay those
+          // that would have run without it.
+          const at = Math.max(downshiftUs + MoqtPlayer.ABR_UPSHIFT_STABILITY_US, this.clock.now());
+          probe.restartAt(at);
+          verdict = { ...verdict, nextProbeInUs: at - this.clock.now() };
+        }
         this.onUpshiftProbeVerdict(verdict, targetTrack, live);
       },
     });
@@ -12320,6 +12342,7 @@ export class MoqtPlayer {
     if (!verdict.upshift || !live()) return;
     const controller = this.qualityController;
     if (!controller || controller.peekHigherVideoQuality() !== target) return;
+    this.fitSkippedRung = false;
     this.upshiftProbe?.defer(MoqtPlayer.PROBE_SETTLE_US + MoqtPlayer.ABR_UPSHIFT_STABILITY_US / 3);
     this.log.warn('Probe estimate %.0fkbps → upshift to %s', verdict.estimateKbps, target.name);
     this.probeUpshiftRequestedUs = this.clock.now();
@@ -15426,7 +15449,7 @@ export class MoqtPlayer {
         // Emergency downshift: non-mutating peek, deferred commit.
         if (this.qualityController && this.bufferAbrController) {
           const lower = this.qualityController.peekLowerVideoQuality(true);
-          const newTrack = lower && this.fitDownshift(lower);
+          const newTrack = lower && this.fitDownshift(lower, 'stall', true);
           if (newTrack && this.mediaRecoveryOwnsConnection(this.connection)) {
             this.lastAbrDownshiftUs = this.clock.now();
             this.log.warn('MSE stall %dms → emergency downshift to %s', durationMs, newTrack.name);

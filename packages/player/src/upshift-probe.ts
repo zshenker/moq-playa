@@ -229,6 +229,9 @@ export class UpshiftProbe {
     this.nextProbeUs = Math.max(this.nextProbeUs, this.clock.now() + delayUs);
   }
 
+  /** Start the schedule over with the next probe at `atUs`, sooner or later than it was. */
+  restartAt(atUs: number): void { this.resetBackoff(); this.nextProbeUs = atUs; }
+
   /** A downshift or upshift starts the schedule over. */
   resetBackoff(): void { this.backoffUs = this.options.initialBackoffUs; this.smallStreak = 0; }
 

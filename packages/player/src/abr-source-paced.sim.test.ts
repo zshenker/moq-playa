@@ -1469,6 +1469,47 @@ describe('delivery trend across six-second Groups', () => {
 
 });
 
+describe('downshift to a fitting rung', () => {
+  const previous = LADDER;
+  beforeAll(() => { LADDER = [{ name: 'p720', bitrateBps: 2_500_000 }, { name: 'p480', bitrateBps: 1_200_000 }, { name: 'p360', bitrateBps: 600_000 }]; });
+  afterAll(() => { LADDER = previous; });
+  const FIT = { margin: 0.9, windowMs: 800, excessMs: 300, retarget: true };
+  const cutUs = 16_550_000;
+  const run = (packaging: 'cmaf' | 'loc', bps: number, fit: object, afterUs = SECONDS(21)) => runScenario({ packaging, capacityBps: 20_000_000,
+    durationUs: cutUs + afterUs, startLevel: 0, playhead: { startBufferUs: 550_000, audioCarryUs: 2_700_000 }, allowLiveRestart: true,
+    sendAheadUs: 100_000, capacityDrop: { atUs: cutUs, bps }, playerConfig: { abrUpshiftProbe: true, abrDownshiftFit: fit } as any });
+  const asked = (r: Awaited<ReturnType<typeof run>>) => r.subscribes.filter(q => q.atUs > cutUs);
+
+  it('judges by the received rate when the buffer empties before the lateness shows', async () => {
+    const [without, starved] = [await run('cmaf', 870_000, FIT, SECONDS(6)), await run('cmaf', 870_000, { ...FIT, starved: true }, SECONDS(6))];
+    expect(asked(without)[0]?.trackName).toBe('p480');
+    expect(asked(starved).map(q => q.trackName)).toEqual(['p360']);
+  });
+
+  it('goes to the lowest rung when the link all but stops', async () => {
+    const outage = await run('cmaf', 1, { ...FIT, starved: true }, SECONDS(3));
+    expect(asked(outage)[0]?.trackName).toBe('p360');
+  });
+
+  it('checks a skipped rung early and returns to it when the link carries it', async () => {
+    const [normal, early] = [await run('loc', 1_700_000, FIT), await run('loc', 1_700_000, { ...FIT, reprobeMs: 4_000 })];
+    const back = (r: typeof normal) => { const q = asked(r); return q.find((x, i) => i > 0 && x.trackName === 'p480')!.atUs - q[0]!.atUs; };
+    expect(back(normal)).toBeGreaterThan(SECONDS(15));
+    expect(back(early)).toBeLessThan(SECONDS(10));
+  });
+
+  it('a failed early check does not delay the checks after it', async () => {
+    const fit = { ...FIT, starved: true };
+    const [normal, early] = [await run('loc', 870_000, fit), await run('loc', 870_000, { ...fit, reprobeMs: 4_000 })];
+    const after = (r: typeof normal) => r.probes.filter(p => p.atUs > cutUs);
+    expect(after(early)).toHaveLength(after(normal).length + 1);
+    expect(after(early)[0]).toMatchObject({ upshift: false });
+    expect(after(early)[1]!.atUs).toBe(after(normal)[0]!.atUs);
+    expect(after(early)[1]!.nextProbeInMs).toBe(after(normal)[0]!.nextProbeInMs);
+    expect(asked(early).map(q => q.trackName)).toEqual(['p360']);
+  });
+});
+
 /**
  * Study of downshifts that go straight to the rung a cut link can carry. Not a
  * test: it runs only with RUNG_STUDY=<output file>, split by RUNG_SHARD=i/n.
@@ -1491,10 +1532,11 @@ describe.skipIf(!process.env['RUNG_STUDY'])('study: downshift to a fitting rung'
           playhead: { startBufferUs: 550_000, audioCarryUs: 2_700_000 }, allowLiveRestart: true, ...entry.scenario,
           playerConfig: { abrUpshiftProbe: false, ...entry.scenario.playerConfig, ...(entry.fit ? { abrDownshiftFit: entry.fit as any } : {}) } });
         const rel = (us: number) => Math.round((us - cutUs) / 1000);
-        row = { freezeMs: Math.round(run.freezes.filter(f => f.atUs > cutUs - SECONDS(1)).reduce((n, f) => n + f.durationUs, 0) / 1000),
+        row = { freezes: run.freezes.filter(f => f.atUs > cutUs - SECONDS(1)).map(f => [rel(f.atUs), Math.round(f.durationUs / 1000)]), freezeMs: Math.round(run.freezes.filter(f => f.atUs > cutUs - SECONDS(1)).reduce((n, f) => n + f.durationUs, 0) / 1000),
           requests: run.subscribes.filter(q => q.atUs > cutUs).map(q => [rel(q.atUs), q.trackName]),
           commits: run.switches.filter(w => w.atUs > cutUs).map(w => [rel(w.atUs), w.to, w.reason]),
           shown: run.shown.filter(w => w.atUs > cutUs).map(w => [rel(w.atUs), w.track]), final: run.finalTrack,
+          probes: run.probes.filter(q => q.atUs > cutUs).map(q => [rel(q.atUs), q.result, q.estimateKbps && Math.round(q.estimateKbps), q.upshift, q.nextProbeInMs ?? null]),
           failed: run.failedSwitches.length, fatal: run.errors.filter(e => e.severity === 'fatal').length };
       } catch (error) { row = { error: String(error) }; }
       appendFileSync(process.env['RUNG_STUDY']!, JSON.stringify({ name: entry.name, ...row }) + '\n');

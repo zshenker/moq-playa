@@ -467,7 +467,11 @@ export interface QualityConfig {
    * is at most `margin` of the rate received over the last `windowMs`, or the
    * lowest rung. Without that evidence it moves one rung. Default: off.
    */
-  readonly abrDownshiftFit?: { readonly margin: number; readonly windowMs: number; readonly excessMs: number; readonly retarget?: boolean };
+  readonly abrDownshiftFit?: { readonly margin: number; readonly windowMs: number; readonly excessMs: number; readonly retarget?: boolean;
+    /** Also judge by the received rate when buffered video has run out before the lateness shows. */
+    readonly starved?: boolean;
+    /** After a downshift that passed over a rung, allow an upshift probe this soon instead of after 15 s. */
+    readonly reprobeMs?: number };
 
   /**
    * PROTOTYPE. In live MSE playback, cross the hole a video switch leaves as
