@@ -217,20 +217,34 @@ describe('UpshiftProbe', () => {
     ['below the current rate', 2_000, true],
     ['above the current rate', 1_000, false],
     ['without a current rate', undefined, false],
-  ] as const)('a full measurement %s sets the backoff', (_name, currentKbps, longest) => {
+  ] as const)('a full measurement %s is retried after the first backoff', (_name, currentKbps, below) => {
     const { initialBackoffUs, maxBackoffUs } = DEFAULT_UPSHIFT_PROBE_OPTIONS;
     const h = harness();
     h.start(3_000, currentKbps === undefined ? {} : { currentKbps });
     h.arrive(1_000);
     for (let i = 0; i < 10; i++) { h.advance(10_000); h.arrive(2_000); } // 1600 kbps, cut at decideByUs
     expect(h.verdicts[0]).toMatchObject({ upshift: false, retryLarger: false,
-      result: { kind: 'measured', lowerBound: false }, nextProbeInUs: longest ? maxBackoffUs : initialBackoffUs });
-    expect((h.verdicts[0] as { belowCurrent?: boolean }).belowCurrent === true).toBe(longest);
+      result: { kind: 'measured', lowerBound: false }, nextProbeInUs: initialBackoffUs });
+    expect((h.verdicts[0] as { belowCurrent?: boolean }).belowCurrent === true).toBe(below);
     // A later downshift starts the schedule over.
     h.probe.resetBackoff();
     h.advance(maxBackoffUs);
     h.start(3_000); h.end(false);
     expect(h.verdicts[1]).toMatchObject({ nextProbeInUs: initialBackoffUs });
+  });
+
+  it('repeated low readings double the backoff to 30 s, and no further', () => {
+    const h = harness();
+    for (const nextProbeInUs of [10_000_000, 20_000_000, 30_000_000, 30_000_000]) {
+      h.start(3_000, { currentKbps: 2_000 });
+      h.arrive(1_000);
+      for (let i = 0; i < 10; i++) { h.advance(10_000); h.arrive(2_000); }
+      expect(h.verdicts.at(-1)).toMatchObject({ belowCurrent: true, nextProbeInUs });
+      h.advance(nextProbeInUs - 1);
+      expect(h.probe.due()).toBe(false);
+      h.advance(1);
+      expect(h.probe.due()).toBe(true);
+    }
   });
 
   it('a lower bound below the current rate is not a full measurement', () => {

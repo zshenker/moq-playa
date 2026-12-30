@@ -115,6 +115,7 @@ export interface UpshiftProbeOptions {
   readonly headroom: number;
   /** First retry delay after a probe that did not justify an upshift. */
   readonly initialBackoffUs: number;
+  /** Longest retry delay: also about how long a recovered link can go unnoticed. */
   readonly maxBackoffUs: number;
   /** Abandon a probe that has not finished in this long. */
   readonly timeoutUs: number;
@@ -152,7 +153,7 @@ export interface UpshiftProbeOptions {
 export const DEFAULT_UPSHIFT_PROBE_OPTIONS: UpshiftProbeOptions = {
   headroom: 1.3,
   initialBackoffUs: 10_000_000,
-  maxBackoffUs: 120_000_000,
+  maxBackoffUs: 30_000_000,
   timeoutUs: 4_000_000,
   // An unloaded path answers in about one round trip.
   firstByteUs: 1_000_000,
@@ -188,7 +189,7 @@ export type ProbeVerdict =
   | { readonly upshift: false; readonly estimateKbps: number | null; readonly result: ProbeResult;
     /** The burst was too small to judge; the next probe follows soon and should ask for more. */
     readonly retryLarger: boolean;
-    /** A full measurement below the rate already being played: the next probe waits the longest backoff. */
+    /** A full measurement below the rate already being played (for diagnostics; it backs off like any other). */
     readonly belowCurrent?: boolean;
     /** How long until the next probe may start. */
     readonly nextProbeInUs: number };
@@ -331,9 +332,8 @@ export class UpshiftProbe {
     const small = supplyLimited && !enough
       && (result.kind === 'inconclusive' || (result.kind === 'measured' && result.lowerBound));
     const retryLarger = small && this.smallStreak < this.options.maxSmallRetries;
-    // A full measurement (not a lower bound) below what is already being
-    // played says the link is at its limit: probing again soon would only
-    // take from the live media. A downshift starts the schedule over.
+    // One such reading can be a brief dip in a short window, so it says no more
+    // about the link than any other failed probe.
     const belowCurrent = !enough && !retryLarger && result.kind === 'measured' && !result.lowerBound
       && state.currentKbps !== undefined && state.currentKbps > 0 && result.linkKbps < state.currentKbps;
     if (enough) {
@@ -343,10 +343,6 @@ export class UpshiftProbe {
       // Not evidence about the link: neither back off nor double the backoff.
       this.smallStreak++;
       this.nextProbeUs = now + this.options.smallRetryUs;
-    } else if (belowCurrent) {
-      this.smallStreak = 0;
-      this.backoffUs = this.options.maxBackoffUs;
-      this.nextProbeUs = now + this.backoffUs;
     } else {
       this.smallStreak = 0;
       this.nextProbeUs = now + this.backoffUs;

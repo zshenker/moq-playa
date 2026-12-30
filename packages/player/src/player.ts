@@ -12339,7 +12339,7 @@ export class MoqtPlayer {
       ? `${r.bytes} B over ${r.lowerBound ? '<' : ''}${(r.durationUs / 1000).toFixed(0)} ms${r.early ? ' (decided early)' : ''}` : `${r.kind}: ${r.reason}`,
       verdict.estimateKbps === null ? 'n/a' : Math.round(verdict.estimateKbps),
       verdict.upshift ? `upshift to ${target.name}` : verdict.retryLarger ? 'hold; too small to judge, retrying larger'
-        : verdict.belowCurrent ? 'hold; below the current rate, longest backoff' : 'hold');
+        : verdict.belowCurrent ? 'hold; below the current rate' : 'hold');
     this.emitter.emit('abr_probe', { type: 'abr_probe', result: r.kind, estimateKbps: verdict.estimateKbps,
       targetTrackName: target.name, upshift: verdict.upshift,
       ...(r.kind === 'measured'
