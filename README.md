@@ -177,6 +177,8 @@ Native QUIC via @openmoq/quic ────────────┘
 
 ## `@openmoq/playa` API
 
+Unless you enable `autoplay`, `load()` prepares the stream and your app must also call `play()` to start playback.
+
 ```ts
 const player = new Player(container, options);
 
@@ -319,10 +321,12 @@ is one, and LOC playback skips received backlog down to a 500 ms cushion when th
 moves it by at least the live buffer floor (the larger of the catalog's minimum and
 target buffers, 500 ms by default). It emits `seeking`, then `seeked` once the video element lands (at once for
 LOC, whose `currentTime` does not move). It returns `false`, with no other effect,
-while paused (resuming LOC already lands at live), when nothing newer is buffered or
-received, when a LOC jump would be shorter than that floor, during a seek or media
-switch, and for output that mixes MSE and LOC. Requested jumps do not increment
-`recoveryActionCount` or emit `recovery_action`; those describe automatic recovery.
+while paused (resuming live playback already lands at live), when nothing newer is
+buffered or received, when a LOC jump would be shorter than that floor, during a seek
+or media switch, and for output that mixes MSE and LOC, whose element and frame outputs
+keep separate clocks, so Playa cannot move both to the same media time. Requested jumps
+do not increment `recoveryActionCount` or emit `recovery_action`; those describe
+automatic recovery.
 
 ### Options
 

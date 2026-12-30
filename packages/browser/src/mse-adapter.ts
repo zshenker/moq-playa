@@ -188,9 +188,8 @@ function scanMdatNals(segment: Uint8Array): { nalTypes: number[]; mdatHead: stri
  * Live-buffer management knobs for {@link MseMediaSource}. All optional.
  *
  * NOTE: the behind-live cap (`maxAheadSec`) is LIVE-specific behavior — it
- * deliberately skips playback forward to chase the live edge. If CMAF VOD /
- * time-shift playback becomes a supported mode, it will need an opt-out or
- * live-aware configuration (e.g. `maxAheadSec: Infinity` disables the jump).
+ * deliberately skips playback forward to chase the live edge. The player
+ * disables it for on-demand and caller-selected ranges.
  */
 /**
  * Diagnostic snapshot emitted by the playhead-wedge watchdog — one per
@@ -1511,22 +1510,61 @@ export class MseMediaSource implements MediaSourceLike {
     return new Promise((resolve, reject) => {
       let done = false, assigning = false, completed = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let retry: ReturnType<typeof setTimeout> | undefined;
+      let initial = true, ignoredAt: number | undefined;
       const wakes = ['loadeddata', 'canplay', 'progress', 'timeupdate'];
       const cleanup = () => {
         done = true;
         if (timer !== undefined) clearTimeout(timer);
+        if (retry !== undefined) clearTimeout(retry);
         this.video.removeEventListener('seeked', onSeeked);
         this.video.removeEventListener('error', evaluate);
         for (const event of wakes) this.video.removeEventListener(event, evaluate);
         if (state.cancelPosition === fail) state.cancelPosition = null;
       };
       const fail = (error: Error) => { if (!done) { cleanup(); reject(error); } };
+      const assign = () => {
+        initial = false;
+        const before = this.video.currentTime, prior = ignoredAt;
+        // Once another owner moves the clock, never resume this retry.
+        ignoredAt = undefined;
+        if (prior !== undefined && (before !== prior || this.video.seeking)) return;
+        let target = time, covered = false;
+        try {
+          const ranges = this.video.buffered;
+          for (let i = 0; ranges && i < ranges.length; i++) {
+            const start = ranges.start(i), end = ranges.end(i);
+            if (start <= time && time <= end) {
+              covered = time < end || (time === 0 && start === 0);
+              break;
+            }
+            // Native timestamps can round just beyond the parsed frame start.
+            if (time < start && start <= time + 0.000002 && start < end) { target = start; covered = true; break; }
+          }
+        } catch { /* Native clamping still works without a buffered snapshot. */ }
+        if (!this.seekCurrent(state) || done) return;
+        // Only a covered fresh zero can settle without a seeked witness.
+        if (target === 0 && before === 0 && !this.video.seeking) {
+          if (covered) { completed = true; return; }
+        } else if (prior === undefined || covered) {
+          this.video.currentTime = target;
+          if (completed || this.video.seeking || this.video.currentTime !== before) return;
+        }
+        ignoredAt = before;
+      };
       const evaluate = () => {
         if (done || assigning) return;
         if (!this.seekCurrent(state)) { fail(new DOMException('Seek resource retired', 'AbortError')); return; }
         try {
           const error = this.video.error;
           if (error) { fail(new Error(`Native media error ${error.code}: ${error.message}`)); return; }
+          if (!completed && (initial || ignoredAt !== undefined)) {
+            assigning = true;
+            try { assign(); } finally { assigning = false; }
+            if (!this.seekCurrent(state) || done) { fail(new DOMException('Seek resource retired', 'AbortError')); return; }
+            // Paused elements may emit no event when more media arrives.
+            if (ignoredAt !== undefined && retry === undefined) retry = setTimeout(() => { retry = undefined; evaluate(); }, 25);
+          }
           if (!completed) return;
           const sample = this.seekSample(state);
           if (done) return;
@@ -1541,13 +1579,7 @@ export class MseMediaSource implements MediaSourceLike {
       for (const event of wakes) this.video.addEventListener(event, evaluate);
       // Application policy shared with startup, not an HTML seek-time guarantee.
       timer = setTimeout(() => { evaluate(); if (!done) fail(new DOMException('Native seek completion unproven', 'TimeoutError')); }, STARTUP_SEEK_TIMEOUT_MS);
-      try {
-        // Fresh zero may already be ready; setting the official position alone
-        // does not prove a changed seek complete. Its seeked witness is required.
-        if (time === 0 && this.video.currentTime === 0 && !this.video.seeking) completed = true;
-        else { assigning = true; this.video.currentTime = time; assigning = false; }
-        evaluate();
-      } catch (error) { fail(error instanceof Error ? error : new Error(String(error))); }
+      evaluate();
     });
   }
 
@@ -2307,10 +2339,28 @@ export class MseMediaSource implements MediaSourceLike {
   }
 
   private liveStartupCushionUs: number | null = null;
+  // Standalone adapters keep their configured cap until a player declares the stream type.
+  private chaseLiveEdge = true;
+  private deferredLiveStartup = false;
+  private readonly waitingVideoStarts: number[] = [];
+
+  private get waitingForLivePlay(): boolean {
+    return !this.playTriggered && !this.playbackIntent && !this.seekResource && this.liveStartupCushionUs !== null;
+  }
+
   // 0: nothing successfully appended; -1: appended, but duration unavailable.
   private readonly startupObjectSec = { video: 0, audio: 0 };
   setLiveStartupCushion(cushionUs: number | null): void {
     this.liveStartupCushionUs = cushionUs;
+    this.chaseLiveEdge = cushionUs !== null;
+  }
+
+  private startupRequiredSec(): number {
+    if (this.liveStartupCushionUs === null
+      || (this.videoBuffer && this.startupObjectSec.video <= 0)
+      || (this.audioBuffer && this.startupObjectSec.audio <= 0)) return 0;
+    return Math.max(this.startupObjectSec.video, this.startupObjectSec.audio)
+      + this.liveStartupCushionUs / 1_000_000;
   }
 
   private liveHoleWait = false;
@@ -2470,10 +2520,8 @@ export class MseMediaSource implements MediaSourceLike {
     if (this.liveStartupCushionUs === null) return true;
     if ((this.videoBuffer && this.startupObjectSec.video === 0)
       || (this.audioBuffer && this.startupObjectSec.audio === 0)) return false;
-    if ((this.videoBuffer && this.startupObjectSec.video < 0)
-      || (this.audioBuffer && this.startupObjectSec.audio < 0)) return true;
-    const required = Math.max(this.startupObjectSec.video, this.startupObjectSec.audio)
-      + this.liveStartupCushionUs / 1_000_000;
+    const required = this.startupRequiredSec();
+    if (!required) return true;
     const ranges = this.video.buffered;
     for (let i = 0; i < ranges.length; i++) {
       if (ranges.start(i) > position || position >= ranges.end(i)) continue;
@@ -2661,6 +2709,7 @@ export class MseMediaSource implements MediaSourceLike {
    */
   clearTimeline(mediaType: 'video' | 'audio', trackName: string, sourceKey?: string): void {
     this.endRequested = false;
+    if (mediaType === 'video') this.waitingVideoStarts.length = 0;
     const generation = this.bufferGen;
     const trackIdentity = mediaTrackIdentity(trackName, sourceKey);
     const queue = mediaType === 'video' ? this.videoQueue : this.audioQueue;
@@ -2745,6 +2794,7 @@ export class MseMediaSource implements MediaSourceLike {
     this._attached = false;
     this.preInitDropLogged = false;
     // Timeline-owned append state.
+    this.waitingVideoStarts.length = 0;
     this.videoTimelines.clear();
     this.audioTimelines.clear();
     this.committedGroupFloor.clear();
@@ -2770,6 +2820,7 @@ export class MseMediaSource implements MediaSourceLike {
     this.quotaRetried.audio = false;
     this.chaseAfterFlush = false;
     this.quotaFlushInFlight = false;
+    this.deferredLiveStartup = false;
     // Gap-jump state: quality switches / MediaSource reconstruction must
     // clear the armed candidate, episode, and rate-limit history.
     this.disarmGap();
@@ -3033,25 +3084,36 @@ export class MseMediaSource implements MediaSourceLike {
   }
 
   /**
-   * Evict played-out media older than `currentTime - keepBehindSec` from one
+   * Evict old media behind the playhead or, before play, the live edge from one
    * SourceBuffer, using a FINITE range. Serialized exactly like an append:
    * remove() sets `updating` and fires `updateend`, so callers must not issue
    * another SourceBuffer op until then (both call sites guard on `updating`).
-   * Returns true if a remove() was started. Startup is exempt (pre-playTriggered)
-   * — initial buffering must not be trimmed.
+   * Returns true if a remove() was started. Keep all media during active
+   * startup and while waiting to play on demand.
    */
   private maybeEvictBackBuffer(mediaType: 'video' | 'audio', buffer: SourceBuffer): boolean {
-    if (!this.playTriggered) return false;
-    const evictBefore = this.video.currentTime - this.keepBehindSec;
-    if (evictBefore <= 0) return false;
-    let start: number;
+    let start: number, evictBefore: number;
     try {
       if (buffer.buffered.length === 0) return false;
       start = buffer.buffered.start(0);
+      if (this.playTriggered) {
+        evictBefore = this.video.currentTime - this.keepBehindSec;
+      } else if (this.waitingForLivePlay) {
+        const end = buffer.buffered.end(buffer.buffered.length - 1);
+        evictBefore = end - Math.max(this.keepBehindSec, this.startupRequiredSec());
+        // Removing part of a group can discard every frame up to the next keyframe.
+        const starts = this.waitingVideoStarts;
+        if (mediaType === 'video' && starts.length) {
+          while (starts.length > 1 && starts[1]! <= evictBefore) starts.shift();
+          evictBefore = Math.min(evictBefore, starts[0]!);
+        }
+      } else {
+        return false;
+      }
     } catch { return false; /* buffer detached */ }
     // Hysteresis: only evict once at least 1s of stale media has accumulated,
     // so we don't churn a remove() per append.
-    if (evictBefore - start < 1) return false;
+    if (evictBefore <= 0 || evictBefore - start < 1) return false;
     try {
       this.runMutation(mediaType, 'back-buffer-remove', () => buffer.remove(start, evictBefore));
       this.logDebug('[MSE] evict %s back-buffer [%s, %s)', mediaType, start.toFixed(2), evictBefore.toFixed(2));
@@ -3272,7 +3334,8 @@ export class MseMediaSource implements MediaSourceLike {
   // is NOT a fix for any particular browser's synchronization behavior.
 
   /**
-   * Pick the start position: the START of the LONGEST buffered range, not
+   * After waiting for play on live, prefer the newest range with enough
+   * startup media. Otherwise use the start of the longest range, not
    * simply `buffered.start(0)`. Tuning in at a CRA-led entry whose leading
    * RASLs we strip can leave a stub range like [0, 0.07s] separated from the
    * real content at [1.5s, …]; seeking to 0 would strand playback in the
@@ -3282,6 +3345,15 @@ export class MseMediaSource implements MediaSourceLike {
   private selectStartPosition(): { start: number; duration: number } | null {
     const buffered = this.video.buffered;
     if (buffered.length === 0) return null;
+    if (this.deferredLiveStartup && this.liveStartupCushionUs !== null) {
+      const liveMargin = Math.max(this.targetAheadSec, this.startupRequiredSec());
+      for (let i = buffered.length - 1; i >= 0; i--) {
+        const s = buffered.start(i);
+        const e = buffered.end(i);
+        const target = Math.max(s, e - liveMargin);
+        if (this.startupBufferedAt(target)) return { start: target, duration: e - target };
+      }
+    }
     let start = buffered.start(0);
     let duration = buffered.end(0) - start;
     for (let i = 1; i < buffered.length; i++) {
@@ -3537,6 +3609,8 @@ export class MseMediaSource implements MediaSourceLike {
       }
     }
     this.playTriggered = true;
+    this.waitingVideoStarts.length = 0;
+    this.deferredLiveStartup = false;
     this.startupPhase = 'started';
     this.recordStartupFact(facts, { playTimeSec: this.video.currentTime });
     this.logDebug('[MSE] startup: play() started at %s', this.video.currentTime.toFixed(3));
@@ -5049,7 +5123,7 @@ export class MseMediaSource implements MediaSourceLike {
    * never across gaps.
    */
   private maybeChaseLiveEdge(): void {
-    if (!this.playTriggered) return;
+    if (!this.playTriggered || !this.chaseLiveEdge) return;
     const v = this.video;
     // Never seek a paused element. The UA may pause playback autonomously
     // (e.g. power saving for muted, non-visible video), and seeking a
@@ -5337,6 +5411,7 @@ export class MseMediaSource implements MediaSourceLike {
     this.wedgeLastTime = null; this.wedgeFrozenSinceMs = null; this.wedgeInsideNudge = null;
     this.clearAdvancingWedgeState();
     this.lateAppendFloor.video.clear(); this.lateAppendFloor.audio.clear();
+    this.waitingVideoStarts.length = 0;
     this.videoTimelines.clear();
     this.audioTimelines.clear();
     this.invalidateAudioStarts();
@@ -5439,6 +5514,13 @@ export class MseMediaSource implements MediaSourceLike {
           const existing = this.committedGroupFloor.get(floorKey);
           if (existing === undefined || pendingGroup > existing) {
             this.committedGroupFloor.set(floorKey, pendingGroup);
+            if (mediaType === 'video' && this.waitingForLivePlay && Number.isFinite(this.keepBehindSec)
+                && scale && pending.length && this.videoBuffer) {
+              const start = Number(pending[0]!.startTime) / scale + this.videoBuffer.timestampOffset;
+              // Match the one-second eviction hysteresis even for very short groups.
+              const last = this.waitingVideoStarts.at(-1);
+              if (last === undefined || start >= last + 1) this.waitingVideoStarts.push(start);
+            }
           }
           if (mediaType === 'audio') this.recordAudioGroupStart(pendingTrack, pendingGroup, pending);
         }
@@ -5483,6 +5565,9 @@ export class MseMediaSource implements MediaSourceLike {
       else this.appendOutcome(completing.token, 'unavailable', 'completion unproven');
     }
     if (this.destroyed || generation !== this.bufferGen) return;
+    if (appended && this.waitingForLivePlay) {
+      this.deferredLiveStartup = true;
+    }
     if (appended && this.liveStartupCushionUs !== null) void this.requestStartup();
     if (appended) this.maybeResumeLive();
     if (appended) this.maybeSeekPastSwitchHole(performance.now());
