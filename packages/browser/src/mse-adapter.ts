@@ -918,6 +918,13 @@ export class MseMediaSource implements MediaSourceLike {
   private static readonly WIDE_HOLE_SUPPLY_MS = 5_000;
   /** Live: the longest a held wide hole waits, from its first hold, before escalating. */
   private static readonly WIDE_HOLE_HOLD_MAX_MS = 30_000;
+  /** How long after a video track change a hole may still be crossed at once. */
+  private static readonly SWITCH_SEEK_WINDOW_MS = 15_000;
+  /** Frames (and, short of the hole, the clock) must be still this long first. */
+  private static readonly SWITCH_SEEK_FLAT_MS = 150;
+  /** Media both tracks need ahead for a seek in place, which skips nothing: live
+   * video after a switch may never lead the audio clock by GAP_EDGE_WINDOW_SEC. */
+  private static readonly SWITCH_SEEK_INSIDE_MIN_SEC = 0.25;
   /** Live: a held wide hole lands on the first range both tracks play from for this long. */
   private static readonly WIDE_HOLE_LANDING_MIN_SEC = 2.0;
   /** Playhead must be this close to its range's end to count as "at the hole". */
@@ -2312,6 +2319,97 @@ export class MseMediaSource implements MediaSourceLike {
     if (!enabled) this.wideHoleHold = null;
   }
 
+  private switchHoleSeek = false;
+  private lastVideoIdentity: string | null = null;
+  /** The last video track change, while its hole may still be crossed; one seek each. */
+  private switchSeek: { readonly generation: number; readonly identity: string; readonly sinceMs: number;
+    frames: number; framesAtMs: number; time: number; timeAtMs: number } | null = null;
+  /** See {@link MediaSourceLike.setSwitchHoleSeek}. */
+  setSwitchHoleSeek(enabled: boolean): void {
+    this.switchHoleSeek = enabled;
+    if (!enabled) this.switchSeek = null;
+  }
+
+  /** A committed video append: a changed track opens one crossing. */
+  private noteSwitchedVideo(identity: string, nowMs: number): void {
+    const changed = this.lastVideoIdentity !== null && this.lastVideoIdentity !== identity;
+    this.lastVideoIdentity = identity;
+    if (!changed || !this.switchHoleSeek) return;
+    this.switchSeek = { generation: this.bufferGen, identity, sinceMs: nowMs,
+      frames: -1, framesAtMs: nowMs, time: NaN, timeAtMs: nowMs };
+  }
+
+  /**
+   * A switch that lands after the old video ran out leaves a hole. Browsers do
+   * not decode across one without a seek: audio carries the clock for about
+   * 3 s, then it stops. Runs as appends complete, so the seek happens once the
+   * new track can play on instead of on a later watchdog check. A playhead
+   * already past the hole seeks in place; one short of it lands just past it.
+   */
+  private maybeSeekPastSwitchHole(nowMs: number): void {
+    const watch = this.switchSeek;
+    if (watch === null) return;
+    if (watch.generation !== this.bufferGen || nowMs - watch.sinceMs > MseMediaSource.SWITCH_SEEK_WINDOW_MS) {
+      this.switchSeek = null; return;
+    }
+    const v = this.video, videoBuffer = this.videoBuffer;
+    const quality = this.getVideoPlaybackQuality();
+    if (this.destroyed || this.switchSeek !== watch || watch.generation !== this.bufferGen) return;
+    if (!this.playTriggered || this.gapJumpMs <= 0 || quality === null || videoBuffer === null || !this.firstFrameFired
+        || !this.playbackIntent || v.paused || v.seeking || v.ended || v.error !== null || this.isDocumentHidden()
+        || this.appendQueueHold !== null || (this.seekResource && !this.seekResource.released)) {
+      watch.framesAtMs = watch.timeAtMs = nowMs; return;
+    }
+    const ct = v.currentTime, flatMs = MseMediaSource.SWITCH_SEEK_FLAT_MS;
+    if (quality.totalVideoFrames !== watch.frames) { watch.frames = quality.totalVideoFrames; watch.framesAtMs = nowMs; }
+    if (ct !== watch.time) { watch.time = ct; watch.timeAtMs = nowMs; }
+    if (nowMs - watch.framesAtMs < flatMs) return;
+    // Late media of the old track could still fill the hole.
+    if (this.videoQueue.some(entry => entry.trackIdentity !== watch.identity)) return;
+    const ranges = this.nativeRanges(videoBuffer);
+    if (ranges === null) return;
+    // The nearest hole whose far side the playhead has not played out.
+    const tol = MseMediaSource.GAP_IDENTITY_TOLERANCE_SEC;
+    const next = ranges.findIndex(([, end], i) => i > 0 && end > ct);
+    if (next < 1) return;
+    const from = ranges[next - 1]![1], start = ranges[next]![0], holeSec = start - from;
+    if (holeSec <= tol || holeSec > MseMediaSource.GAP_JUMP_MAX_HOLE_SEC + 1e-9) return;
+    // Past the old video's end, or stopped just short of it.
+    if (ct < from && (nowMs - watch.timeAtMs < flatMs || from - ct >= MseMediaSource.GAP_EDGE_WINDOW_SEC)) return;
+    const inside = ct >= start, to = inside ? ct : start + 0.01;
+    // Both tracks must play on from the landing, not only video.
+    if (!this.buffersPlayFrom(to, inside ? MseMediaSource.SWITCH_SEEK_INSIDE_MIN_SEC : MseMediaSource.GAP_EDGE_WINDOW_SEC)) return;
+    if (this.destroyed || this.switchSeek !== watch || v.currentTime !== ct || v.paused || v.seeking) return;
+    this.switchSeek = null; // one crossing, committed before the seek
+    this.logWarn(`[MSE] switch hole ${from.toFixed(2)}-${start.toFixed(2)}s: seeking ${ct.toFixed(2)}s -> ${to.toFixed(2)}s`);
+    if (inside) {
+      this.seekForWedge(to);
+      this.wedgeLastTime = v.currentTime;
+      this.reportPlayheadRecovery(1, 'seek');
+      return;
+    }
+    // Skipping media is a gap jump, with its stall accounting and landing watch.
+    // It does not start the interval between jumps: a later hole keeps its own wait.
+    let bufferedRanges = '';
+    try { bufferedRanges = fmtRanges(v.buffered); } catch { /* detached */ }
+    const stalledMs = this.stallStartTime === null ? null : nowMs - this.stallStartTime;
+    const info: GapJumpInfo = { from: ct, to, holeSec, waitedMs: nowMs - watch.framesAtMs, bufferedRanges };
+    this.disarmGap();
+    this.wideHoleHold = null;
+    this.cancelStallEpisode();
+    this.gapStallFromLanding = false;
+    this.gapStallEpisode = true;
+    this.gapEpisodeTicks = 0;
+    const landing = { to, jumpedAtMs: nowMs, waitingAtMs: null, spent: false,
+      reported: Number.NaN, awaitingSeeking: true };
+    this.gapLanding = landing;
+    v.currentTime = to;
+    landing.reported = v.currentTime;
+    this.noteSelfSeek();
+    if (stalledMs !== null) { try { this.onStall?.(stalledMs, 'media-gap'); } catch { /* listener bug */ } }
+    try { this.onGapJump?.(info); } catch { /* listener bug */ }
+  }
+
   /**
    * Whether a wide hole that reached its escalation bound keeps waiting:
    * live playback, a video append within WIDE_HOLE_SUPPLY_MS, and less than
@@ -2584,6 +2682,7 @@ export class MseMediaSource implements MediaSourceLike {
 
   private resetBuffers(): void {
     this.resumeEdge = null;
+    this.switchSeek = null; this.lastVideoIdentity = null;
     this.sampleFrameQuality();
     // Cancel any in-flight startup FIRST: a late seeked/play from the
     // superseded generation must not resurrect playback against new buffers.
@@ -5326,6 +5425,7 @@ export class MseMediaSource implements MediaSourceLike {
           }
           if (mediaType === 'audio') this.recordAudioGroupStart(pendingTrack, pendingGroup, pending);
         }
+        if (mediaType === 'video') this.noteSwitchedVideo(pendingTrack, performance.now());
         // A successful commit clears the per-incident quota retry budget.
         this.quotaRetried[mediaType] = false;
         // Post-quota-flush rejoin: pull playback to the newly committed media.
@@ -5368,6 +5468,8 @@ export class MseMediaSource implements MediaSourceLike {
     if (this.destroyed || generation !== this.bufferGen) return;
     if (appended && this.liveStartupCushionUs !== null) void this.requestStartup();
     if (appended) this.maybeResumeLive();
+    if (appended) this.maybeSeekPastSwitchHole(performance.now());
+    if (this.destroyed || generation !== this.bufferGen) return;
     // Behind-live cap: act on fresh data arrival (post-startup only).
     this.maybeChaseLiveEdge();
     this.drainQueue(mediaType);

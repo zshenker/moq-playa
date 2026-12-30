@@ -469,6 +469,12 @@ export interface QualityConfig {
    */
   readonly abrDownshiftFit?: { readonly margin: number; readonly windowMs: number; readonly excessMs: number; readonly retarget?: boolean };
 
+  /**
+   * PROTOTYPE. In live MSE playback, cross the hole a video switch leaves as
+   * soon as the new rendition can play on. Default: off.
+   */
+  readonly switchHoleSeek?: boolean;
+
 
   /**
    * Constraints for initial video track selection from altGroup.

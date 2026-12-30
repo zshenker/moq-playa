@@ -11869,6 +11869,19 @@ export class MoqtPlayer {
     return this.labDownshiftFit ? MoqtPlayer.LAB_FIT : undefined;
   }
 
+  /** LAB ONLY beyond the config option: on with the page URL flag swseek=1. */
+  private labSwitchSeek: boolean | null = null;
+  private switchHoleSeekEnabled(): boolean {
+    if (this.config.switchHoleSeek !== undefined) return this.config.switchHoleSeek;
+    if (this.labSwitchSeek === null) {
+      let on = false;
+      try { on = new URLSearchParams((globalThis as { location?: { search?: string } }).location?.search ?? '').get('swseek') === '1'; } catch { /* no page */ }
+      this.labSwitchSeek = on;
+      console.info(`[LAB] switch-hole-seek flag: ${on}`);
+    }
+    return this.labSwitchSeek;
+  }
+
   private chooseFittingRung(next: CatalogTrack, fit: MoqtPlayerConfig['abrDownshiftFit'], controller: QualityController | null): CatalogTrack {
     if (!fit || !controller) return next;
     const rateKbps = this.saturatedVideoRateKbps();
@@ -19637,6 +19650,7 @@ export class MoqtPlayer {
           ? tracks : null;
         ms.setLiveStartupCushion?.(live ? this.liveBufferTargetUs(live) : null);
         ms.setLiveHoleWait?.(live !== null && this.config.subscriptionFilter === undefined);
+        ms.setSwitchHoleSeek?.(live !== null && this.switchHoleSeekEnabled());
         const observation = this.observeCmafAppend(ms, inputs);
         if (this._destroyed || this.mediaSource !== ms || !isCurrent()) { observation?.discard('decoder reset'); return; }
         if (resetOffsets && !timestampOffsetSet[mediaType]) {
