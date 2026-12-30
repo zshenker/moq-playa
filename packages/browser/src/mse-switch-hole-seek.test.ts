@@ -80,6 +80,8 @@ it('crosses from a clock stopped just short of the hole', async () => {
 const refusals: [string, (f: Awaited<ReturnType<typeof ready>>) => void, Partial<{ v: Ranges; a: Ranges; track: string; at: number }>][] = [
   ['the feature is off', f => f.adapter.setSwitchHoleSeek(false), {}],
   ['frames still advance', f => { f.video.frames += 3; }, {}],
+  ['the page is hidden', () => { vi.stubGlobal('document', { hidden: true, visibilityState: 'hidden', addEventListener() {}, removeEventListener() {} }); }, {}],
+  ['play intent is withdrawn', f => { f.adapter.setPlaybackIntent(false); f.video.paused = false; }, {}],
   ['the element is paused', f => { f.video.paused = true; }, {}],
   ['the track did not change', () => {}, { track: 'high' }],
   ['the hole is wider than the bound', () => {}, { v: [[0, 1.9], [4, 5]] }],
@@ -105,10 +107,33 @@ it('a second switch may cross its own hole straight after the first', async () =
   } finally { f.adapter.destroy(); }
 });
 
-it('stays off by default and with gap jumps disabled', async () => {
+it('stays off with gap jumps disabled', async () => {
   const f = await ready(true, { gapJumpMs: 0 });
   try {
     for (const at of [3.3, 3.4, 3.5, 3.6]) await f.append(at, [[0, 3], [4, 5]]);
+    expect(f.video.seekCount).toBe(0);
+  } finally { f.adapter.destroy(); }
+});
+
+it('waits while media of the old track is still queued', async () => {
+  const f = await ready();
+  try {
+    await f.append(3.3, [[0, 3], [4, 5]]); await f.append(3.4, [[0, 3], [4, 5]]);
+    source.videoBuffer.autoComplete = false;
+    await vi.advanceTimersByTimeAsync(200);
+    f.adapter.appendChunk('video', segment(4.2), 'low', 9n);
+    f.adapter.appendChunk('video', segment(3), 'high', 2n);
+    source.videoBuffer.updating = false; source.videoBuffer.fire('update'); source.videoBuffer.fire('updateend'); await settle();
+    expect(f.video.seekCount).toBe(0);
+  } finally { f.adapter.destroy(); }
+});
+
+it('a hole long after the switch keeps the ordinary wait', async () => {
+  const f = await ready();
+  try {
+    await f.append(2, [[0, 5]]);
+    for (let i = 0; i < 16; i++) { await vi.advanceTimersByTimeAsync(1000); f.video.frames += 30; f.video.advancePlayback(2 + i * 0.1); }
+    for (const at of [5.3, 5.4, 5.5]) await f.append(at, [[0, 5], [6, 7]]);
     expect(f.video.seekCount).toBe(0);
   } finally { f.adapter.destroy(); }
 });
