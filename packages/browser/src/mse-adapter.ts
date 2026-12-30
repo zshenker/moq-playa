@@ -2391,6 +2391,11 @@ export class MseMediaSource implements MediaSourceLike {
     this.video.playbackRate = rate;
   }
 
+  getDetectedStallElapsedMs(): number | null {
+    return this.stallDetected && this.stallStartTime !== null
+      ? Math.max(0, performance.now() - this.stallStartTime) : null;
+  }
+
   getBufferAheadUs(): number | null {
     const v = this.video;
     if (!v.buffered.length) {
