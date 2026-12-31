@@ -290,6 +290,45 @@ describe('UpshiftProbe', () => {
       expect(h.verdicts[0]).toMatchObject({ upshift: true });
     });
 
+  /**
+   * On a 160 ms path, `rounds` of evenly spaced bytes: the probe's, and the
+   * live media's beside it. A held round delivers nothing until its end.
+   */
+  const paced = (h: ReturnType<typeof harness>, rounds: readonly (readonly [probe: number, live: number])[]) => {
+    for (const [probe, live] of rounds) {
+      for (let i = 0; i < 16 && h.probe.probing; i++) { h.advance(10_000); if (live) h.probe.observeLive(live / 16); if (probe && h.probe.probing) h.arrive(probe / 16); }
+    }
+  };
+
+  // Shapes seen on real 1 and 2 Mb/s links at 160 ms: little arrives for about
+  // a round trip, then what was held back comes at once.
+  it.each([
+    ['1 Mb/s, one round held', 1_296, 696, [[5_000, 5_000], [0, 1_700], [21_000, 14_000]]],
+    ['2 Mb/s, one round held', 2_596, 1_296, [[15_000, 13_700], [0, 2_500], [36_000, 36_000], [12_000, 26_000]]],
+    ['2 Mb/s, the probe alone held', 2_596, 1_296, [[4_000, 26_000], [0, 31_000], [46_000, 26_000]]],
+  ] as const)('on a long path held-back data released at once is not capacity: %s', (_name, requiredKbps, currentKbps, rounds) => {
+    const h = harness();
+    h.start(requiredKbps, { currentKbps, pathRttUs: 160_000 });
+    h.advance(160_000); h.arrive(1_000);
+    paced(h, rounds);
+    if (h.probe.probing) h.end(true);
+    expect(h.verdicts).toHaveLength(1);
+    expect(h.verdicts[0]).toMatchObject({ upshift: false });
+  });
+
+  it('on a long path counts from when the first object was due, not when a held one arrived', () => {
+    const held = harness(), prompt = harness();
+    for (const [h, waitUs] of [[held, 480_000], [prompt, 160_000]] as const) {
+      h.start(2_596, { minFirstByteUs: 160_000 });
+      h.advance(waitUs); h.arrive(5_000);
+      // 60 kB at once, then 2 Mb/s: two round trips' worth had been held back.
+      for (let i = 0; i < 12; i++) h.arrive(5_000);
+      for (let i = 0; i < 40 && h.probe.probing; i++) { h.advance(10_000); h.arrive(2_500); }
+    }
+    expect(held.verdicts[0]).toMatchObject({ upshift: false });
+    expect(prompt.verdicts[0]).toMatchObject({ upshift: true });
+  });
+
   it('on a long path retries larger when the burst ends while the sender is still speeding up', () => {
     const h = harness();
     h.start(6_000, { pathRttUs: 159_000 });

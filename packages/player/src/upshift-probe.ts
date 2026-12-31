@@ -90,17 +90,25 @@ export class ProbeMeter {
   }
 
   /**
-   * The rate over the last `windowUs`, once the burst has run that long. A
-   * sender opens its window over the first round trips, so on a long path the
-   * average since the first object understates what it has reached by the end.
-   * The path cannot deliver faster than its capacity over any such window, so
-   * the later one is evidence as good as the whole. The window's first arrival
-   * is left out: part of it may have crossed before the window opened.
+   * The lower of the rates over the last two windows of `windowUs`, once the
+   * burst has run that long. A sender opens its window over the first round
+   * trips, so on a long path the average since the first object understates
+   * what it has reached by the end.
+   *
+   * One window alone proves nothing: data held back on the way (a loss, a
+   * paused queue) arrives together when released, and a window that catches
+   * the release reads far above the path's rate. The path cannot keep that up,
+   * so the window before or after it reads no more than the path carries.
+   * Each window's first arrival is left out: part of it may have crossed
+   * before the window opened.
    */
-  recent(minBytes: number, windowUs: number, endUs: number, early: boolean): ProbeResult | null {
-    if (this.firstUs === null || this.objects < 2 || endUs - this.firstUs < windowUs) return null;
-    const first = this.arrivals.find(a => a.atUs > endUs - windowUs);
-    const bytes = this.bytesIn(endUs - windowUs, endUs) - (first?.bytes ?? 0);
+  sustained(minBytes: number, windowUs: number, endUs: number, early: boolean): ProbeResult | null {
+    if (this.firstUs === null || this.objects < 2 || endUs - this.firstUs < 2 * windowUs) return null;
+    const over = (toUs: number) => {
+      const first = this.arrivals.find(a => a.atUs > toUs - windowUs && a.atUs <= toUs);
+      return this.bytesIn(toUs - windowUs, toUs) - (first?.bytes ?? 0);
+    };
+    const bytes = Math.min(over(endUs), over(endUs - windowUs));
     return bytes < minBytes ? null
       : { kind: 'measured', linkKbps: (bytes * 8) / windowUs * 1000, bytes, durationUs: windowUs, early, lowerBound: false };
   }
@@ -398,14 +406,26 @@ export class UpshiftProbe {
     return this.roundUs(state) * this.options.decideByRtts > this.options.decideByUs;
   }
 
-  /** The burst up to `endUs`: its average, or on a long path its latest round trip where that shows more. */
+  /**
+   * The burst up to `endUs`: its average, or on a long path the rate its last
+   * two round trips both reached, where that shows more.
+   *
+   * On a long path the average counts from when the first object was due, one
+   * round trip after the request. A first object held back past that arrives
+   * with everything queued behind it, which would otherwise count as sent in
+   * no time.
+   */
   private measure(state: NonNullable<UpshiftProbe['inFlight']>, endUs: number, early: boolean): ProbeResult {
     const { minBytes, minDurationUs, decideByUs } = this.options;
     const whole = state.meter.result(minBytes, minDurationUs, early, endUs);
     if (!this.longPath(state)) return whole;
-    const recent = state.meter.recent(minBytes, Math.max(this.roundUs(state), decideByUs), endUs, early);
-    if (recent?.kind !== 'measured') return whole;
-    return whole.kind === 'measured' && whole.linkKbps >= recent.linkKbps ? whole : recent;
+    const roundUs = this.roundUs(state);
+    const sustained = state.meter.sustained(minBytes, Math.max(roundUs, decideByUs), endUs, early);
+    // A lower bound already counts from the request.
+    if (whole.kind !== 'measured' || whole.lowerBound) return sustained ?? whole;
+    const durationUs = whole.durationUs + Math.max(0, (state.meter.firstByteDelayUs ?? 0) - roundUs);
+    const average: ProbeResult = { ...whole, durationUs, linkKbps: (whole.bytes * 8) / durationUs * 1000 };
+    return sustained?.kind === 'measured' && sustained.linkKbps > average.linkKbps ? sustained : average;
   }
 
   private decideEarly(): void {
