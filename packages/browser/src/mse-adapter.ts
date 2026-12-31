@@ -2392,16 +2392,6 @@ export class MseMediaSource implements MediaSourceLike {
       frames: -1, framesAtMs: nowMs, time: NaN, timeAtMs: nowMs };
   }
 
-  /** LAB ONLY: why a wanted seek did not happen, on change or each second, while a later range exists. */
-  private labHole: { reason: string; atMs: number } | null = null;
-  private labSwitchHole(nowMs: number, reason: string): void {
-    const ct = this.video.currentTime, ranges = this.nativeRanges(this.videoBuffer);
-    if (!ranges?.some(([start]) => start > ct) && !ranges?.some(([start, end], i) => i > 0 && start <= ct && ct < end)) return;
-    if (reason === 'frames moved within 150 ms' || (this.labHole?.reason === reason && nowMs - this.labHole.atMs < 1_000)) return;
-    this.labHole = { reason, atMs: nowMs };
-    console.info(`[LAB] switch-hole-seek: ${JSON.stringify({ seek: false, reason, ct, readyState: this.video.readyState, video: ranges!.slice(-3), audio: this.nativeRanges(this.audioBuffer)?.slice(-2) })}`);
-  }
-
   /**
    * A switch that lands after the old video ran out leaves a hole. Browsers do
    * not decode across one without a seek: audio carries the clock for about
@@ -2421,14 +2411,14 @@ export class MseMediaSource implements MediaSourceLike {
     if (!this.playTriggered || this.gapJumpMs <= 0 || quality === null || videoBuffer === null || !this.firstFrameFired
         || !this.playbackIntent || v.paused || v.seeking || v.ended || v.error !== null || this.isDocumentHidden()
         || this.appendQueueHold !== null || (this.seekResource && !this.seekResource.released)) {
-      watch.framesAtMs = watch.timeAtMs = nowMs; return this.labSwitchHole(nowMs, 'not eligible');
+      watch.framesAtMs = watch.timeAtMs = nowMs; return;
     }
     const ct = v.currentTime, flatMs = MseMediaSource.SWITCH_SEEK_FLAT_MS;
     if (quality.totalVideoFrames !== watch.frames) { watch.frames = quality.totalVideoFrames; watch.framesAtMs = nowMs; }
     if (ct !== watch.time) { watch.time = ct; watch.timeAtMs = nowMs; }
-    if (nowMs - watch.framesAtMs < flatMs) return this.labSwitchHole(nowMs, 'frames moved within 150 ms');
+    if (nowMs - watch.framesAtMs < flatMs) return;
     // Late media of the old track could still fill the hole.
-    if (this.videoQueue.some(entry => entry.trackIdentity !== watch.identity)) return this.labSwitchHole(nowMs, 'old track queued');
+    if (this.videoQueue.some(entry => entry.trackIdentity !== watch.identity)) return;
     const ranges = this.nativeRanges(videoBuffer);
     if (ranges === null) return;
     // The nearest hole whose far side the playhead has not played out.
@@ -2439,14 +2429,13 @@ export class MseMediaSource implements MediaSourceLike {
     if (next + 1 < ranges.length && ct >= ranges[next]![0]
         && ranges[next]![1] - ct < MseMediaSource.SWITCH_SEEK_INSIDE_MIN_SEC) next++;
     const from = ranges[next - 1]![1], start = ranges[next]![0], holeSec = start - from;
-    if (holeSec <= tol || holeSec > MseMediaSource.SWITCH_SEEK_MAX_HOLE_SEC + 1e-9) return this.labSwitchHole(nowMs, holeSec <= tol ? 'no hole' : 'hole too wide');
+    if (holeSec <= tol || holeSec > MseMediaSource.SWITCH_SEEK_MAX_HOLE_SEC + 1e-9) return;
     // Past the old video's end, or stopped just short of it.
-    if (ct < from && (nowMs - watch.timeAtMs < flatMs || from - ct >= MseMediaSource.GAP_EDGE_WINDOW_SEC)) return this.labSwitchHole(nowMs, 'old video still playing out');
+    if (ct < from && (nowMs - watch.timeAtMs < flatMs || from - ct >= MseMediaSource.GAP_EDGE_WINDOW_SEC)) return;
     const inside = ct >= start, to = inside ? ct : start + 0.01;
     // Both tracks must play on from the landing, not only video.
-    if (!this.buffersPlayFrom(to, inside ? MseMediaSource.SWITCH_SEEK_INSIDE_MIN_SEC : MseMediaSource.GAP_EDGE_WINDOW_SEC)) return this.labSwitchHole(nowMs, 'too little ahead');
+    if (!this.buffersPlayFrom(to, inside ? MseMediaSource.SWITCH_SEEK_INSIDE_MIN_SEC : MseMediaSource.GAP_EDGE_WINDOW_SEC)) return;
     if (this.destroyed || this.switchSeek !== watch || v.currentTime !== ct || v.paused || v.seeking) return;
-    console.info(`[LAB] switch-hole-seek: ${JSON.stringify({ seek: true, hole: [from, start], from: ct, to, inside, afterSwitchMs: Math.round(nowMs - watch.sinceMs) })}`);
     this.switchSeek = null; // one crossing, committed before the seek
     this.logWarn(`[MSE] switch hole ${from.toFixed(2)}-${start.toFixed(2)}s: seeking ${ct.toFixed(2)}s -> ${to.toFixed(2)}s`);
     if (inside) {

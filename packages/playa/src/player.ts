@@ -855,6 +855,8 @@ export class Player {
       autoQuality: opts.autoQuality ?? DEFAULTS.autoQuality,
       startLevel: opts.startLevel ?? DEFAULTS.startLevel,
       ...(opts.abrUpshiftProbe !== undefined ? { abrUpshiftProbe: opts.abrUpshiftProbe } : {}),
+      ...(opts.abrDownshiftFit !== undefined ? { abrDownshiftFit: opts.abrDownshiftFit } : {}),
+      ...(opts.switchHoleSeek !== undefined ? { switchHoleSeek: opts.switchHoleSeek } : {}),
       clock: this.audioClock,
       createTransport: createWebTransport({
         ...(opts.certHash ? { certHash: opts.certHash } : {}),

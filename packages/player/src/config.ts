@@ -421,6 +421,27 @@ export interface LatencyConfig {
   readonly catchUpRecoveryMs?: number;
 }
 
+/** How an automatic downshift picks a rung that fits a saturated link. */
+export interface AbrDownshiftFitConfig {
+  /** Share of the received rate a rung's bitrate may use, above 0 and at most 1. */
+  readonly margin: number;
+  /** Window the received rate is measured over, above 0 and at most 2000 ms. */
+  readonly windowMs: number;
+  /** Lateness that shows a saturated link. */
+  readonly excessMs: number;
+  /** Move a pending downshift that has received nothing to a lower rung when its target does not fit. */
+  readonly retarget?: boolean;
+  /** Also judge by the received rate when buffered video has run out before the lateness shows. */
+  readonly starved?: boolean;
+  /** After a downshift that passed over a rung, allow an upshift probe this soon instead of after 15 s. */
+  readonly reprobeMs?: number;
+}
+
+/** The settings `abrDownshiftFit: true` uses. */
+export const DEFAULT_ABR_DOWNSHIFT_FIT: AbrDownshiftFitConfig = Object.freeze({
+  margin: 0.9, windowMs: 800, excessMs: 300, retarget: true, starved: true, reprobeMs: 4_000,
+});
+
 /** Quality / ABR options. */
 export interface QualityConfig {
   /**
@@ -462,20 +483,19 @@ export interface QualityConfig {
   readonly abrUpshiftProbe?: boolean;
 
   /**
-   * PROTOTYPE. When video is arriving late enough to show a saturated link, an
-   * automatic downshift goes straight to the highest lower rung whose bitrate
-   * is at most `margin` of the rate received over the last `windowMs`, or the
-   * lowest rung. Without that evidence it moves one rung. Default: off.
+   * When video is arriving late enough to show a saturated link, or buffered
+   * video has run out, an automatic downshift goes straight to the highest
+   * lower rung that fits the received rate, or to the lowest rung. Without
+   * that evidence it moves one rung. `true` uses
+   * {@link DEFAULT_ABR_DOWNSHIFT_FIT}. Its early check for a passed-over rung
+   * needs `abrUpshiftProbe`. Default: false (experimental).
    */
-  readonly abrDownshiftFit?: { readonly margin: number; readonly windowMs: number; readonly excessMs: number; readonly retarget?: boolean;
-    /** Also judge by the received rate when buffered video has run out before the lateness shows. */
-    readonly starved?: boolean;
-    /** After a downshift that passed over a rung, allow an upshift probe this soon instead of after 15 s. */
-    readonly reprobeMs?: number };
+  readonly abrDownshiftFit?: boolean | AbrDownshiftFitConfig;
 
   /**
-   * PROTOTYPE. In live MSE playback, cross the hole a video switch leaves as
-   * soon as the new rendition can play on. Default: off.
+   * In live MSE playback, seek across the hole a video switch leaves as soon
+   * as the new rendition can play on. No effect on WebCodecs playback.
+   * Default: false (experimental).
    */
   readonly switchHoleSeek?: boolean;
 
@@ -890,6 +910,8 @@ export const DEFAULT_PLAYER_CONFIG = {
   startLevel: 'auto' as const,
   qualitySwitchCooldownMs: 5_000,
   abrUpshiftProbe: false,
+  abrDownshiftFit: false,
+  switchHoleSeek: false,
 
   // Recovery
   maxConsecutiveGaps: 5,
@@ -1039,6 +1061,19 @@ export function validateConfig(config: MoqtPlayerConfig): void {
   }
   if (config.authorization && config.connection) {
     throw new TypeError('Configure authorization when connecting an externally owned connection, not on its player');
+  }
+  for (const name of ['abrUpshiftProbe', 'switchHoleSeek'] as const) {
+    if (config[name] !== undefined && typeof config[name] !== 'boolean') throw new TypeError(`${name} must be a boolean`);
+  }
+  const fit = config.abrDownshiftFit;
+  if (fit !== undefined && typeof fit !== 'boolean') {
+    if (typeof fit !== 'object' || fit === null) throw new TypeError('abrDownshiftFit must be a boolean or an options object');
+    if (!(fit.margin > 0 && fit.margin <= 1)) throw new RangeError(`abrDownshiftFit.margin must be above 0 and at most 1, got ${fit.margin}`);
+    if (!(fit.windowMs > 0 && fit.windowMs <= 2_000)) throw new RangeError(`abrDownshiftFit.windowMs must be above 0 and at most 2000, got ${fit.windowMs}`);
+    if (!(Number.isFinite(fit.excessMs) && fit.excessMs >= 0)) throw new RangeError(`abrDownshiftFit.excessMs must be 0 or more, got ${fit.excessMs}`);
+    if (fit.reprobeMs !== undefined && !(Number.isFinite(fit.reprobeMs) && fit.reprobeMs >= 0)) {
+      throw new RangeError(`abrDownshiftFit.reprobeMs must be 0 or more, got ${fit.reprobeMs}`);
+    }
   }
   if (config.audioSubscriberPriority !== undefined && (!Number.isInteger(config.audioSubscriberPriority)
       || config.audioSubscriberPriority < 0 || config.audioSubscriberPriority > 255)) {

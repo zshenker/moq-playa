@@ -182,6 +182,7 @@
     "packages/player/src/language-preference.test.ts",
     "packages/player/src/selection-language.test.ts",
     "packages/player/src/config-language.test.ts",
+    "packages/player/src/config-abr-options.test.ts",
     "packages/player/src/player-terminal-delivery.loopback.test.ts",
     "packages/player/src/subscription-manager-terminal.test.ts",
     "packages/player/src/subscription-manager-input-reset.test.ts",

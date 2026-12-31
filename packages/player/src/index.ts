@@ -95,7 +95,7 @@ export type { PlayerStateValue } from './state.js';
 
 // ─── Config ──────────────────────────────────────────────────────────
 
-export type { MoqtPlayerConfig, SelectionConfig, TrackRefConfig } from './config.js';
+export type { MoqtPlayerConfig, AbrDownshiftFitConfig, SelectionConfig, TrackRefConfig } from './config.js';
 export type { PlayerAuthorization } from './config.js';
 export { catToken, AuthorizationError } from '@openmoq/webtransport';
 export type { AuthorizationToken, AuthorizationContext, AuthorizationProvider, AuthorizationOperation } from '@openmoq/webtransport';
@@ -104,6 +104,7 @@ export {
   DEFAULT_DRIFT_THRESHOLD_MS,
   DEFAULT_MAX_BUFFER_DEPTH,
   DEFAULT_DELIVERY_TIMEOUT_MS,
+  DEFAULT_ABR_DOWNSHIFT_FIT,
   DEFAULT_PLAYER_CONFIG,
   validateConfig,
 } from './config.js';

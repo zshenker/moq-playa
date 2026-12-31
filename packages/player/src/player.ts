@@ -69,6 +69,8 @@ import type { PlayerEventMap } from './events.js';
 import { diagnosticTeardown } from './diagnostics.js';
 import type { PlayerConnectionObservation, PlayerDiagnosticConnection, PlayerDiagnosticSnapshot } from './diagnostics.js';
 import {
+  DEFAULT_ABR_DOWNSHIFT_FIT,
+  type AbrDownshiftFitConfig,
   DEFAULT_PLAYER_CONFIG,
   validateConfig,
   type MoqtPlayerConfig,
@@ -11833,7 +11835,7 @@ export class MoqtPlayer {
     }
   }
 
-  /** PROTOTYPE: bytes that share the link with the playing rung, and its own, except audio. */
+  /** Bytes that share the link with the playing rung, and its own, except audio. */
   private linkVideoBytes: { connection: MoqtConnection; arrivals: { atUs: number; bytes: number }[] } | null = null;
   private recordLinkVideoBytes(alias: bigint, bytes: number, connection: MoqtConnection): void {
     // Fetched Objects carry no alias, so everything but audio counts: a switch
@@ -11847,86 +11849,21 @@ export class MoqtPlayer {
     while (arrivals[0]!.atUs < nowUs - 2_000_000) arrivals.shift();
   }
 
-  /** PROTOTYPE: the rung a downshift to `next` should go to instead, from the rate a saturated link delivers. */
-  private fitDownshift(next: CatalogTrack, site = 'decision', starved = false): CatalogTrack {
-    const fit = this.downshiftFit(), controller = this.qualityController;
-    const chosen = this.chooseFittingRung(next, fit, controller, starved);
+  /** The rung a downshift to `next` should go to instead, from the rate a saturated link delivers. */
+  private fitDownshift(next: CatalogTrack, site: 'decision' | 'stall' | 'retarget' = 'decision', starved = false): CatalogTrack {
+    const chosen = this.chooseFittingRung(next, this.downshiftFit(), this.qualityController, starved);
     // A retarget check that changes nothing keeps the earlier choice's mark.
     if (site !== 'retarget' || chosen !== next) this.fitSkippedRung = chosen !== next;
-    // LAB ONLY: one line per choice, and per change while a switch is pending. With the flag off the rate is not measured.
-    const nowMs = performance.now(), key = `${site}:${next.name}:${chosen.name}`;
-    if (this.labFitLogged?.key === key && nowMs - this.labFitLogged.atMs < 1_000) return chosen;
-    this.labFitLogged = { key, atMs: nowMs };
-    this.labDumpBytes(site);
-    const rateKbps = this.saturatedVideoRateKbps(MoqtPlayer.LAB_FIT, starved);
-    if (site === 'decision' || chosen !== next) {
-      console.info(`[LAB] abr-downshift-fit: ${JSON.stringify({ on: fit !== undefined, site, next: next.name, chosen: chosen.name, starved, rateKbps: rateKbps === null ? null : Math.round(rateKbps) })}`);
-    }
+    if (chosen !== next) this.log.info('ABR downshift (%s): %s does not fit the received rate; choosing %s', site, next.name, chosen.name);
     return chosen;
   }
 
-  /** LAB ONLY: the study's best setting, on with the page URL flag dsfit=1. */
-  private static readonly LAB_FIT = { margin: 0.9, windowMs: 800, excessMs: 300, retarget: true, starved: true, reprobeMs: 4_000 } as const;
-  private labDownshiftFit: boolean | null = null;
-  private labFitLogged: { key: string; atMs: number } | null = null;
-  /** LAB ONLY, page URL flag bytelog=1: stream bytes as they are read, in 50 ms bins, whole objects or not. */
-  private labBytes: Map<number, number> | null | undefined;
-  private labInstallByteLog(): void {
-    if (this.labBytes !== undefined) return;
-    this.labBytes = null;
-    try {
-      if (new URLSearchParams((globalThis as { location?: { search?: string } }).location?.search ?? '').get('bytelog') !== '1') return;
-      const proto = (globalThis as unknown as { ReadableStreamDefaultReader: { prototype: { read: (this: unknown) => Promise<{ value?: unknown }> } } }).ReadableStreamDefaultReader.prototype;
-      const read = proto.read, bins = this.labBytes = new Map<number, number>();
-      proto.read = function (this: unknown) {
-        const result = read.call(this);
-        result.then(({ value }) => {
-          if (!ArrayBuffer.isView(value)) return;
-          const bin = Math.floor(Date.now() / 50);
-          bins.set(bin, (bins.get(bin) ?? 0) + value.byteLength);
-          for (const key of bins.keys()) { if (key >= bin - 200) break; bins.delete(key); }
-        }, () => {});
-        return result;
-      };
-      console.info('[LAB] byte log on');
-    } catch { /* no page */ }
-  }
-  /** The 2 s before a downshift choice and the 3 s after it. */
-  private labDumpBytes(site: string): void {
-    const bins = this.labBytes;
-    if (!bins || site !== 'decision') return;
-    const at = Date.now(), first = Math.floor(at / 50) - 40;
-    setTimeout(() => {
-      console.info(`[LAB] abr-bytes: ${JSON.stringify({ at, binMs: 50, first: first * 50, bytes: Array.from({ length: 100 }, (_, i) => bins.get(first + i) ?? 0) })}`);
-    }, 3_000);
+  private downshiftFit(): AbrDownshiftFitConfig | undefined {
+    const fit = this.config.abrDownshiftFit;
+    return fit === true ? DEFAULT_ABR_DOWNSHIFT_FIT : fit || undefined;
   }
 
-  private downshiftFit(): MoqtPlayerConfig['abrDownshiftFit'] {
-    this.labInstallByteLog();
-    if (this.config.abrDownshiftFit) return this.config.abrDownshiftFit;
-    if (this.labDownshiftFit === null) {
-      let on = false;
-      try { on = new URLSearchParams((globalThis as { location?: { search?: string } }).location?.search ?? '').get('dsfit') === '1'; } catch { /* no page */ }
-      this.labDownshiftFit = on;
-      console.info(`[LAB] abr-downshift-fit flag: ${on}`);
-    }
-    return this.labDownshiftFit ? MoqtPlayer.LAB_FIT : undefined;
-  }
-
-  /** LAB ONLY beyond the config option: on with the page URL flag swseek=1. */
-  private labSwitchSeek: boolean | null = null;
-  private switchHoleSeekEnabled(): boolean {
-    if (this.config.switchHoleSeek !== undefined) return this.config.switchHoleSeek;
-    if (this.labSwitchSeek === null) {
-      let on = false;
-      try { on = new URLSearchParams((globalThis as { location?: { search?: string } }).location?.search ?? '').get('swseek') === '1'; } catch { /* no page */ }
-      this.labSwitchSeek = on;
-      console.info(`[LAB] switch-hole-seek flag: ${on}`);
-    }
-    return this.labSwitchSeek;
-  }
-
-  private chooseFittingRung(next: CatalogTrack, fit: MoqtPlayerConfig['abrDownshiftFit'], controller: QualityController | null, starved: boolean): CatalogTrack {
+  private chooseFittingRung(next: CatalogTrack, fit: AbrDownshiftFitConfig | undefined, controller: QualityController | null, starved: boolean): CatalogTrack {
     if (!fit || !controller) return next;
     const rateKbps = this.saturatedVideoRateKbps(fit, starved);
     const from = controller.alternatives.indexOf(next);
@@ -11936,7 +11873,7 @@ export class MoqtPlayer {
     return lower.find(track => track.bitrate! / 1000 <= rateKbps * fit.margin) ?? lower.at(-1)!;
   }
 
-  /** PROTOTYPE: move an automatic downshift that has received nothing to a lower rung once the link's rate shows its target will not fit. */
+  /** Move an automatic downshift that has received nothing to a lower rung once the link's rate shows its target will not fit. */
   private retargetPendingDownshift(): void {
     const sw = this.pendingVideoSwitch, controller = this.qualityController;
     if (!sw || !controller?.isAutoQuality || sw.abrAction !== 'downshift' || (sw.reason !== 'bandwidth' && sw.reason !== 'recovery')
@@ -19688,7 +19625,7 @@ export class MoqtPlayer {
           ? tracks : null;
         ms.setLiveStartupCushion?.(live ? this.liveBufferTargetUs(live) : null);
         ms.setLiveHoleWait?.(live !== null && this.config.subscriptionFilter === undefined);
-        ms.setSwitchHoleSeek?.(live !== null && this.switchHoleSeekEnabled());
+        ms.setSwitchHoleSeek?.(live !== null && this.config.switchHoleSeek === true);
         const observation = this.observeCmafAppend(ms, inputs);
         if (this._destroyed || this.mediaSource !== ms || !isCurrent()) { observation?.discard('decoder reset'); return; }
         if (resetOffsets && !timestampOffsetSet[mediaType]) {

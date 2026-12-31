@@ -20,6 +20,7 @@
  * @module
  */
 
+import { DEFAULT_ABR_DOWNSHIFT_FIT } from './config.js';
 import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
 import { CmafAssembler } from '../../browser/src/cmaf-assembler.js';
 import { MoqtPlayer } from './player.js';
@@ -1475,10 +1476,18 @@ describe('downshift to a fitting rung', () => {
   afterAll(() => { LADDER = previous; });
   const FIT = { margin: 0.9, windowMs: 800, excessMs: 300, retarget: true };
   const cutUs = 16_550_000;
-  const run = (packaging: 'cmaf' | 'loc', bps: number, fit: object, afterUs = SECONDS(21)) => runScenario({ packaging, capacityBps: 20_000_000,
+  const run = (packaging: 'cmaf' | 'loc', bps: number, fit: object | boolean, afterUs = SECONDS(21)) => runScenario({ packaging, capacityBps: 20_000_000,
     durationUs: cutUs + afterUs, startLevel: 0, playhead: { startBufferUs: 550_000, audioCarryUs: 2_700_000 }, allowLiveRestart: true,
     sendAheadUs: 100_000, capacityDrop: { atUs: cutUs, bps }, playerConfig: { abrUpshiftProbe: true, abrDownshiftFit: fit } as any });
   const asked = (r: Awaited<ReturnType<typeof run>>) => r.subscribes.filter(q => q.atUs > cutUs);
+
+  it.each(['cmaf', 'loc'] as const)('%s: `true` uses the default settings, and `false` moves one rung', async packaging => {
+    const [on, explicit, off] = await Promise.all([true, DEFAULT_ABR_DOWNSHIFT_FIT, false].map(fit => run(packaging, 870_000, fit, SECONDS(10))));
+    expect(asked(on!)[0]?.trackName).toBe('p360');
+    const choices = (r: typeof on) => asked(r!).map(q => [q.atUs, q.trackName]);
+    expect(choices(on)).toEqual(choices(explicit));
+    expect(asked(off!)[0]?.trackName).toBe('p480');
+  });
 
   it('judges by the received rate when the buffer empties before the lateness shows', async () => {
     const [without, starved] = [await run('cmaf', 870_000, FIT, SECONDS(6)), await run('cmaf', 870_000, { ...FIT, starved: true }, SECONDS(6))];

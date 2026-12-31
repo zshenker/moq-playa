@@ -74,6 +74,17 @@ export interface PlayerOptions {
    * ABR can step up on live streams. Default: false.
    */
   readonly abrUpshiftProbe?: boolean;
+  /**
+   * Experimental: on a saturated link, step down straight to a rung that fits
+   * instead of one rung at a time. `true` uses the default settings. Works best
+   * with `abrUpshiftProbe`. Default: false.
+   */
+  readonly abrDownshiftFit?: MoqtPlayerConfig['abrDownshiftFit'];
+  /**
+   * Experimental: in live MSE playback, seek across the hole a quality switch
+   * leaves as soon as the new rendition can play. Default: false.
+   */
+  readonly switchHoleSeek?: boolean;
   /** Cap quality to a maximum resolution. */
   readonly maxResolution?: { readonly width: number; readonly height: number };
 
