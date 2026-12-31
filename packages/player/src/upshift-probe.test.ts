@@ -74,7 +74,7 @@ function harness() {
   const verdicts: ProbeVerdict[] = [];
   let arrive!: (bytes: number) => void, end!: (ok: boolean, reason?: string, retryable?: boolean) => void;
   let cancels = 0;
-  const start = (requiredKbps = 3_000, extra: { currentKbps?: number; pathRttUs?: number } = {}) => probe.start({
+  const start = (requiredKbps = 3_000, extra: { currentKbps?: number; pathRttUs?: number; minFirstByteUs?: number } = {}) => probe.start({
     request: { trackName: 'v', startGroup: 1n, startObject: 1n, endGroup: 1n, endObject: 20n }, requiredKbps, ...extra,
     // Like the transport, cancellation reports the local discard synchronously.
     issue: (_r, a, e) => { arrive = a; end = e; return { cancel: () => { cancels++; e(false, 'stream ended: local-discard'); } }; },
@@ -265,6 +265,58 @@ describe('UpshiftProbe', () => {
       result: { kind: 'inconclusive', reason: 'previous group unavailable' } });
     h.advance(DEFAULT_UPSHIFT_PROBE_OPTIONS.smallRetryUs);
     expect(h.probe.due()).toBe(true);
+  });
+
+  /**
+   * A sender whose window doubles each round trip on an otherwise fast link:
+   * `windows` of 5 kB objects, 1 ms apart, one window per round trip.
+   */
+  const ramp = (h: ReturnType<typeof harness>, rttMs: number, windows: readonly number[], end = true) => {
+    h.advance(rttMs * 1000);
+    for (const objects of windows) {
+      for (let i = 0; i < objects && h.probe.probing; i++) { h.arrive(5_000); h.advance(1_000); }
+      for (let ms = objects; ms < rttMs && h.probe.probing && objects !== windows.at(-1); ms++) { h.advance(1_000); h.probe.observeLive(0); }
+    }
+    if (end && h.probe.probing) h.end(true);
+  };
+
+  it.each([['reported', 159_000], ['unreported', undefined]] as const)(
+    'on a long path sees past the first window before refusing (round trip %s)', (_name, pathRttUs) => {
+      const h = harness();
+      h.start(1_500, pathRttUs === undefined ? {} : { pathRttUs });
+      // 1.95 Mb/s needed. The first window alone is 20 kB: about 1 Mb/s over its round trip.
+      ramp(h, 159, [4, 8, 16]);
+      expect(h.verdicts).toHaveLength(1);
+      expect(h.verdicts[0]).toMatchObject({ upshift: true });
+    });
+
+  it('on a long path retries larger when the burst ends while the sender is still speeding up', () => {
+    const h = harness();
+    h.start(6_000, { pathRttUs: 159_000 });
+    ramp(h, 159, [4, 8]);
+    expect(h.verdicts[0]).toMatchObject({ upshift: false, retryLarger: true, nextProbeInUs: DEFAULT_UPSHIFT_PROBE_OPTIONS.smallRetryUs });
+  });
+
+  it('on a long path a steady rate below the target is evidence: it backs off', () => {
+    const cut = harness(), ended = harness();
+    for (const h of [cut, ended]) { h.start(3_000, { pathRttUs: 159_000 }); h.advance(159_000); }
+    // 2 Mb/s, evenly.
+    for (let i = 0; i < 40 && cut.probe.probing; i++) { cut.arrive(5_000); cut.advance(20_000); }
+    for (let i = 0; i < 10; i++) { ended.arrive(5_000); ended.advance(20_000); }
+    ended.end(true);
+    for (const h of [cut, ended]) {
+      expect(h.verdicts[0]).toMatchObject({ upshift: false, retryLarger: false, nextProbeInUs: DEFAULT_UPSHIFT_PROBE_OPTIONS.initialBackoffUs });
+      expect(h.verdicts[0]!.estimateKbps).toBeLessThan(2_300);
+    }
+  });
+
+  it('takes the shortest first-object wait as the round trip when none is reported', () => {
+    const h = harness();
+    // Queueing holds this probe's first object for 400 ms; an earlier one took 30 ms.
+    h.start(3_000, { minFirstByteUs: 30_000 });
+    h.advance(400_000);
+    for (let i = 0; i < 11; i++) { h.arrive(2_000); h.advance(10_000); }
+    expect(h.verdicts[0]).toMatchObject({ upshift: false, retryLarger: false, result: { durationUs: 100_000 } });
   });
 
   it('abort leaves no verdict and ignores late arrivals', () => {

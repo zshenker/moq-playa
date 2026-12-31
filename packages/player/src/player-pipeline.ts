@@ -139,7 +139,8 @@ export interface PipelineEventContext {
 
 /** Callbacks for handleRecoveryAction. */
 export interface RecoveryCallbacks {
-  onQualityReduced: (newTrack: CatalogTrack) => void;
+  /** Returns whether a switch to `newTrack` (or lower) was requested. */
+  onQualityReduced: (newTrack: CatalogTrack) => boolean;
   onResubscribe: (mediaType: 'video' | 'audio', startGroup?: bigint) => void;
   onTerminate: (reason: string) => void;
 }
@@ -570,9 +571,10 @@ export function handleRecoveryAction(
       if (qualityController) {
         const newTrack = qualityController.peekLowerVideoQuality();
         if (newTrack) {
-          callbacks.onQualityReduced(newTrack);
-          log.warn('Quality reduced to %s (%dkbps)',
-            newTrack.name, (newTrack.bitrate ?? 0) / 1000);
+          if (callbacks.onQualityReduced(newTrack)) {
+            log.warn('Quality reduced to %s (%dkbps)',
+              newTrack.name, (newTrack.bitrate ?? 0) / 1000);
+          }
         } else {
           log.warn('Quality reduction requested but already at lowest');
         }

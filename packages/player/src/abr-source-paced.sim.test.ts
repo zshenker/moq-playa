@@ -1217,19 +1217,23 @@ describe('ABR under source-paced live delivery', () => {
     // downshift can come later than without the probe, but within the wait's
     // limit (one round trip plus five seconds), and with no more stalls.
     it('a real drop just after a held probe still downshifts within the wait', async () => {
-      const scenario = { packaging: 'loc', capacityBps: 2_100_000, durationUs: SECONDS(60), sendAheadUs: 600_000,
-        connectionMinRttMs: 650, capacityDrop: { atUs: SECONDS(36), bps: 900_000 } } as const;
+      const steady = { packaging: 'loc', capacityBps: 2_100_000, durationUs: SECONDS(60), sendAheadUs: 600_000,
+        connectionMinRttMs: 650 } as const;
+      // The drop follows a held probe by 0.4 s, wherever the schedule puts that probe.
+      const held = (await runScenario(steady)).probes.find(p => p.atUs > SECONDS(30))!;
+      expect(held.upshift).toBe(false);
+      const dropUs = held.atUs + 400_000;
+      const scenario = { ...steady, durationUs: dropUs + SECONDS(24), capacityDrop: { atUs: dropUs, bps: 900_000 } } as const;
       const probed = await runScenario(scenario);
       const unprobed = await runScenario({ ...scenario, playerConfig: { abrUpshiftProbe: false } });
       const heldAt = probed.probes.find(p => p.atUs > SECONDS(30))?.atUs;
-      expect(heldAt).toBeGreaterThan(SECONDS(35));
-      expect(heldAt).toBeLessThan(SECONDS(36));
+      expect(heldAt).toBe(held.atUs);
       expect(downs(unprobed).length).toBeGreaterThan(0);
-      const firstDown = downs(probed).find(sw => sw.atUs > SECONDS(36));
+      const firstDown = downs(probed).find(sw => sw.atUs > dropUs);
       expect(firstDown).toBeDefined();
       // Decided by the end of the wait; the switch itself then takes ~2.5 s here.
       expect(firstDown!.atUs).toBeLessThan(heldAt! + 650_000 + SECONDS(5) + SECONDS(3));
-      const after = (run: typeof probed) => run.stallsAtUs.filter(at => at > SECONDS(36)).length;
+      const after = (run: typeof probed) => run.stallsAtUs.filter(at => at > dropUs).length;
       expect(after(probed)).toBeLessThanOrEqual(after(unprobed));
     });
 
@@ -1493,6 +1497,19 @@ describe('downshift to a fitting rung', () => {
     const [without, starved] = [await run('cmaf', 870_000, FIT, SECONDS(6)), await run('cmaf', 870_000, { ...FIT, starved: true }, SECONDS(6))];
     expect(asked(without)[0]?.trackName).toBe('p480');
     expect(asked(starved).map(q => q.trackName)).toEqual(['p360']);
+  });
+
+  it.each([600_000, 870_000, 1_000_000])('a recovery step does not raise a downshift under way (%s b/s)', async bps => {
+    let stalls = 0;
+    // The first stall after the cut asks for one rung below the playing one.
+    const forced = await runScenario({ packaging: 'loc', capacityBps: 20_000_000, durationUs: cutUs + SECONDS(12), startLevel: 0,
+      playhead: { startBufferUs: 550_000, audioCarryUs: 250_000 }, allowLiveRestart: true, sendAheadUs: 100_000, capacityDrop: { atUs: cutUs, bps },
+      playerConfig: { abrUpshiftProbe: true, abrDownshiftFit: true, createRecoveryController: () => ({
+        evaluate: (t: { type: string }) => t.type === 'stall' && ++stalls === 1 ? { type: 'reduce_quality', reason: 'test' } : { type: 'skip_forward' },
+      }) } as any });
+    expect(stalls).toBeGreaterThan(0);
+    expect(asked(forced).map(q => q.trackName)).toEqual(['p360']);
+    expect(forced.switches.filter(sw => sw.atUs > cutUs).map(sw => sw.to)).toEqual(['p360']);
   });
 
   it('goes to the lowest rung when the link all but stops', async () => {

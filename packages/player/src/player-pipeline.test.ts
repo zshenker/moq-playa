@@ -495,7 +495,7 @@ describe('handlePipelineEvent', () => {
 describe('handleRecoveryAction', () => {
   it('peeks lower quality via QualityController (non-mutating)', () => {
     const qc = { peekLowerVideoQuality: vi.fn(() => ({ name: 'low', codec: 'avc1', bitrate: 500_000 })) };
-    const callbacks = { onQualityReduced: vi.fn(), onResubscribe: vi.fn(), onTerminate: vi.fn() };
+    const callbacks = { onQualityReduced: vi.fn(() => true), onResubscribe: vi.fn(), onTerminate: vi.fn() };
     const action: RecoveryAction = { type: 'reduce_quality', reason: 'repeated gaps' };
     handleRecoveryAction(action, 'video', qc as unknown as QualityController, mockLog, callbacks);
     expect(qc.peekLowerVideoQuality).toHaveBeenCalled();
@@ -503,14 +503,14 @@ describe('handleRecoveryAction', () => {
   });
 
   it('calls onResubscribe for recovery resubscribe action', () => {
-    const callbacks = { onQualityReduced: vi.fn(), onResubscribe: vi.fn(), onTerminate: vi.fn() };
+    const callbacks = { onQualityReduced: vi.fn(() => true), onResubscribe: vi.fn(), onTerminate: vi.fn() };
     const action: RecoveryAction = { type: 'resubscribe' };
     handleRecoveryAction(action, 'video', null, mockLog, callbacks);
     expect(callbacks.onResubscribe).toHaveBeenCalledWith('video', undefined);
   });
 
   it('calls onTerminate for fatal recovery', () => {
-    const callbacks = { onQualityReduced: vi.fn(), onResubscribe: vi.fn(), onTerminate: vi.fn() };
+    const callbacks = { onQualityReduced: vi.fn(() => true), onResubscribe: vi.fn(), onTerminate: vi.fn() };
     const action: RecoveryAction = { type: 'terminate', reason: 'too many errors' };
     handleRecoveryAction(action, 'video', null, mockLog, callbacks);
     expect(callbacks.onTerminate).toHaveBeenCalledWith('too many errors');

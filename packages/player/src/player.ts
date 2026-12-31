@@ -11642,7 +11642,9 @@ export class MoqtPlayer {
    * value read; without one it keeps its fixed first-byte wait and its
    * uncorrected lower bound.
    */
-  private readonly probePathRtt = new WeakMap<MoqtConnection, { rttUs?: number; readAtUs: number; reading: boolean }>();
+  private readonly probePathRtt = new WeakMap<MoqtConnection, { rttUs?: number; readAtUs: number; reading: boolean;
+    /** The shortest wait for a probe's first object: stands in for an unreported round trip. */
+    minFirstByteUs?: number }>();
   /** How often the path round-trip time is re-read for probing. */
   private static readonly PROBE_RTT_REFRESH_US = 10_000_000;
   /**
@@ -11721,6 +11723,12 @@ export class MoqtPlayer {
         entry.rttUs = entry.rttUs === undefined ? rttUs : Math.min(entry.rttUs, rttUs);
       }
     }, () => { /* Statistics are optional. */ }).finally(() => { entry.reading = false; });
+  }
+
+  private noteProbeFirstByte(connection: MoqtConnection, waitUs: number): void {
+    const entry = this.probePathRtt.get(connection) ?? { readAtUs: -Infinity, reading: false };
+    this.probePathRtt.set(connection, entry);
+    if (Number.isFinite(waitUs) && waitUs > 0) entry.minFirstByteUs = Math.min(entry.minFirstByteUs ?? Infinity, waitUs);
   }
 
   private isLocDeliveryHealthy(): boolean {
@@ -11871,6 +11879,20 @@ export class MoqtPlayer {
     const lower = controller.alternatives.slice(from);
     if (lower.some(track => !(typeof track.bitrate === 'number' && track.bitrate > 0))) return next;
     return lower.find(track => track.bitrate! / 1000 <= rateKbps * fit.margin) ?? lower.at(-1)!;
+  }
+
+  /**
+   * Whether an automatic downshift already under way goes lower than `next`.
+   * Recovery steps one rung down from the playing rendition, so without this
+   * it would replace a downshift past that rung with one the link may not carry.
+   */
+  private keepsLowerDownshift(next: CatalogTrack): boolean {
+    const sw = this.pendingVideoSwitch, rungs = this.qualityController?.alternatives;
+    if (!sw || !rungs || sw.abrAction !== 'downshift' || sw.phase === 'restoring' || sw.phase === 'retired') return false;
+    const at = rungs.indexOf(next), pendingAt = rungs.findIndex(track => this.initKey(track) === this.initKey(sw.targetTrack));
+    if (at < 0 || pendingAt <= at) return false;
+    this.log.info('Recovery keeps the downshift to %s under way; %s is higher', sw.targetTrack.name, next.name);
+    return true;
   }
 
   /** Move an automatic downshift that has received nothing to a lower rung once the link's rate shows its target will not fit. */
@@ -12179,7 +12201,7 @@ export class MoqtPlayer {
     const playingVideoKbps = (current.bitrate ?? 0) / 1000;
     const playingKbps = Number.isFinite(playingVideoKbps) && playingVideoKbps > 0
       ? playingVideoKbps + (requiredKbps - nextKbps) : undefined;
-    const pathRttUs = this.probePathRtt.get(connection)?.rttUs;
+    const path = this.probePathRtt.get(connection), pathRttUs = path?.rttUs, probeSentUs = this.clock.now();
     // From each group's second object: the keyframe is the largest object, and
     // a scheduler that cannot pre-empt an object in progress would hold live
     // media behind it. The current group goes up to the newest object seen;
@@ -12216,6 +12238,7 @@ export class MoqtPlayer {
       requiredKbps,
       ...(playingKbps !== undefined ? { currentKbps: playingKbps } : {}),
       ...(pathRttUs !== undefined ? { pathRttUs } : {}),
+      ...(path?.minFirstByteUs !== undefined ? { minFirstByteUs: path.minFirstByteUs } : {}),
       issue: (request, arrive, end) => {
         let requestId: bigint | null = null, cancelled = false, objects = 0;
         // A refused or empty previous group says nothing about the link: fall
@@ -12231,7 +12254,11 @@ export class MoqtPlayer {
           groupOrder: 'ascending', subscriberPriority: varint(MoqtPlayer.PROBE_PRIORITY),
           onRequestId: (id: bigint) => { requestId = BigInt(id); },
           receiver: {
-            onObject: (object: MoqtObject) => { if (object.kind === 'data') { objects++; arrive(object.payload.byteLength); } },
+            onObject: (object: MoqtObject) => {
+              if (object.kind !== 'data') return;
+              if (objects++ === 0) this.noteProbeFirstByte(connection, this.clock.now() - probeSentUs);
+              arrive(object.payload.byteLength);
+            },
             onClosed: (terminal: string) => {
               if (unavailable(`stream ended: ${terminal} with no objects`)) return;
               end(terminal === 'fin', `stream ended: ${terminal}`);
@@ -15103,12 +15130,13 @@ export class MoqtPlayer {
           });
           doRecoveryAction(action, 'video', this.qualityController, this.log, {
             onQualityReduced: (newTrack) => {
-              if (!this.mediaRecoveryOwnsConnection(this.connection)) return;
+              if (!this.mediaRecoveryOwnsConnection(this.connection) || this.keepsLowerDownshift(newTrack)) return false;
               // No stats here — deferred to completePendingVideoSwitch.
               newTrack = this.fitDownshift(newTrack);
               this.selectVideoTrack({ name: newTrack.name, namespace: trackNamespaceFields(newTrack, this.config.namespace) }, 'recovery', 'downshift').catch((err) => {
                 this.log.warn('Quality switch to "%s" failed: %s', newTrack.name, err);
               });
+              return true;
             },
             onResubscribe: (mt, sg) => this.requestFreshSubscriptionStart(mt, sg),
             onTerminate: (_reason) => {
@@ -16610,11 +16638,12 @@ export class MoqtPlayer {
           this._stats.recordRecoveryAction();
           doRecoveryAction(result, mediaType, this.qualityController, this.log, {
             onQualityReduced: (newTrack) => {
-              if (!this.mediaRecoveryOwnsConnection(this.connection)) return;
+              if (!this.mediaRecoveryOwnsConnection(this.connection) || this.keepsLowerDownshift(newTrack)) return false;
               newTrack = this.fitDownshift(newTrack);
               this.selectVideoTrack({ name: newTrack.name, namespace: trackNamespaceFields(newTrack, this.config.namespace) }, 'recovery', 'downshift').catch((err) => {
                 this.log.warn('Quality switch to "%s" failed: %s', newTrack.name, err);
               });
+              return true;
             },
             onResubscribe: (recoveryMediaType, startGroup) => {
               // A pipeline gap skip has already moved to a group it holds, so

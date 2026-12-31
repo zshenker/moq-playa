@@ -47,6 +47,10 @@ export class ProbeMeter {
   private lastUs = 0;
   private bytes = 0;
   private objects = 0;
+  /** The longest wait between two probe objects. */
+  private longestGapUs = 0;
+  /** Everything counted in `bytes`, in arrival order. */
+  private readonly arrivals: { atUs: number; bytes: number }[] = [];
 
   /**
    * @param sentUs When the FETCH was sent, if known: anchors the lower bound.
@@ -57,15 +61,66 @@ export class ProbeMeter {
 
   observeProbe(bytes: number, atUs: number): void {
     this.objects++;
+    if (this.firstUs !== null) this.longestGapUs = Math.max(this.longestGapUs, atUs - this.lastUs);
     if (this.firstUs === null) { this.firstUs = atUs; this.lastUs = atUs; this.firstBytes = bytes; return; }
     this.lastUs = Math.max(this.lastUs, atUs);
     this.bytes += bytes;
+    this.arrivals.push({ atUs, bytes });
   }
 
   /** Live media bytes; ignored before the first probe object. */
   observeLive(bytes: number, atUs: number): void {
     if (this.firstUs === null || atUs < this.firstUs) return;
     this.bytes += bytes;
+    this.arrivals.push({ atUs, bytes });
+  }
+
+  /** From sending the FETCH to its first object: at least one round trip. */
+  get firstByteDelayUs(): number | null {
+    return this.firstUs === null || this.sentUs === undefined ? null : this.firstUs - this.sentUs;
+  }
+
+  /** When the last probe object arrived. */
+  get lastProbeUs(): number { return this.lastUs; }
+
+  private bytesIn(fromUs: number, toUs: number): number {
+    let total = 0;
+    for (const a of this.arrivals) if (a.atUs > fromUs && a.atUs <= toUs) total += a.bytes;
+    return total;
+  }
+
+  /**
+   * The rate over the last `windowUs`, once the burst has run that long. A
+   * sender opens its window over the first round trips, so on a long path the
+   * average since the first object understates what it has reached by the end.
+   * The path cannot deliver faster than its capacity over any such window, so
+   * the later one is evidence as good as the whole. The window's first arrival
+   * is left out: part of it may have crossed before the window opened.
+   */
+  recent(minBytes: number, windowUs: number, endUs: number, early: boolean): ProbeResult | null {
+    if (this.firstUs === null || this.objects < 2 || endUs - this.firstUs < windowUs) return null;
+    const first = this.arrivals.find(a => a.atUs > endUs - windowUs);
+    const bytes = this.bytesIn(endUs - windowUs, endUs) - (first?.bytes ?? 0);
+    return bytes < minBytes ? null
+      : { kind: 'measured', linkKbps: (bytes * 8) / windowUs * 1000, bytes, durationUs: windowUs, early, lowerBound: false };
+  }
+
+  /**
+   * Whether the burst paused as a sender waiting for acknowledgements does: a
+   * gap of a good part of a round trip, far longer than its usual spacing. A
+   * burst held back by the link itself arrives evenly.
+   */
+  paused(roundUs: number): boolean {
+    if (this.firstUs === null || this.objects < 3) return false;
+    const usualUs = (this.lastUs - this.firstUs) / (this.objects - 1);
+    return this.longestGapUs >= roundUs / 4 && this.longestGapUs >= 3 * usualUs;
+  }
+
+  /** Whether the last round trip delivered clearly more than the one before it, once there are two. */
+  speedingUp(roundUs: number, growth: number, endUs: number): boolean {
+    if (this.firstUs === null || endUs - this.firstUs < 2 * roundUs) return false;
+    const last = this.bytesIn(endUs - roundUs, endUs), before = this.bytesIn(endUs - 2 * roundUs, endUs - roundUs);
+    return last > 0 && last >= before * growth;
   }
 
   /** Time since the first probe object, or null before it. */
@@ -135,14 +190,27 @@ export interface UpshiftProbeOptions {
    * Decide before the burst ends: with enough capacity shown once this long
    * has passed, and either way at `decideByUs`. The rest is cancelled, which
    * bounds how long a relay that ignores the probe's low priority can hold
-   * live media behind it.
+   * live media behind it. On a path whose round trip is long against
+   * `decideByUs`, a refusal waits for `decideByRtts` round trips instead: the
+   * first one shows only the sender's opening window. While each round trip
+   * still delivers `rampGrowth` times the one before, it waits up to
+   * `rampRtts`.
    */
   readonly earlyUpshiftUs: number;
   readonly decideByUs: number;
+  readonly decideByRtts: number;
+  readonly rampRtts: number;
+  readonly rampGrowth: number;
+  /**
+   * Without a known round-trip time, the shortest wait for a first object
+   * stands in for it, up to this: that wait also holds any queueing.
+   */
+  readonly maxAssumedRttUs: number;
   /**
    * A burst that ended on its own with too little data to time (a lower bound
    * below the target, or too few bytes) says nothing about the link, only
-   * that the request was small. Probe again after this long, with a larger
+   * that the request was small. Nor does one refused while the sender was
+   * still speeding up, or a burst on a long path that ended while it was. Probe again after this long, with a larger
    * request, instead of backing off.
    */
   readonly smallRetryUs: number;
@@ -164,6 +232,12 @@ export const DEFAULT_UPSHIFT_PROBE_OPTIONS: UpshiftProbeOptions = {
   minDurationUs: 40_000,
   earlyUpshiftUs: 100_000,
   decideByUs: 100_000,
+  // Half a round trip past the third round's arrival, so each round falls
+  // whole into one of the windows compared.
+  decideByRtts: 2.5,
+  rampRtts: 4.5,
+  rampGrowth: 1.25,
+  maxAssumedRttUs: 500_000,
   smallRetryUs: 3_000_000,
   maxSmallRetries: 2,
 };
@@ -202,6 +276,7 @@ export type ProbeVerdict =
 export class UpshiftProbe {
   private inFlight: { id: number; meter: ProbeMeter; startedUs: number; handle: ProbeHandle | null;
     requiredKbps: number; currentKbps: number | undefined; firstByteUs: number;
+    pathRttUs: number | undefined; minFirstByteUs: number | undefined;
     onVerdict: (v: ProbeVerdict) => void } | null = null;
   private nextProbeUs = 0;
   private backoffUs: number;
@@ -250,6 +325,8 @@ export class UpshiftProbe {
     currentKbps?: number;
     /** The connection's minimum round-trip time, if known. */
     pathRttUs?: number;
+    /** The shortest first-object wait of earlier probes on this connection, if any. */
+    minFirstByteUs?: number;
     issue: (request: ProbeRequest, arrive: (bytes: number) => void, end: (ok: boolean, reason?: string, retryable?: boolean) => void) => ProbeHandle;
     onVerdict: (verdict: ProbeVerdict) => void;
   }): void {
@@ -260,7 +337,8 @@ export class UpshiftProbe {
     const firstByteUs = rtt === undefined ? this.options.firstByteUs
       : Math.min(this.options.timeoutUs, Math.max(this.options.firstByteUs, rtt * this.options.firstByteRtts));
     const state = { id, meter: new ProbeMeter(startedUs, rtt), startedUs, handle: null as ProbeHandle | null,
-      requiredKbps: params.requiredKbps, currentKbps: params.currentKbps, firstByteUs, onVerdict: params.onVerdict };
+      requiredKbps: params.requiredKbps, currentKbps: params.currentKbps, firstByteUs,
+      pathRttUs: rtt, minFirstByteUs: params.minFirstByteUs, onVerdict: params.onVerdict };
     this.inFlight = state;
     const current = () => this.inFlight?.id === id;
     try {
@@ -271,7 +349,7 @@ export class UpshiftProbe {
           if (!ok && retryable) { this.finish({ kind: 'inconclusive', reason: reason ?? 'range unavailable' }, true); return; }
           // A burst that finished on its own was limited by what was requested,
           // not by the link: if it was too small to judge, ask for more.
-          this.finish(ok ? state.meter.result(this.options.minBytes, this.options.minDurationUs)
+          this.finish(ok ? this.measure(state, state.meter.lastProbeUs, false)
             : { kind: 'failed', reason: reason ?? 'stream did not finish' }, ok);
         });
     } catch (error) {
@@ -288,18 +366,54 @@ export class UpshiftProbe {
     this.decideEarly();
   }
 
+  /** The round trip the running probe's burst is paced by: the path's own, or the best estimate of it. */
+  private roundUs(state: NonNullable<UpshiftProbe['inFlight']>): number {
+    if (state.pathRttUs !== undefined) return state.pathRttUs;
+    return Math.min(state.meter.firstByteDelayUs ?? Infinity, state.minFirstByteUs ?? Infinity, this.options.maxAssumedRttUs);
+  }
+
+  /** Whether the first `decideByUs` is too short to see past the sender's opening window. */
+  private longPath(state: NonNullable<UpshiftProbe['inFlight']>): boolean {
+    return this.roundUs(state) * this.options.decideByRtts > this.options.decideByUs;
+  }
+
+  /** The burst up to `endUs`: its average, or on a long path its latest round trip where that shows more. */
+  private measure(state: NonNullable<UpshiftProbe['inFlight']>, endUs: number, early: boolean): ProbeResult {
+    const { minBytes, minDurationUs, decideByUs } = this.options;
+    const whole = state.meter.result(minBytes, minDurationUs, early, endUs);
+    if (!this.longPath(state)) return whole;
+    const recent = state.meter.recent(minBytes, Math.max(this.roundUs(state), decideByUs), endUs, early);
+    if (recent?.kind !== 'measured') return whole;
+    return whole.kind === 'measured' && whole.linkKbps >= recent.linkKbps ? whole : recent;
+  }
+
   private decideEarly(): void {
     const state = this.inFlight;
     if (!state) return;
+    const { earlyUpshiftUs, decideByUs, decideByRtts, rampRtts, rampGrowth, headroom } = this.options;
     const now = this.clock.now(), elapsed = state.meter.elapsedUs(now);
-    if (elapsed === null || elapsed < this.options.earlyUpshiftUs) return;
-    const result = state.meter.result(this.options.minBytes, this.options.minDurationUs, true, now);
-    const enough = result.kind === 'measured' && result.linkKbps >= state.requiredKbps * this.options.headroom;
-    if (!enough && elapsed < this.options.decideByUs) return;
+    if (elapsed === null || elapsed < earlyUpshiftUs) return;
+    const result = this.measure(state, now, true);
+    const enough = result.kind === 'measured' && result.linkKbps >= state.requiredKbps * headroom;
+    let speedingUp = false;
+    if (!enough) {
+      const roundUs = this.roundUs(state);
+      if (elapsed < Math.max(decideByUs, roundUs * decideByRtts)) return;
+      // On a short path the window has long opened by decideByUs.
+      speedingUp = this.longPath(state) && state.meter.speedingUp(roundUs, rampGrowth, now);
+      if (speedingUp && elapsed < roundUs * rampRtts) return;
+    }
     // Settle first: cancelling can report the stream's local discard
     // synchronously, which must not overwrite this verdict.
-    this.finish(result);
+    this.finish(result, false, speedingUp);
     state.handle?.cancel();
+  }
+
+  /** Whether a finished burst was over before a long path's sender could reach its rate. */
+  private endedOpening(state: NonNullable<UpshiftProbe['inFlight']>): boolean {
+    if (!this.longPath(state)) return false;
+    const roundUs = this.roundUs(state);
+    return state.meter.paused(roundUs) || state.meter.speedingUp(roundUs, this.options.rampGrowth, state.meter.lastProbeUs);
   }
 
   /** Abandon the running probe without a verdict (e.g. a switch started). */
@@ -322,15 +436,18 @@ export class UpshiftProbe {
     state.handle?.cancel();
   }
 
-  /** @param supplyLimited The burst ended because the request ran out, not because of a deadline. */
-  private finish(result: ProbeResult, supplyLimited = false): void {
+  /**
+   * @param supplyLimited The burst ended because the request ran out, not because of a deadline.
+   * @param speedingUp The sender had not reached its rate when the burst was cut.
+   */
+  private finish(result: ProbeResult, supplyLimited = false, speedingUp = false): void {
     const state = this.inFlight;
     if (!state) return;
     this.inFlight = null;
     const now = this.clock.now();
     const enough = result.kind === 'measured' && result.linkKbps >= state.requiredKbps * this.options.headroom;
-    const small = supplyLimited && !enough
-      && (result.kind === 'inconclusive' || (result.kind === 'measured' && result.lowerBound));
+    const small = !enough && (speedingUp || supplyLimited
+      && (result.kind === 'inconclusive' || (result.kind === 'measured' && (result.lowerBound || this.endedOpening(state)))));
     const retryLarger = small && this.smallStreak < this.options.maxSmallRetries;
     // One such reading can be a brief dip in a short window, so it says no more
     // about the link than any other failed probe.
