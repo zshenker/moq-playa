@@ -1254,7 +1254,9 @@ describe('LOC latency give-back after real simulated congestion', () => {
   // disabled control's standing latency.
   withoutProbing();
   it.each([14, 16, 18, 22] as const)('recovers on draft %i, with disabled and ample controls', async draft => {
-    const scenario = { draft, packaging: 'loc' as const, capacityBps: 700_000,
+    // Slow enough that the backlog passes the live-jump threshold before the
+    // downshift takes effect.
+    const scenario = { draft, packaging: 'loc' as const, capacityBps: 500_000,
       congestedUntilUs: SECONDS(30), durationUs: SECONDS(70) };
     const enabled = await runScenario(scenario);
     const disabled = await runScenario({ ...scenario, playerConfig: { liveJumpThresholdMs: 0 } });
@@ -1497,6 +1499,24 @@ describe('downshift to a fitting rung', () => {
     const [without, starved] = [await run('cmaf', 870_000, FIT, SECONDS(6)), await run('cmaf', 870_000, { ...FIT, starved: true }, SECONDS(6))];
     expect(asked(without)[0]?.trackName).toBe('p480');
     expect(asked(starved).map(q => q.trackName)).toEqual(['p360']);
+  });
+
+  // With a thin buffer the first stall comes before the lateness has built up.
+  const thin = (bps: number, fit: boolean) => runScenario({ packaging: 'loc', capacityBps: 20_000_000, durationUs: SECONDS(16.05) + SECONDS(12),
+    startLevel: 0, playhead: { startBufferUs: 100_000, audioCarryUs: 250_000 }, allowLiveRestart: true, sendAheadUs: 100_000,
+    capacityDrop: { atUs: SECONDS(16.05), bps }, playerConfig: { abrUpshiftProbe: true, abrDownshiftFit: fit } as any });
+
+  it.each([[1_000_000, false], [1_000_000, true], [1_800_000, false], [1_800_000, true]] as const)(
+    'loc: a stall does not hide the congestion behind it (%s b/s, fit %s)', async (bps, fit) => {
+      const first = (await thin(bps, fit)).subscribes.find(q => q.atUs > SECONDS(16.05));
+      expect(first).toBeDefined();
+      expect(first!.atUs - SECONDS(16.05)).toBeLessThan(SECONDS(3));
+    });
+
+  it('loc: the quiet spell after a stall recovery does not send a pending downshift lower', async () => {
+    // 1.8 Mb/s carries p480.
+    const requests = (await thin(1_800_000, true)).subscribes.filter(q => q.atUs > SECONDS(16.05));
+    expect(requests.map(q => q.trackName)).toEqual(['p480']);
   });
 
   it.each([600_000, 870_000, 1_000_000])('a recovery step does not raise a downshift under way (%s b/s)', async bps => {

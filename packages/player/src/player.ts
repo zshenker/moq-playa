@@ -993,6 +993,8 @@ export class MoqtPlayer {
     readonly arrivalOriginUs: number;
     readonly detector: DeliveryLagDetector;
     lastAttemptUs: number | null;
+    /** When a stall or gap recovery last restarted the media these readings describe. */
+    recoveredAtUs?: number;
   } | null = null;
   private evaluatingBandwidth = false;
   private bufferAbrController: BufferBasedController | null = null;
@@ -7543,6 +7545,24 @@ export class MoqtPlayer {
       ? this.videoTimingSource ?? null : this.audioTimingSource ?? null;
   }
 
+  /**
+   * Reset the media clock after a stall or gap, keeping the delivery-lag
+   * history. The subscription, its capture clock and the arrival clock all go
+   * on, so its readings still compare. Starting over would take the congested
+   * link's lateness as the new normal and hide the congestion that caused the
+   * stall, delaying the downshift or preventing it.
+   */
+  private resetMediaClockForRecovery(): void {
+    const lag = this.videoDeliveryLag;
+    const current = lag !== null && this.sameVideoMeasurementOwner(lag.owner, this.videoLagOwner());
+    this.resetMediaClock();
+    if (!lag || !current || this.videoDeliveryLag !== lag) return;
+    const owner = this.videoLagOwner();
+    // Only the input generation may differ.
+    if (!owner || !this.sameVideoMeasurementOwner({ ...lag.owner, generation: owner.generation, route: owner.route } as typeof owner, owner)) return;
+    this.videoDeliveryLag = { ...lag, owner, recoveredAtUs: this.clock.now() };
+  }
+
   private establishMappedClock(owner: object, sync: SyncController | null, role: 'video' | 'audio', referenceUs: bigint): void {
     if (this._destroyed || this.syncController !== sync || !sync || sync.hasReference || this.mappedClockOwner !== owner) return;
     const active = role === 'audio' ? this.audioTimingSource : this.videoTimingSource;
@@ -11900,6 +11920,10 @@ export class MoqtPlayer {
     const sw = this.pendingVideoSwitch, controller = this.qualityController;
     if (!sw || !controller?.isAutoQuality || sw.abrAction !== 'downshift' || (sw.reason !== 'bandwidth' && sw.reason !== 'recovery')
         || sw.stagedObjects !== 0 || this.switchInProgress || this.mediaSelection || this.seekIsPreparing()) return;
+    // A recovery asks for media from the next group, so for a while little
+    // arrives whatever the link carries: that is no reason to go lower.
+    const recoveredAtUs = this.videoDeliveryLag?.recoveredAtUs;
+    if (recoveredAtUs !== undefined && this.clock.now() - recoveredAtUs < MoqtPlayer.SWITCH_SETTLE_US) return;
     const target = this.fitDownshift(sw.targetTrack, 'retarget');
     if (this.initKey(target) === this.initKey(sw.targetTrack)) return;
     this.log.warn('Downshift target %s does not fit; moving to %s', sw.targetTrack.name, target.name);
@@ -15097,7 +15121,7 @@ export class MoqtPlayer {
         // after the REQUEST_UPDATE but before the relay switches.
         const minFreshGroup = (this.videoPipeline?.currentGroupId ?? -1n) + 1n;
         this.videoPipeline?.reset(minFreshGroup);
-        this.resetMediaClock();
+        this.resetMediaClockForRecovery();
 
         // Jump to live: when stalls persist (3+ consecutive without a
         // rendered frame), the player has fallen behind the live edge.
@@ -16628,7 +16652,7 @@ export class MoqtPlayer {
       emitEvent: (event) => this.emitter.emit(event.type as any, event as any),
       log: this.log,
       syncController: this.audioTimingMapped ? null : this.syncController,
-      resetSync: () => this.resetMediaClock(),
+      resetSync: () => this.resetMediaClockForRecovery(),
       syncResetThisTick: this.syncResetThisTick,
       setSyncResetThisTick: (v) => { this.syncResetThisTick = v; },
       recordDiagnostic: (kind) => this._stats.recordLocDiagnostic(kind),
