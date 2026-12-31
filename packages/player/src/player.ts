@@ -12324,7 +12324,7 @@ export class MoqtPlayer {
   private onUpshiftProbeVerdict(verdict: ProbeVerdict, target: CatalogTrack, live: () => boolean): void {
     const r = verdict.result;
     this.log.info('ABR probe: %s; estimate %s kbps → %s', r.kind === 'measured'
-      ? `${r.bytes} B over ${r.lowerBound ? '<' : ''}${(r.durationUs / 1000).toFixed(0)} ms${r.early ? ' (decided early)' : ''}` : `${r.kind}: ${r.reason}`,
+      ? `${r.bytes} B over ${r.lowerBound ? '<' : ''}${(r.durationUs / 1000).toFixed(0)} ms${r.early ? ' (decided early)' : ''}${verdict.arrival ? `, ${verdict.arrival}` : ''}` : `${r.kind}: ${r.reason}`,
       verdict.estimateKbps === null ? 'n/a' : Math.round(verdict.estimateKbps),
       verdict.upshift ? `upshift to ${target.name}` : verdict.retryLarger ? 'hold; too small to judge, retrying larger'
         : verdict.belowCurrent ? 'hold; below the current rate' : 'hold');

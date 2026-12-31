@@ -310,6 +310,33 @@ describe('UpshiftProbe', () => {
     }
   });
 
+  it('on a long path retries a near miss soon, twice, then backs off without having doubled', () => {
+    const { smallRetryUs, maxNearRetries, initialBackoffUs } = DEFAULT_UPSHIFT_PROBE_OPTIONS;
+    const h = harness();
+    // A flat 57 kB window per 160 ms round trip: 2.85 Mb/s, where 3.9 is asked for.
+    const flat = (requiredKbps: number) => {
+      h.start(requiredKbps, { pathRttUs: 160_000 });
+      h.advance(160_000);
+      for (let i = 0; i < 60 && h.probe.probing; i++) { h.arrive(5_700); h.advance(16_000); }
+      h.advance(h.verdicts.at(-1)!.upshift ? 0 : (h.verdicts.at(-1) as { nextProbeInUs: number }).nextProbeInUs);
+      return h.verdicts.at(-1);
+    };
+    for (let i = 0; i < maxNearRetries; i++) expect(flat(3_000)).toMatchObject({ upshift: false, retryLarger: false, nextProbeInUs: smallRetryUs });
+    expect(flat(3_000)).toMatchObject({ upshift: false, nextProbeInUs: initialBackoffUs });
+    // Well short of the bitrate itself: evidence of a slow link.
+    h.probe.resetBackoff();
+    expect(flat(4_000)).toMatchObject({ upshift: false, nextProbeInUs: initialBackoffUs });
+    expect(h.verdicts[0]!.arrival).toMatch(/^57000\/57000\/\d+ B per 160 ms, longest pause 16 ms$/);
+  });
+
+  it('on a short path a near miss backs off as before', () => {
+    const h = harness();
+    h.start(3_000, { pathRttUs: 20_000 });
+    h.advance(20_000);
+    for (let i = 0; i < 20 && h.probe.probing; i++) { h.arrive(3_600); h.advance(10_000); }
+    expect(h.verdicts[0]).toMatchObject({ upshift: false, nextProbeInUs: DEFAULT_UPSHIFT_PROBE_OPTIONS.initialBackoffUs });
+  });
+
   it('takes the shortest first-object wait as the round trip when none is reported', () => {
     const h = harness();
     // Queueing holds this probe's first object for 400 ms; an earlier one took 30 ms.

@@ -116,6 +116,14 @@ export class ProbeMeter {
     return this.longestGapUs >= roundUs / 4 && this.longestGapUs >= 3 * usualUs;
   }
 
+  /** Bytes per round trip since the first object, and the longest pause (diagnostics). */
+  rounds(roundUs: number): string {
+    if (this.firstUs === null || !(roundUs > 0)) return '';
+    const endUs = this.arrivals.at(-1)?.atUs ?? this.firstUs, sums: number[] = [];
+    for (let from = this.firstUs; from < endUs && sums.length < 16; from += roundUs) sums.push(this.bytesIn(from, from + roundUs));
+    return `${sums.join('/')} B per ${Math.round(roundUs / 1000)} ms, longest pause ${Math.round(this.longestGapUs / 1000)} ms`;
+  }
+
   /** Whether the last round trip delivered clearly more than the one before it, once there are two. */
   speedingUp(roundUs: number, growth: number, endUs: number): boolean {
     if (this.firstUs === null || endUs - this.firstUs < 2 * roundUs) return false;
@@ -216,6 +224,16 @@ export interface UpshiftProbeOptions {
   readonly smallRetryUs: number;
   /** Consecutive small bursts retried before backing off as usual. */
   readonly maxSmallRetries: number;
+  /**
+   * On a long path a sender that congestion has just slowed keeps a small
+   * window for a while: each round trip brings the same amount, whatever the
+   * link carries, which reads as a slow link. A refusal that still showed
+   * this much of the bitrate the step needs, before headroom, is therefore
+   * retried after `smallRetryUs`, up to `maxNearRetries` times in a row. A
+   * link that is really short usually reads lower and backs off as usual.
+   */
+  readonly nearShare: number;
+  readonly maxNearRetries: number;
 }
 
 export const DEFAULT_UPSHIFT_PROBE_OPTIONS: UpshiftProbeOptions = {
@@ -240,6 +258,8 @@ export const DEFAULT_UPSHIFT_PROBE_OPTIONS: UpshiftProbeOptions = {
   maxAssumedRttUs: 500_000,
   smallRetryUs: 3_000_000,
   maxSmallRetries: 2,
+  nearShare: 0.9,
+  maxNearRetries: 2,
 };
 
 /** What a probe asks the player to request: one exact range of one track. */
@@ -258,7 +278,7 @@ export interface ProbeHandle {
 }
 
 /** One verdict: step up to `targetTrack`, or stay. */
-export type ProbeVerdict =
+export type ProbeVerdict = { /** How the burst arrived, for the log. */ readonly arrival?: string } & (
   | { readonly upshift: true; readonly estimateKbps: number; readonly result: ProbeResult }
   | { readonly upshift: false; readonly estimateKbps: number | null; readonly result: ProbeResult;
     /** The burst was too small to judge; the next probe follows soon and should ask for more. */
@@ -266,7 +286,7 @@ export type ProbeVerdict =
     /** A full measurement below the rate already being played (for diagnostics; it backs off like any other). */
     readonly belowCurrent?: boolean;
     /** How long until the next probe may start. */
-    readonly nextProbeInUs: number };
+    readonly nextProbeInUs: number });
 
 /**
  * Probing schedule: at most one probe in flight, exponential backoff after a
@@ -282,6 +302,7 @@ export class UpshiftProbe {
   private backoffUs: number;
   private seq = 0;
   private smallStreak = 0;
+  private nearStreak = 0;
   /** Verdicts so far, newest last (diagnostics and tests). */
   readonly history: Array<ProbeVerdict & { atUs: number }> = [];
 
@@ -309,7 +330,7 @@ export class UpshiftProbe {
   restartAt(atUs: number): void { this.resetBackoff(); this.nextProbeUs = atUs; }
 
   /** A downshift or upshift starts the schedule over. */
-  resetBackoff(): void { this.backoffUs = this.options.initialBackoffUs; this.smallStreak = 0; }
+  resetBackoff(): void { this.backoffUs = this.options.initialBackoffUs; this.smallStreak = 0; this.nearStreak = 0; }
 
   /**
    * Start a probe. `issue` sends the request and returns a handle; it reports
@@ -456,12 +477,19 @@ export class UpshiftProbe {
     if (enough) {
       this.backoffUs = this.options.initialBackoffUs;
       this.smallStreak = 0;
+      this.nearStreak = 0;
     } else if (retryLarger) {
       // Not evidence about the link: neither back off nor double the backoff.
       this.smallStreak++;
       this.nextProbeUs = now + this.options.smallRetryUs;
+    } else if (this.longPath(state) && this.nearStreak < this.options.maxNearRetries
+        && result.kind === 'measured' && result.linkKbps >= state.requiredKbps * this.options.nearShare) {
+      this.nearStreak++;
+      this.smallStreak = 0;
+      this.nextProbeUs = now + this.options.smallRetryUs;
     } else {
       this.smallStreak = 0;
+      this.nearStreak = 0;
       this.nextProbeUs = now + this.backoffUs;
       this.backoffUs = Math.min(this.backoffUs * 2, this.options.maxBackoffUs);
     }
@@ -474,6 +502,8 @@ export class UpshiftProbe {
     } else {
       verdict = { upshift: false, estimateKbps: null, result, retryLarger, nextProbeInUs };
     }
+    const arrival = state.meter.rounds(this.roundUs(state));
+    if (arrival) verdict = { ...verdict, arrival };
     this.history.push({ ...verdict, atUs: now });
     if (this.history.length > 32) this.history.shift();
     state.onVerdict(verdict);
