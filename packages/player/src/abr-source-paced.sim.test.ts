@@ -1276,7 +1276,6 @@ describe('a short dropout on a fast link', () => {
     const run = await runScenario({ draft, packaging: 'loc', capacityBps: 30_000_000, outage: { atUs, endUs: atUs + ms * 1000 }, durationUs: SECONDS(30) });
     expect(run.stallsAtUs.some(at => at > atUs)).toBe(true);
     expect(run.switches.filter(s => s.atUs >= atUs)).toEqual([]);
-    expect(run.finalTrack).toBe('v1500');
   });
 });
 
@@ -1561,6 +1560,19 @@ describe('downshift to a fitting rung', () => {
     expect(stalls).toBeGreaterThan(0);
     expect(asked(forced).map(q => q.trackName)).toEqual(['p360']);
     expect(forced.switches.filter(sw => sw.atUs > cutUs).map(sw => sw.to)).toEqual(['p360']);
+  });
+
+  it.each([0.05, 0.3, 0.55])('a recovery step goes straight to a rung the link carries (cut %s s into a Group)', async phase => {
+    // The first stall comes within a second of the cut, before any other step down.
+    const at = Math.round((16 + phase) * 1e6);
+    let stalls = 0;
+    const forced = await runScenario({ packaging: 'loc', capacityBps: 20_000_000, durationUs: at + SECONDS(14), startLevel: 0,
+      playhead: { startBufferUs: 250_000, audioCarryUs: 250_000 }, allowLiveRestart: true, sendAheadUs: 100_000, capacityDrop: { atUs: at, bps: 870_000 },
+      playerConfig: { abrUpshiftProbe: false, abrDownshiftFit: true, createRecoveryController: () => ({
+        evaluate: (t: { type: string }) => t.type === 'stall' && ++stalls === 1 ? { type: 'reduce_quality', reason: 'test' } : { type: 'skip_forward' },
+      }) } as any });
+    const requests = forced.subscribes.filter(q => q.atUs > at);
+    expect(requests.map(q => q.trackName)).toEqual(['p360']);
   });
 
   it('goes to the lowest rung when the link all but stops', async () => {

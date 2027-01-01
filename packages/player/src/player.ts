@@ -1371,6 +1371,10 @@ export class MoqtPlayer {
    * stops at the end of its buffer with nothing after it; a switch hole's
    * stall can see as little as about 0.6 s of the new rung beyond it. */
   private static readonly STALL_DOWNSHIFT_VIDEO_SUPPLIED_US = 500_000;
+  /** Longer than the widest usual spacing of Objects, shorter than the stall that reports an outage. */
+  private static readonly STALL_ARRIVAL_RECENT_US = 200_000;
+  /** A LOC stall comes soon after the link slows, when a longer window still holds media from before. */
+  private static readonly STALL_RATE_WINDOW_MS = 400;
   private static readonly MAX_PENDING_PER_ALIAS = 256;
   private static readonly MAX_PENDING_ALIASES = 1024;
 
@@ -11878,12 +11882,22 @@ export class MoqtPlayer {
   }
 
   /** The rung a downshift to `next` should go to instead, from the rate a saturated link delivers. */
-  private fitDownshift(next: CatalogTrack, site: 'decision' | 'stall' | 'retarget' = 'decision', starved = false): CatalogTrack {
-    const chosen = this.chooseFittingRung(next, this.downshiftFit(), this.qualityController, starved);
+  private fitDownshift(next: CatalogTrack, site: 'decision' | 'stall' | 'retarget' = 'decision', starved = false, windowMs = Infinity): CatalogTrack {
+    const fit = this.downshiftFit();
+    const chosen = this.chooseFittingRung(next, fit && { ...fit, windowMs: Math.min(fit.windowMs, windowMs) }, this.qualityController, starved);
     // A retarget check that changes nothing keeps the earlier choice's mark.
     if (site !== 'retarget' || chosen !== next) this.fitSkippedRung = chosen !== next;
     if (chosen !== next) this.log.info('ABR downshift (%s): %s does not fit the received rate; choosing %s', site, next.name, chosen.name);
     return chosen;
+  }
+
+  /**
+   * Whether video Objects are still coming in. In an outage the bytes of the
+   * last window say nothing about the link's rate; on a slow link they do.
+   */
+  private videoStillArriving(): boolean {
+    const link = this.linkVideoBytes, last = link?.connection === this.connection ? link?.arrivals.at(-1) : undefined;
+    return last !== undefined && this.clock.now() - last.atUs <= MoqtPlayer.STALL_ARRIVAL_RECENT_US;
   }
 
   private downshiftFit(): AbrDownshiftFitConfig | undefined {
@@ -15156,7 +15170,8 @@ export class MoqtPlayer {
             onQualityReduced: (newTrack) => {
               if (!this.mediaRecoveryOwnsConnection(this.connection) || this.keepsLowerDownshift(newTrack)) return false;
               // No stats here — deferred to completePendingVideoSwitch.
-              newTrack = this.fitDownshift(newTrack);
+              // The flush above cleared the lateness the fit otherwise goes by.
+              newTrack = this.fitDownshift(newTrack, 'stall', this.videoStillArriving(), MoqtPlayer.STALL_RATE_WINDOW_MS);
               this.selectVideoTrack({ name: newTrack.name, namespace: trackNamespaceFields(newTrack, this.config.namespace) }, 'recovery', 'downshift').catch((err) => {
                 this.log.warn('Quality switch to "%s" failed: %s', newTrack.name, err);
               });
