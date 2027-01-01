@@ -20,6 +20,7 @@
  * @module
  */
 
+import type { PlaybackEvent, RecoveryController } from '@openmoq/playback';
 import { DEFAULT_ABR_DOWNSHIFT_FIT } from './config.js';
 import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
 import { CmafAssembler } from '../../browser/src/cmaf-assembler.js';
@@ -565,6 +566,8 @@ interface Scenario {
    * playhead moving on audio for `audioCarryUs`; then it stops.
    */
   readonly playhead?: { readonly startBufferUs: number; readonly audioCarryUs: number };
+  /** Times (µs) at which the audio pipeline skips late Groups, as it does when congestion delays audio too. */
+  readonly audioSkipsAtUs?: readonly number[];
   /**
    * From this time (µs) the source is gone: the relay ends the playing video
    * subscription with PUBLISH_DONE, sends nothing more, and refuses every
@@ -756,6 +759,13 @@ async function runScenario(s: Scenario): Promise<Run> {
   const internals = player as unknown as {
     readVideoReceivedRate(): number | null;
     subscribedTrack(mediaType: 'video'): { name: string } | undefined;
+    recoveryController: RecoveryController | null;
+    handlePipelineEvent(mediaType: 'audio', event: PlaybackEvent): void;
+  };
+  /** What the audio pipeline does on a skip: it asks the shared recovery policy and reports the answer. */
+  const skipAudio = () => {
+    const action = internals.recoveryController?.evaluate({ type: 'gap', groupId: 0n });
+    if (action) internals.handlePipelineEvent('audio', { type: 'recovery', action });
   };
 
   const probes: Array<{ atUs: number; result: string; estimateKbps: number | null; upshift: boolean;
@@ -823,6 +833,7 @@ async function runScenario(s: Scenario): Promise<Run> {
       relay.advanceTo(t, setClock);
       vi.advanceTimersByTime(TICK_US / 1000);
       if (s.playhead) stepPlayhead();
+      for (const at of s.audioSkipsAtUs ?? []) if (at > t - TICK_US && at <= t) skipAudio();
       player.tick();
       await flushMicrotasks();
       // Read the real shared timeline; the simulated renderer does not schedule frames.
@@ -1573,6 +1584,32 @@ describe('downshift to a fitting rung', () => {
       }) } as any });
     const requests = forced.subscribes.filter(q => q.atUs > at);
     expect(requests.map(q => q.trackName)).toEqual(['p360']);
+  });
+
+  describe('a recovery step set off by skipped audio Groups', () => {
+    // Five gaps make the default policy lower the video quality.
+    const skipping = (bps: number, lastSkipMs: number, quiet?: readonly [number, number]) => {
+      // With a quiet spell, no keyframe just before the cut: it would still be in the rate up to an early stall.
+      const at = SECONDS(quiet ? 16.3 : 16.05);
+      return runScenario({ packaging: 'loc', capacityBps: 20_000_000, durationUs: at + SECONDS(14), startLevel: 0,
+        playhead: { startBufferUs: 60_000, audioCarryUs: 250_000 }, allowLiveRestart: true, sendAheadUs: 100_000,
+        capacityDrop: { atUs: at, bps }, ...(quiet ? { outage: { atUs: at + quiet[0] * 1000, endUs: at + quiet[1] * 1000 } } : {}),
+        audioSkipsAtUs: [320, 240, 160, 80, 0].map(before => at + (lastSkipMs - before) * 1000),
+        playerConfig: { abrUpshiftProbe: false, abrDownshiftFit: true },
+      }).then(r => ({ asked: r.subscribes.filter(q => q.atUs > at).map(q => q.trackName) }));
+    };
+
+    it.each([550, 850])('goes straight to a rung the link carries while video arrives (%s ms after the cut)', async ms => {
+      expect((await skipping(1_000_000, ms)).asked).toEqual(['p360']);
+    });
+
+    it('goes by the rate up to the stall once video has gone quiet', async () => {
+      expect((await skipping(1_000_000, 950, [150, 1_100])).asked).toEqual(['p360']);
+    });
+
+    it('moves one rung where the link carries it', async () => {
+      expect((await skipping(2_000_000, 850)).asked).toEqual(['p480']);
+    });
   });
 
   it('goes to the lowest rung when the link all but stops', async () => {
