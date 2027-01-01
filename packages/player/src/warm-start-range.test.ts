@@ -92,3 +92,29 @@ describe('finite prefix fallback before any history delivery', () => {
     h.push(6n, 0n, 'live'); expect(h.delivered).toEqual(['6/0']);
   });
 });
+
+describe('initial prefix delivered in order', () => {
+  it('delivers the retrieval as it arrives, and live Objects only after the saved head', () => {
+    const h = setup({ inOrder: true }); h.push(4n, 0n);
+    expect(h.delivered).toEqual([]); // Largest is not known yet.
+    h.head.acceptLargest({ group: 4n, object: 2n }); expect(h.delivered).toEqual(['4/0']);
+    h.push(4n, 3n, 'live'); h.push(4n, 1n); expect(h.delivered).toEqual(['4/0', '4/1']);
+    h.push(4n, 2n); expect(h.delivered).toEqual(['4/0', '4/1', '4/2', '4/3']); // No FIN needed.
+    h.head.finishPrefix('fin'); h.push(4n, 4n, 'live');
+    expect(h.delivered.at(-1)).toBe('4/4'); expect(h.head.state).toBe('live'); expect(vi.getTimerCount()).toBe(0);
+  });
+  it('goes on to live at FIN when the range ends before the saved head', () => {
+    const h = setup({ inOrder: true }); h.head.acceptLargest({ group: 4n, object: 9n });
+    h.push(4n, 0n); h.push(4n, 10n, 'live'); h.head.finishPrefix('fin');
+    expect(h.delivered).toEqual(['4/0', '4/10']);
+  });
+  it('waits from the last Object, then resumes at a later group start', () => {
+    let now = 0;
+    const h = setup({ inOrder: true, clock: { now: () => now } });
+    const pass = (ms: number) => { now += ms * 1000; vi.advanceTimersByTime(ms); };
+    h.head.acceptLargest({ group: 4n, object: 9n });
+    h.push(4n, 0n); pass(900); h.push(4n, 1n); pass(900); expect(h.head.state).toBe('prefix');
+    h.push(4n, 10n, 'live'); pass(200); expect(h.head.state).toBe('fallback');
+    h.push(5n, 0n, 'live'); expect(h.delivered).toEqual(['4/0', '4/1', '5/0']);
+  });
+});

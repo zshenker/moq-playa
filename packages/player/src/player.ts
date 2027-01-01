@@ -1910,22 +1910,22 @@ export class MoqtPlayer {
     }
   }
 
-  private armWarmMediaOwner(connection: MoqtConnection, requestId: bigint, prefixStart?: { group: bigint; object: bigint }, deferHead = false): WarmMediaOwner | null {
+  private armWarmMediaOwner(connection: MoqtConnection, requestId: bigint, prefixStart?: { group: bigint; object: bigint }, deferHead = false, inOrder = false): WarmMediaOwner | null {
     const subscription = this.activeSubscriptions.get(requestId);
     if (!subscription) return null;
     const owner: WarmMediaOwner = { connection, requestId, subscription, registration: null, head: null, prefixFetch: null,
       ...(prefixStart ? { prefixStart: { ...prefixStart } } : {}) };
     if (subscription.trackAlias !== null) owner.registration = this.subscriptionManager?.captureRoute(subscription.trackAlias) ?? null;
     this.warmMediaOwners.set(subscription, owner);
-    if (!deferHead) this.startWarmMediaOwner(owner);
+    if (!deferHead) this.startWarmMediaOwner(owner, inOrder);
     return owner;
   }
 
-  private startWarmMediaOwner(owner: WarmMediaOwner): void {
+  private startWarmMediaOwner(owner: WarmMediaOwner, inOrder = false): void {
     const { prefixStart } = owner;
     const head = new WarmStartHead<WarmMediaRoute>({
       clock: this.clock,
-      ...(prefixStart ? { prefixStart, maxObjects: 400,
+      ...(prefixStart ? { prefixStart, maxObjects: 400, inOrder,
         onPrefixReady: () => {
           const sw = this.pendingVideoSwitch;
           if (sw?.connection === owner.connection && sw.newRequestId === owner.requestId
@@ -4427,7 +4427,14 @@ export class MoqtPlayer {
       const nsBytes = targetNamespace.map(field => this.enc.encode(field));
       const nameBytes = this.enc.encode(trackName);
       const currentGroup = this.videoPipeline?.currentGroupId ?? -1n;
-      const nextGroup = currentGroup >= 0n ? currentGroup + 1n : undefined;
+      // A LOC downshift to a rung the link carries can start late in a Group
+      // and still catch up; on any other, its past would only delay the switch.
+      const startsEarly = abrAction === 'downshift' && !this.usesMse(targetTrack.packaging) && this.downshiftFit() !== undefined;
+      // A stall recovery has just emptied the pipeline; its floor is the Group after the one that played.
+      const stalledAt = currentGroup < 0n && startsEarly
+        && this.clock.now() - this.lastLocStallUs <= MoqtPlayer.STALL_RATE_MAX_AGE_US
+        ? this.videoPipeline?.minimumAcceptedGroupId ?? 0n : 0n;
+      const nextGroup = currentGroup >= 0n ? currentGroup + 1n : stalledAt > 0n ? stalledAt : undefined;
       // One committed fragment proves only part of its Group. Retrieve that
       // whole independent Group on the replacement, preserving its missing tail
       // (CMSF §3.2/§3.4 align Group starts, not fragment completion).
@@ -4482,7 +4489,9 @@ export class MoqtPlayer {
         this.pendingAliasBinds.add(id);
         this.activeSubscriptions.set(id, { trackName, mediaType: 'video', trackAlias: null, namespace: targetNamespace, subscriberPriority: targetPriority });
         this.pendingMediaSubs.set(id, { trackName, mediaType: 'video', packaging: sw.newTrackPackaging });
-        if (prefixStart) rangeOwner = this.armWarmMediaOwner(switchConn, id, prefixStart);
+        // Play the first Group as its past arrives: on a slow link all of it
+        // can take longer than the wait for it allows.
+        if (prefixStart) rangeOwner = this.armWarmMediaOwner(switchConn, id, prefixStart, false, startsEarly);
         if (!this.switchIsCurrent(sw)) throw new Error('Switch retired during history preparation');
         if (fill && rangeOwner) this.registerMediaFetch(id, { trackName, mediaType: 'video',
           subscriptionRequestId: id, trackAlias: null, warmStart: true, warmOwner: rangeOwner }, switchConn);
@@ -12021,6 +12030,7 @@ export class MoqtPlayer {
     const target = this.fitDownshift(sw.targetTrack, 'retarget', resumedKbps !== undefined, Infinity, resumedKbps);
     if (this.initKey(target) === this.initKey(sw.targetTrack)) return;
     this.log.warn('Downshift target %s does not fit; moving to %s', sw.targetTrack.name, target.name);
+    if (resumedKbps !== undefined) this.log.info('Rate since video came back: %s kbps', Math.round(resumedKbps));
     this.lastAbrDownshiftUs = this.clock.now();
     this.selectVideoTrack({ name: target.name, namespace: trackNamespaceFields(target, this.config.namespace) }, sw.reason, 'downshift')
       .catch((err) => { this.lastAbrSwitchFailureUs = this.clock.now(); this.log.warn('Retarget to "%s" failed: %s', target.name, err); });
@@ -12249,8 +12259,13 @@ export class MoqtPlayer {
       const freshLag = lag ? this.risingVideoDeliveryLag() : null;
       if (!live() || lag && freshLag?.state !== lag.state) return;
       if (isDown) {
-        this.unmeasuredDownshift = isEmergency && this.downshiftFit() && this.linkVideoKbps(this.downshiftFit()!.windowMs) === 0
-          ? { connection, targetKey: this.initKey(newTrack), atUs: nowUs } : null;
+        const fit = this.downshiftFit(), emptyKbps = isEmergency && fit ? this.linkVideoKbps(fit.windowMs) : undefined;
+        this.unmeasuredDownshift = emptyKbps === 0 ? { connection, targetKey: this.initKey(newTrack), atUs: nowUs } : null;
+        if (emptyKbps !== undefined) {
+          this.log.info('Empty buffer: %s video bytes in %s arrivals, %s kbps over %s ms; rate check %s; one rung down is %s, chose %s',
+            Math.round(emptyKbps * fit!.windowMs / 8), this.videoArrivalsWithin(fit!.windowMs), Math.round(emptyKbps), fit!.windowMs,
+            this.saturatedVideoRateKbps(fit, true) === null ? 'skipped, no rate to go by' : 'made', lower!.name, newTrack.name);
+        }
         this.lastAbrDownshiftUs = nowUs;
         this.probeUpshiftRequestedUs = 0;
         this.probeTrendHold = null;
@@ -15311,7 +15326,7 @@ export class MoqtPlayer {
               });
               return newTrack;
             },
-            onResubscribe: (mt, sg) => this.requestFreshSubscriptionStart(mt, sg),
+            onResubscribe: (mt, sg) => this.requestFreshSubscriptionStart(mt, sg, this.arrivingDownshiftRequest()),
             onTerminate: (_reason) => {
               if (this.stateMachine.state !== PlayerState.ERROR) {
                 this.transitionState(PlayerState.ERROR);
@@ -16850,15 +16865,27 @@ export class MoqtPlayer {
     });
   }
 
+  /**
+   * The request of a LOC downshift to a fitting rung that has yet to commit.
+   * It asked for the Group playback goes on from; a stall before that Group is
+   * here must not move it to a later one.
+   */
+  private arrivingDownshiftRequest(): bigint | undefined {
+    const sw = this.pendingVideoSwitch;
+    return sw && this.downshiftFit() && sw.abrAction === 'downshift' && !this.usesMse(sw.newTrackPackaging)
+      && (sw.phase === 'preparing' || sw.phase === 'staging') ? sw.newRequestId ?? undefined : undefined;
+  }
+
   private requestFreshSubscriptionStart(
     mediaType: 'video' | 'audio',
     startGroup?: bigint,
+    except?: bigint,
   ): void {
     if (!this.connection || this.connection.session.state === SessionState.CLOSED) return;
 
     const matching = [...this.activeSubscriptions.entries()]
       .filter(([requestId, sub]) => sub.mediaType === mediaType && this.timelineForRequest(requestId) === null
-        && !this.terminalMediaSubscriptions.has(sub));
+        && !this.terminalMediaSubscriptions.has(sub) && requestId !== except);
 
     for (const [requestId, sub] of matching) {
       this.connection.requestUpdate(varint(requestId), {

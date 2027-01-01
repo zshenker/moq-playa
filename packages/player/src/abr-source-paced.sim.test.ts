@@ -712,8 +712,10 @@ async function runScenario(s: Scenario): Promise<Run> {
   /** One tick of the playhead model: play, carry on audio, stop, or cross a hole. */
   const stepPlayhead = () => {
     if (rejoinFrom !== null) {
-      const next = [...received.keys()].filter(i => i >= rejoinFrom!).sort((a, b) => a - b)[0];
-      if (next === undefined || !received.has(next + REJOIN_FRAMES)) return;
+      // A frame or two of the old rung can come first; go on from the first unbroken run.
+      const next = [...received.keys()].filter(i => i >= rejoinFrom!).sort((a, b) => a - b)
+        .find(i => Array.from({ length: REJOIN_FRAMES }, (_, n) => i + n + 1).every(n => received.has(n)));
+      if (next === undefined) return;
       head = next * FRAME_US; rejoinFrom = null; starvedUs = 0; stallReported = false;
     }
     if (head === null) {
@@ -886,6 +888,8 @@ async function runScenario(s: Scenario): Promise<Run> {
         if (timing) latency.push({ atUs: t, latencyUs: timing.renderTimeUs - newestCaptureUs });
       }
     }
+    // A freeze the run ends in counts too.
+    if (s.playhead && head !== null && clockUs - lastShownAtUs >= 250_000) freezes.push({ atUs: lastShownAtUs, durationUs: clockUs - lastShownAtUs });
     return {
       freezes, shown, errors, elementRates, lastDeliveryUs, latency, jumps, recoveryReservations: mediaSource.reserveSwitchRecovery.mock.calls.length,
       qualitySwitchCount: player.stats.qualitySwitchCount,
@@ -1699,6 +1703,38 @@ describe('downshift to a fitting rung', () => {
 
     it('moves one rung where the link carries it', async () => {
       expect((await skipping(2_000_000, 850)).asked).toEqual(['p480']);
+    });
+  });
+
+  describe('a LOC step down that asks for a Group already under way', () => {
+    const late = async (startBufferUs: number, draft: 16 | 22) => {
+      const at = SECONDS(16.5);
+      const r = await runScenario({ packaging: 'loc', draft, audio: true, updateEndsGroup: true, groupFrames: 30, capacityBps: 20_000_000, durationUs: at + SECONDS(6),
+        startLevel: 0, playhead: { startBufferUs, audioCarryUs: 250_000, rejoinAfterStall: true }, allowLiveRestart: true, sendAheadUs: 100_000,
+        capacityDrop: { atUs: at, bps: 1_000_000 },
+        ...(startBufferUs < 200_000 ? { videoHold: { atUs: at + 230_000, endUs: at + 900_000 }, audioSkipsAtUs: [620, 700].map(ms => at + ms * 1000) } : {}),
+        playerConfig: { abrUpshiftProbe: false, abrDownshiftFit: true } });
+      const asked = r.subscribes.find(q => q.atUs > at)!, switched = r.switches.find(q => q.atUs > at)!;
+      return { r, asked, tookUs: switched.atUs - asked.atUs };
+    };
+
+    it.each([16, 22] as const)('draft %s: starts it from the keyframe while the rest of its past arrives', async draft => {
+      expect((await late(700_000, draft)).tookUs).toBeLessThan(1_000_000);
+    });
+
+    it('keeps the request on its way when playback stalls before it lands', async () => {
+      // The stall still moves the outgoing rung on, which frees the link.
+      const { r, asked, tookUs } = await late(500_000, 22);
+      const moved = r.updates.filter(u => u.atUs > asked.atUs && u.options.subscriptionFilter?.type === 'NextGroupStart').map(u => u.requestId);
+      expect(moved.length).toBeGreaterThan(0);
+      expect(moved).not.toContain(asked.requestId);
+      expect(tookUs).toBeLessThan(900_000);
+    });
+
+    it('names the Group to go on from after a stall', async () => {
+      const { asked, tookUs } = await late(120_000, 22);
+      expect(asked.options.subscriptionFilter).toMatchObject({ type: 'AbsoluteStart' });
+      expect(tookUs).toBeLessThan(800_000);
     });
   });
 

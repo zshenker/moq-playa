@@ -17,6 +17,7 @@
  * By default only [Largest.group:0, Largest] is made contiguous. An explicit
  * prefixStart retains a bounded multi-group range until retrieval FIN, then
  * drains its available Objects in Location order; FIN is not a decoding proof.
+ * With inOrder, the retrieval's Objects are delivered as they arrive instead.
  * Afterwards a bounded live
  * handoff selects held items in location order, then ordinary live delivery
  * passes directly through. An arrival cannot reorder already dispatched live
@@ -79,6 +80,11 @@ export interface WarmStartHeadOptions<T> {
    * before delivery: the requested ascending FETCH range is complete only at
    * FIN (draft18 §10.12). Bounds and fallback policy remain receiver choices. */
   readonly prefixStart?: WarmStartLocation;
+  /** With `prefixStart`: deliver the retrieval's Objects as they arrive instead
+   * of at FIN. Its one ascending stream keeps them in Location order, so the
+   * first Group can start playing early. The wait limit then counts from the
+   * last of them: what has started is not given up while it keeps coming. */
+  readonly inOrder?: boolean;
   /** Pure ownership predicate, independent of diagnostic attachment. */
   readonly isCurrent: () => boolean;
   readonly deliver: (value: T, delivery: WarmStartDelivery) => void | Promise<void>;
@@ -130,7 +136,8 @@ export class WarmStartHead<T> {
   private pumping = false;
   private callbackDepth = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
-  private readonly deadlineUs: number;
+  private deadlineUs: number;
+  private readonly waitUs: number;
   private readonly maxObjects: number;
   private readonly maxBytes: number;
 
@@ -146,6 +153,7 @@ export class WarmStartHead<T> {
     this.maxObjects = integer('maxObjects', options.maxObjects ?? 100, 1);
     this.maxBytes = integer('maxBytes', options.maxBytes ?? 4 * 1024 * 1024, 1);
     const now = options.clock.now();
+    this.waitUs = wait;
     this.deadlineUs = now + wait;
     if (!Number.isFinite(now) || Math.abs(now) > Number.MAX_SAFE_INTEGER
         || !Number.isFinite(this.deadlineUs) || Math.abs(this.deadlineUs) > Number.MAX_SAFE_INTEGER) {
@@ -215,6 +223,9 @@ export class WarmStartHead<T> {
     // Capture coordinates/accounting even if the caller later reuses its wrapper.
     this.queued.set(key, { ...item });
     this.queuedBytes += item.bytes;
+    if (this.options.inOrder && this.prefixStart && this.phase === 'prefix' && item.source === 'prefix') {
+      this.deadlineUs = this.options.clock.now() + this.waitUs;
+    }
     this.pump();
   }
 
@@ -345,7 +356,18 @@ export class WarmStartHead<T> {
           const largest = this.largest;
           if (largest === undefined || largest === null) return;
           if (this.prefixStart) {
-            if (!this.prefixFin) return;
+            if (!this.prefixFin) {
+              if (!this.options.inOrder) return;
+              if (this.lastPrefix && compare(this.lastPrefix, largest) >= 0) {
+                this.phase = 'handoff'; this.clearTimer(); this.removeRejected();
+                if (this.current()) this.notify(() => this.options.onPrefixReady?.());
+                continue;
+              }
+              const next = [...this.queued.values()].filter(item => item.source === 'prefix').sort(compare)[0];
+              if (!next) return;
+              this.start(next, true);
+              continue;
+            }
             const retained = [...this.queued.values()].filter(item => compare(item, largest) <= 0);
             if (this.terminal && compare(this.terminal, largest) <= 0) retained.push(this.terminal);
             const item = retained.sort(compare)[0];
