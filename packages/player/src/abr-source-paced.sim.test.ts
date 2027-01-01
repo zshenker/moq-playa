@@ -66,7 +66,10 @@ function frameBytes(bitrateBps: number, frameIndex: number, groupFrames = GOP_FR
     : gopBytes * (1 - keyframeShare) / (groupFrames - 1));
 }
 
-function catalogJson(packaging: 'loc' | 'cmaf', cmafHeader: 'real' | 'opaque' = 'real'): string {
+/** LOC audio, one frame per Group as Opus and AAC publishers send it. */
+const AUDIO = 'audio', AUDIO_BPS = 96_000;
+
+function catalogJson(packaging: 'loc' | 'cmaf', cmafHeader: 'real' | 'opaque' = 'real', audio = false): string {
   return JSON.stringify({
     version: 1,
     tracks: LADDER.map((r, i) => ({
@@ -75,7 +78,8 @@ function catalogJson(packaging: 'loc' | 'cmaf', cmafHeader: 'real' | 'opaque' = 
       ...(packaging === 'cmaf'
         ? { initData: cmafHeader === 'real' ? Buffer.from(videoInit()).toString('base64') : 'AAAA' }
         : {}),
-    })),
+    }) as object).concat(audio ? [{ name: AUDIO, packaging: 'loc', isLive: true, role: 'audio', renderGroup: 1,
+      codec: 'opus', samplerate: 48_000, channelConfig: '2', bitrate: AUDIO_BPS }] : []),
   });
 }
 
@@ -177,6 +181,10 @@ class SourcePacedRelay {
   capacityDrop: { readonly atUs: number; readonly bps: number; readonly endUs?: number } | null = null;
   /** Nothing leaves in this interval; what was held leaves at link rate after it. */
   outage: { readonly atUs: number; readonly endUs: number } | null = null;
+  /** Video sent in this interval waits for its end, as behind a lost packet, while audio passes. */
+  videoHold: { readonly atUs: number; readonly endUs: number } | null = null;
+  /** A REQUEST_UPDATE for the next Group ends the Group being sent, as relays do. */
+  updateEndsGroup = false;
   private readonly fetches: JoiningFetch[] = [];
   private readonly cancelledFetches = new Set<bigint>();
 
@@ -239,6 +247,11 @@ class SourcePacedRelay {
           if (sub.paused && forward === 1) sub.nextFrame = Math.max(sub.nextFrame, Number(relay.liveGroup() + 1n) * this.groupFrames);
           sub.paused = forward === 0;
         }
+        if (relay.updateEndsGroup && sub !== undefined && sub.trackName !== AUDIO && opts?.subscriptionFilter?.type === 'NextGroupStart') {
+          const from = Number(relay.liveGroup() + 1n) * this.groupFrames;
+          sub.nextFrame = Math.max(sub.nextFrame, from);
+          for (let i = relay.queued.length - 1; i >= 0; i--) if (relay.queued[i]!.sub === sub && relay.queued[i]!.frameIndex < from) relay.queued.splice(i, 1);
+        }
         return varint(relay.allocateRequestId());
       }),
       unsubscribe: vi.fn(async (id: bigint) => {
@@ -259,12 +272,12 @@ class SourcePacedRelay {
         if (relay.standaloneFetchMode === 'refuse') throw new Error('REQUEST_ERROR NOT_SUPPORTED');
         if (relay.standaloneFetchMode === 'silent') return varint(requestId);
         const largest = Math.floor(relay.nowUs / FRAME_US);
-        if (relay.standaloneFetchMode === 'current-group-only' && Number(opts.startGroup) < Math.floor(largest / GOP_FRAMES)) {
+        if (relay.standaloneFetchMode === 'current-group-only' && Number(opts.startGroup) < Math.floor(largest / this.groupFrames)) {
           throw new Error('REQUEST_ERROR 0x11 history unavailable');
         }
-        const first = Number(opts.startGroup) * GOP_FRAMES + Number(opts.startObject ?? 0n);
+        const first = Number(opts.startGroup) * this.groupFrames + Number(opts.startObject ?? 0n);
         const endGroup = Number(opts.endGroup ?? 0n), endObject = Number(opts.endObject ?? 0n);
-        const last = Math.min(largest, endObject === 0 ? (endGroup + 1) * GOP_FRAMES - 1 : endGroup * GOP_FRAMES + endObject - 1);
+        const last = Math.min(largest, endObject === 0 ? (endGroup + 1) * this.groupFrames - 1 : endGroup * this.groupFrames + endObject - 1);
         if (first > last) throw new Error('REQUEST_ERROR INVALID_RANGE');
         const sub: Subscription = {
           requestId, alias: 0n, trackName, startGroup: BigInt(opts.startGroup), nextFrame: first, acked: true, ackAtUs: relay.nowUs,
@@ -322,7 +335,7 @@ class SourcePacedRelay {
     // Object is sent. The past comes by FETCH.
     const largestFrame = Math.floor(this.nowUs / FRAME_US);
     const nextGroupStart = Number(this.liveGroup() + 1n) * this.groupFrames;
-    const nextFrame = filter?.type === 'LargestObject' ? largestFrame + 1
+    const nextFrame = trackName === AUDIO || filter?.type === 'LargestObject' ? largestFrame + 1
       : filter?.type === 'AbsoluteStart' ? Math.max(Number(filter.startGroup) * this.groupFrames, largestFrame + 1)
         : nextGroupStart;
     this.subs.set(requestId, {
@@ -341,20 +354,25 @@ class SourcePacedRelay {
   private transmit(untilUs: number): void {
     const stopped = (q: Queued) => q.fetch ? this.cancelledFetches.has(q.fetch.requestId) : !q.sub.active || q.sub.paused;
     const priority = (q: Queued) => (this.honoursPriority ? q.fetch?.priority ?? q.sub.priority : 0);
+    /** When a frame could start: once the link frees, it exists, and nothing holds it. */
+    const ready = (q: Queued) => {
+      const at = Math.max(this.serverFreeUs - this.sendAheadUs, q.releaseUs), hold = this.videoHold;
+      return hold && q.sub.trackName !== AUDIO && at >= hold.atUs && at < hold.endUs ? hold.endUs : at;
+    };
     for (;;) {
       for (let i = this.queued.length - 1; i >= 0; i--) if (stopped(this.queued[i]!)) this.queued.splice(i, 1);
       if (this.queued.length === 0) return;
-      const t = Math.max(this.serverFreeUs - this.sendAheadUs, Math.min(...this.queued.map(q => q.releaseUs)));
+      const t = Math.min(...this.queued.map(ready));
       if (t > untilUs) return;
       let best = -1;
       for (let i = 0; i < this.queued.length; i++) {
         const q = this.queued[i]!;
-        if (q.releaseUs > t) continue;
+        if (ready(q) > t) continue;
         const b = best < 0 ? undefined : this.queued[best]!;
         if (b === undefined || priority(q) < priority(b) || (priority(q) === priority(b) && q.releaseUs < b.releaseUs)) best = i;
       }
       const [q] = this.queued.splice(best, 1);
-      const free = Math.max(this.serverFreeUs, q!.releaseUs);
+      const free = Math.max(this.serverFreeUs, t, q!.releaseUs);
       const start = this.outage && free >= this.outage.atUs && free < this.outage.endUs ? this.outage.endUs : free;
       const bps = this.capacityDrop && start >= this.capacityDrop.atUs && start < (this.capacityDrop.endUs ?? Infinity) ? this.capacityDrop.bps
         : start < this.congestedUntilUs ? this.capacityBps : 30_000_000;
@@ -411,7 +429,7 @@ class SourcePacedRelay {
     const rung = (name: string) => LADDER.find(r => r.name === name)!;
     const released: Array<{ sub: Subscription; frameIndex: number; releaseUs: number; fetch?: JoiningFetch }> = [...due, ...fetched];
     for (const d of released.sort((a, b) => a.releaseUs - b.releaseUs)) {
-      const bytes = Math.round(frameBytes(rung(d.sub.trackName).bitrateBps, d.frameIndex, this.groupFrames, this.keyframeShare) * this.contentScale);
+      const bytes = d.sub.trackName === AUDIO ? AUDIO_BPS / 8 / FPS : Math.round(frameBytes(rung(d.sub.trackName).bitrateBps, d.frameIndex, this.groupFrames, this.keyframeShare) * this.contentScale);
       this.queued.push({ sub: d.sub, frameIndex: d.frameIndex, bytes, releaseUs: d.releaseUs,
         ...(d.fetch !== undefined ? { fetch: d.fetch } : {}) });
     }
@@ -426,8 +444,9 @@ class SourcePacedRelay {
       if (f.fetch ? this.cancelledFetches.has(f.fetch.requestId) : !f.sub.active) continue;
       setClock(Math.max(f.arrivalUs, this.nowUs));
       this.carriedBits += f.bytes * 8;
-      const groupId = BigInt(Math.floor(f.frameIndex / this.groupFrames));
-      const objectId = f.frameIndex % this.groupFrames;
+      const audio = f.sub.trackName === AUDIO, groupFrames = audio ? 1 : this.groupFrames;
+      const groupId = BigInt(Math.floor(f.frameIndex / groupFrames));
+      const objectId = f.frameIndex % groupFrames;
       const streamId = f.fetch ? f.fetch.streamId : f.sub.requestId * 1_000_000n + groupId;
       if (f.fetch?.receiver) {
         const context = { requestId: f.fetch.requestId, streamId: f.fetch.streamId, signal: new AbortController().signal };
@@ -456,28 +475,28 @@ class SourcePacedRelay {
           mdat: new Uint8Array(f.bytes),
         })
         : new Uint8Array(f.bytes);
-      if (this.packaging === 'loc') payload.set([0, 0, 0, 1, objectId === 0 ? 0x65 : 0x41]);
+      if (this.packaging === 'loc' && !audio) payload.set([0, 0, 0, 1, objectId === 0 ? 0x65 : 0x41]);
       const frame: MoqtObject = {
         kind: 'data', trackAlias: wireAlias, groupId, subgroupId: 0n, objectId: BigInt(objectId),
         publisherPriority: undefined, payload,
         extensions: this.packaging === 'loc'
           ? encodeLocHeaders({ ...(this.captureTimestamps ? { captureTimestamp: BigInt(PUBLISHER_EPOCH_US + f.frameIndex * FRAME_US) } : {}),
-            videoFrameMarking: { startOfFrame: true, endOfFrame: true, independent: objectId === 0,
-              discardable: false, baseLayerSync: false, temporalId: 0 } }, { wireProfile: locWireProfileForDraft(this.draft) })
+            ...(audio ? {} : { videoFrameMarking: { startOfFrame: true, endOfFrame: true, independent: objectId === 0,
+              discardable: false, baseLayerSync: false, temporalId: 0 } }) }, { wireProfile: locWireProfileForDraft(this.draft) })
           : new Uint8Array(0),
       };
       this.adapter.onObject?.(streamId, frame);
-      if (this.packaging === 'loc' && objectId === this.groupFrames - 1) {
+      if (this.packaging === 'loc' && objectId === groupFrames - 1) {
         const groupEnd: MoqtObject = {
           kind: 'gap', trackAlias: wireAlias, groupId, subgroupId: 0n,
-          objectId: BigInt(this.groupFrames), status: ObjectStatus.END_OF_GROUP,
+          objectId: BigInt(groupFrames), status: ObjectStatus.END_OF_GROUP,
         };
         this.adapter.onObject?.(streamId, groupEnd);
       }
       if (f.fetch && f.frameIndex === f.fetch.lastFrame) this.adapter.onStreamClosed?.(streamId, undefined, 'fin');
       // The playout model judges live delivery against capture time. Fetched
       // frames are past media filling a gap, so they stay out of its accounting.
-      if (!f.fetch) this.onFrameDelivered?.(f.sub.trackName, f.frameIndex * FRAME_US);
+      if (!f.fetch && !audio) this.onFrameDelivered?.(f.sub.trackName, f.frameIndex * FRAME_US);
     }
     setClock(targetUs);
   }
@@ -509,6 +528,8 @@ class SourcePacedRelay {
 /** Initial playout delay behind capture, and the refill wait after a stall. */
 const PLAYOUT_DELAY_US = 500_000;
 const REBUFFER_US = 500_000;
+/** Frames held before playback rejoins after a LOC stall: a 200 ms cushion. */
+const REJOIN_FRAMES = 6;
 
 interface Scenario {
   readonly suppressStallCallbacks?: boolean;
@@ -565,7 +586,15 @@ interface Scenario {
    * scripted buffer and late-frame stalls. Video that runs out leaves the
    * playhead moving on audio for `audioCarryUs`; then it stops.
    */
-  readonly playhead?: { readonly startBufferUs: number; readonly audioCarryUs: number };
+  readonly playhead?: { readonly startBufferUs: number; readonly audioCarryUs: number;
+    /** LOC: a stall drops the backlog, and playback goes on from the next Group to arrive, as the player does. */
+    readonly rejoinAfterStall?: boolean };
+  /** LOC: an audio track shares the link with the video. */
+  readonly audio?: boolean;
+  /** Video waits while audio passes, as behind a lost packet. */
+  readonly videoHold?: { readonly atUs: number; readonly endUs: number };
+  /** A recovery's request for the next Group ends the Group being sent, as relays do. */
+  readonly updateEndsGroup?: boolean;
   /** Times (µs) at which the audio pipeline skips late Groups, as it does when congestion delays audio too. */
   readonly audioSkipsAtUs?: readonly number[];
   /**
@@ -641,7 +670,7 @@ async function runScenario(s: Scenario): Promise<Run> {
   // time, advanced with the clock; otherwise a 60 s run would finish before
   // any of them fired.
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
-  const relay = new SourcePacedRelay(s.capacityBps, catalogJson(s.packaging, s.cmafHeader), s.packaging, s.contentScale, s.captureTimestamps,
+  const relay = new SourcePacedRelay(s.capacityBps, catalogJson(s.packaging, s.cmafHeader, s.audio), s.packaging, s.contentScale, s.captureTimestamps,
     s.relayPriority, s.joiningFetch, s.draft, s.groupFrames, s.keyframeShare);
   relay.congestedUntilUs = s.congestedUntilUs ?? Infinity;
   relay.standaloneFetchMode = s.standaloneFetch ?? 'serve';
@@ -649,6 +678,8 @@ async function runScenario(s: Scenario): Promise<Run> {
   relay.sendAheadUs = s.sendAheadUs ?? 0;
   relay.capacityDrop = s.capacityDrop ?? null;
   relay.outage = s.outage ?? null;
+  relay.videoHold = s.videoHold ?? null;
+  relay.updateEndsGroup = s.updateEndsGroup ?? false;
   let clockUs = 0;
   let firstVideoUs: number | null = null;
   const clock = { now: () => clockUs };
@@ -668,6 +699,7 @@ async function runScenario(s: Scenario): Promise<Run> {
     reset: vi.fn(), queueDepth: 0, onFrame: null as any, onError: null as any, destroy: vi.fn(),
   };
   const received = new Map<number, string>();
+  let rejoinFrom: number | null = null;
   let head: number | null = null, starvedUs = 0, stallReported = false, lastShown = -1, lastShownAtUs = 0;
   const freezes: { atUs: number; durationUs: number }[] = [], shown: { atUs: number; track: string }[] = [];
   const modelAheadUs = () => {
@@ -679,6 +711,11 @@ async function runScenario(s: Scenario): Promise<Run> {
   };
   /** One tick of the playhead model: play, carry on audio, stop, or cross a hole. */
   const stepPlayhead = () => {
+    if (rejoinFrom !== null) {
+      const next = [...received.keys()].filter(i => i >= rejoinFrom!).sort((a, b) => a - b)[0];
+      if (next === undefined || !received.has(next + REJOIN_FRAMES)) return;
+      head = next * FRAME_US; rejoinFrom = null; starvedUs = 0; stallReported = false;
+    }
     if (head === null) {
       const first = Math.min(...received.keys()), last = Math.max(...received.keys());
       if (received.size === 0 || (last - first) * FRAME_US < s.playhead!.startBufferUs) return;
@@ -703,6 +740,10 @@ async function runScenario(s: Scenario): Promise<Run> {
     if (next !== undefined && stoppedUs >= 1_000_000) { head = next * FRAME_US; return; }
     if (stoppedUs >= 250_000 && !stallReported) {
       stallReported = true;
+      if (s.playhead!.rejoinAfterStall) {
+        const groupFrames = s.groupFrames ?? GOP_FRAMES;
+        rejoinFrom = (Math.floor(Math.max(at, ...received.keys()) / groupFrames) + 1) * groupFrames;
+      }
       if (s.packaging === 'loc') renderer.onStall?.(stoppedUs / 1000); else mediaSource.onStall?.(stoppedUs / 1000);
     }
   };
@@ -748,7 +789,9 @@ async function runScenario(s: Scenario): Promise<Run> {
     ...s.playerConfig,
     ...(s.startLevel !== undefined ? { startLevel: s.startLevel } : {}),
     ...(s.packaging === 'loc'
-      ? { createVideoDecoder: () => decoder, createRenderer: () => renderer }
+      ? { createVideoDecoder: () => decoder, createRenderer: () => renderer,
+          ...(s.audio ? { createAudioDecoder: () => ({ ...decoder, decode: vi.fn(), onData: null }) as any,
+            createAudioOutput: () => ({ schedule: vi.fn(), flush: vi.fn(), destroy: vi.fn() }) as any } : {}) }
       : { createMediaSource: () => mediaSource as any, createCmafAssembler: callbacks => {
           const real = new CmafAssembler(callbacks);
           const push = real.push.bind(real);
@@ -1584,6 +1627,53 @@ describe('downshift to a fitting rung', () => {
       }) } as any });
     const requests = forced.subscribes.filter(q => q.atUs > at);
     expect(requests.map(q => q.trackName)).toEqual(['p360']);
+  });
+
+  describe('a LOC stall with video quiet', () => {
+    // As recorded on a link cut to 1 Mb/s: no video for most of a second from
+    // soon after the cut, late audio still coming, and a relay that ends the
+    // Group being sent when a recovery asks for the next one.
+    const at = SECONDS(16.43), quiet = { atUs: at + 230_000, endUs: at + 1_070_000 };
+    const stalling = async (link: Partial<Scenario>, skipsMs: readonly number[], fit = true, probe = false) => {
+      const logs: string[] = [], log = (message: string, ...args: unknown[]) => { logs.push([message, ...args].join(' ')); };
+      const r = await runScenario({ packaging: 'loc', audio: true, updateEndsGroup: true, groupFrames: 30, capacityBps: 20_000_000, durationUs: at + SECONDS(8),
+        startLevel: 0, playhead: { startBufferUs: 120_000, audioCarryUs: 250_000, rejoinAfterStall: true }, allowLiveRestart: true, sendAheadUs: 100_000,
+        audioSkipsAtUs: skipsMs.map(ms => at + ms * 1000), ...link,
+        playerConfig: { abrUpshiftProbe: probe, abrDownshiftFit: fit, logger: { info: log, warn: log, error: log, debug() {} } } });
+      return { asked: r.subscribes.filter(q => q.atUs > at).map(q => ({ track: q.trackName, ms: (q.atUs - at) / 1000 })), logs,
+        failed: r.probes.filter(q => q.atUs > at && !q.upshift).map(q => q.nextProbeInMs!) };
+    };
+    const slow = { videoHold: quiet, capacityDrop: { atUs: at, bps: 1_000_000 } };
+
+    it.each([['before', [620, 700]], ['just after', [860, 940]]] as const)('steps down at once when audio came too late to play %s it', async (_when, skips) => {
+      const { asked, logs } = await stalling(slow, skips);
+      expect(asked.map(q => q.track)).toEqual(['p360']);
+      expect(asked[0]!.ms).toBeLessThan(1_000);
+      expect(logs.some(line => line.startsWith('Recovery step to'))).toBe(true);
+    });
+
+    it('leaves the probe schedule as after any other downshift', async () => {
+      // The first probe comes early for the rung passed over; failing it must not double the wait.
+      const { failed, logs } = await stalling({ ...slow, durationUs: at + SECONDS(30) }, [620, 700], true, true);
+      expect(logs).toContain('Quality reduced to %s (%dkbps) p360 600');
+      expect(failed.length).toBeGreaterThanOrEqual(2);
+      expect(failed[0]).toBeLessThan(10_000);
+      expect(failed[1]).toBe(10_000);
+    });
+
+    it('waits for the delivery trend without the fit option', async () => {
+      expect((await stalling(slow, [620, 700], false)).asked[0]!.ms).toBeGreaterThan(1_500);
+    });
+
+    it('keeps the quality when nothing at all came, and says why', async () => {
+      const { asked, logs } = await stalling({ outage: quiet }, [1_075, 1_095]);
+      expect(asked).toEqual([]);
+      expect(logs.some(line => line.startsWith('Recovery after %s: no quality step') && line.includes('a stall'))).toBe(true);
+    });
+
+    it('keeps the quality when only video paused and audio is on time', async () => {
+      expect((await stalling({ videoHold: quiet }, [])).asked).toEqual([]);
+    });
   });
 
   describe('a recovery step set off by skipped audio Groups', () => {
