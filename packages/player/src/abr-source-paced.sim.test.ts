@@ -1702,6 +1702,36 @@ describe('downshift to a fitting rung', () => {
     });
   });
 
+  describe('an empty buffer with no recent video to take a rate from', () => {
+    // As recorded: nothing came for most of a second after the cut, so the first choice was one rung down.
+    const emptied = async (link: Partial<Scenario>) => {
+      const r = await runScenario({ packaging: 'cmaf', capacityBps: 20_000_000, durationUs: cutUs + SECONDS(8), startLevel: 0,
+        playhead: { startBufferUs: 950_000, audioCarryUs: 2_700_000 }, allowLiveRestart: true, sendAheadUs: 100_000,
+        ...link, playerConfig: { abrUpshiftProbe: false, abrDownshiftFit: true } });
+      return r.subscribes.filter(q => q.atUs > cutUs).map(q => ({ track: q.trackName, ms: (q.atUs - cutUs) / 1000 }));
+    };
+    const silent = { atUs: cutUs + 50_000, endUs: cutUs + 1_400_000 };
+
+    it.each([870_000, 1_000_000])('moves the step lower once video shows what the link carries (%s b/s)', async bps => {
+      const asked = await emptied({ videoHold: silent, capacityDrop: { atUs: cutUs, bps } });
+      expect(asked.map(q => q.track)).toEqual(['p480', 'p360']);
+      expect(asked[1]!.ms - asked[0]!.ms).toBeLessThan(1_000);
+    });
+
+    it('keeps the step where the link carries it', async () => {
+      expect((await emptied({ videoHold: silent, capacityDrop: { atUs: cutUs, bps: 2_000_000 } })).map(q => q.track)).toEqual(['p480']);
+    });
+  });
+
+  it.each([['p720', 20_000_000], ['p480', 2_000_000]] as const)('loc: late audio does not lower %s while its video is on time', async (track, bps) => {
+    const at = SECONDS(20.5);
+    const r = await runScenario({ packaging: 'loc', audio: true, groupFrames: 30, capacityBps: bps, durationUs: at + SECONDS(6), startLevel: track === 'p720' ? 0 : 1,
+      playhead: { startBufferUs: 250_000, audioCarryUs: 250_000 }, allowLiveRestart: true, sendAheadUs: 100_000,
+      audioSkipsAtUs: [0, 80, 160, 240, 320].map(ms => at + ms * 1000), playerConfig: { abrUpshiftProbe: false, abrDownshiftFit: true } });
+    expect(r.subscribes.filter(q => q.atUs > at)).toEqual([]);
+    expect(r.finalTrack).toBe(track);
+  });
+
   it('goes to the lowest rung when the link all but stops', async () => {
     const outage = await run('cmaf', 1, { ...FIT, starved: true }, SECONDS(3));
     expect(asked(outage)[0]?.trackName).toBe('p360');

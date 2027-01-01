@@ -1380,6 +1380,14 @@ export class MoqtPlayer {
   private static readonly SLOW_LINK_STEP = { type: 'reduce_quality', reason: 'stalled on a link below the playing rate' } as const;
   /** How long after a stall late audio can still show what caused it. */
   private static readonly STALL_EXPLAINED_US = 1_000_000;
+  /** Video this little behind its usual arrival is on time: late audio is then no reason to lower it. */
+  private static readonly VIDEO_ON_TIME_US = 100_000;
+  /** Spans the wait for a keyframe's first bytes; a longer silence is not on time. */
+  private static readonly VIDEO_ON_TIME_QUIET_US = 300_000;
+  /** Shortest time after media resumes from which to take the link's rate: a held-back burst reads high at first. */
+  private static readonly RESUMED_RATE_MIN_US = 250_000;
+  /** After this the requested rung is about to land, and asking again would only wait longer. */
+  private static readonly RESUMED_RATE_MAX_US = 700_000;
   /** How long after a stall the rate up to it still stands for the link's. */
   private static readonly STALL_RATE_MAX_AGE_US = 2_000_000;
   private static readonly MAX_PENDING_PER_ALIAS = 256;
@@ -12009,12 +12017,33 @@ export class MoqtPlayer {
     // arrives whatever the link carries: that is no reason to go lower.
     const recoveredAtUs = this.videoDeliveryLag?.recoveredAtUs;
     if (recoveredAtUs !== undefined && this.clock.now() - recoveredAtUs < MoqtPlayer.SWITCH_SETTLE_US) return;
-    const target = this.fitDownshift(sw.targetTrack, 'retarget');
+    const resumedKbps = this.resumedVideoKbps(sw.targetTrack);
+    const target = this.fitDownshift(sw.targetTrack, 'retarget', resumedKbps !== undefined, Infinity, resumedKbps);
     if (this.initKey(target) === this.initKey(sw.targetTrack)) return;
     this.log.warn('Downshift target %s does not fit; moving to %s', sw.targetTrack.name, target.name);
     this.lastAbrDownshiftUs = this.clock.now();
     this.selectVideoTrack({ name: target.name, namespace: trackNamespaceFields(target, this.config.namespace) }, sw.reason, 'downshift')
       .catch((err) => { this.lastAbrSwitchFailureUs = this.clock.now(); this.log.warn('Retarget to "%s" failed: %s', target.name, err); });
+  }
+
+  /** An empty-buffer downshift chosen with no recent video to take a rate from. */
+  private unmeasuredDownshift: { readonly connection: MoqtConnection; readonly targetKey: string; readonly atUs: number } | null = null;
+
+  /**
+   * The link's rate since video came back after such a downshift to `target`,
+   * once there is enough of it. The first Object only marks the start: its
+   * bytes crossed the link before it arrived.
+   */
+  private resumedVideoKbps(target: CatalogTrack): number | undefined {
+    const step = this.unmeasuredDownshift, link = this.linkVideoBytes;
+    if (!this.downshiftFit()?.starved || !step || step.connection !== this.connection || link?.connection !== step.connection
+        || step.targetKey !== this.initKey(target)) return undefined;
+    const since = link.arrivals.filter(arrival => arrival.atUs > step.atUs), first = since[0];
+    if (!first) return undefined;
+    const spanUs = this.clock.now() - first.atUs;
+    if (spanUs < MoqtPlayer.RESUMED_RATE_MIN_US || spanUs > MoqtPlayer.RESUMED_RATE_MAX_US) return undefined;
+    const bytes = since.slice(1).reduce((sum, arrival) => sum + arrival.bytes, 0);
+    return bytes > 0 ? bytes * 8_000 / spanUs : undefined;
   }
 
   /** The last automatic downshift passed over a rung, which an early probe may give back. */
@@ -12040,6 +12069,19 @@ export class MoqtPlayer {
     const state = this.videoDeliveryLag;
     if (!state || !this.sameVideoMeasurementOwner(state.owner, this.videoLagOwner())) return null;
     try { return state.detector.excessLagUs(this.clock.now() - state.arrivalOriginUs); } catch { return null; }
+  }
+
+  /**
+   * Whether video is arriving as it usually does. Recovery counts late audio
+   * and video together, and a lower video rung does not help audio on a link
+   * that carries the playing one. If the link is slow after all, the delivery
+   * trend or a stall steps down within about a second.
+   */
+  private videoOnTime(): boolean {
+    const link = this.linkVideoBytes, last = link?.connection === this.connection ? link?.arrivals.at(-1) : undefined;
+    if (!this.downshiftFit() || !last || this.clock.now() - last.atUs > MoqtPlayer.VIDEO_ON_TIME_QUIET_US) return false;
+    const lateUs = this.videoExcessLagUs();
+    return lateUs !== null && lateUs <= MoqtPlayer.VIDEO_ON_TIME_US;
   }
 
   private linkVideoKbps(windowMs: number): number {
@@ -12207,6 +12249,8 @@ export class MoqtPlayer {
       const freshLag = lag ? this.risingVideoDeliveryLag() : null;
       if (!live() || lag && freshLag?.state !== lag.state) return;
       if (isDown) {
+        this.unmeasuredDownshift = isEmergency && this.downshiftFit() && this.linkVideoKbps(this.downshiftFit()!.windowMs) === 0
+          ? { connection, targetKey: this.initKey(newTrack), atUs: nowUs } : null;
         this.lastAbrDownshiftUs = nowUs;
         this.probeUpshiftRequestedUs = 0;
         this.probeTrendHold = null;
@@ -16768,7 +16812,8 @@ export class MoqtPlayer {
         const explainsStall = mediaType === 'audio' && decided?.type === 'skip_forward' && !this.pendingVideoSwitch
           && this.clock.now() - this.lastLocStallUs <= MoqtPlayer.STALL_EXPLAINED_US
           && this.stalledOnSlowLink() && !!this.qualityController?.peekLowerVideoQuality();
-        const result: typeof decided = explainsStall ? MoqtPlayer.SLOW_LINK_STEP : decided;
+        const result: typeof decided = explainsStall ? MoqtPlayer.SLOW_LINK_STEP
+          : mediaType === 'audio' && decided?.type === 'reduce_quality' && this.videoOnTime() ? { type: 'skip_forward' } : decided;
         if (result) {
           this._stats.recordRecoveryAction();
           if (result.type === 'skip_forward') this.logRecoverySkip(`skipped ${mediaType}`);
