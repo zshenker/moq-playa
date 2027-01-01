@@ -174,6 +174,8 @@ class SourcePacedRelay {
   sendAheadUs = 0;
   /** From this time the link carries this rate instead, until `endUs` if set. */
   capacityDrop: { readonly atUs: number; readonly bps: number; readonly endUs?: number } | null = null;
+  /** Nothing leaves in this interval; what was held leaves at link rate after it. */
+  outage: { readonly atUs: number; readonly endUs: number } | null = null;
   private readonly fetches: JoiningFetch[] = [];
   private readonly cancelledFetches = new Set<bigint>();
 
@@ -351,7 +353,8 @@ class SourcePacedRelay {
         if (b === undefined || priority(q) < priority(b) || (priority(q) === priority(b) && q.releaseUs < b.releaseUs)) best = i;
       }
       const [q] = this.queued.splice(best, 1);
-      const start = Math.max(this.serverFreeUs, q!.releaseUs);
+      const free = Math.max(this.serverFreeUs, q!.releaseUs);
+      const start = this.outage && free >= this.outage.atUs && free < this.outage.endUs ? this.outage.endUs : free;
       const bps = this.capacityDrop && start >= this.capacityDrop.atUs && start < (this.capacityDrop.endUs ?? Infinity) ? this.capacityDrop.bps
         : start < this.congestedUntilUs ? this.capacityBps : 30_000_000;
       this.serverFreeUs = start + (q!.bytes * 8 * 1_000_000) / bps;
@@ -514,6 +517,7 @@ interface Scenario {
   /** Application actions triggered by a committed quality switch. */
   readonly onSwitch?: (player: MoqtPlayer, nowUs: number, reason: string) => void;
   readonly congestedUntilUs?: number;
+  readonly outage?: { readonly atUs: number; readonly endUs: number };
   /** Public manual selections on an ample link to exercise ladder boundaries. */
   readonly selections?: readonly { atUs: number; track: string }[];
   readonly packaging: 'loc' | 'cmaf';
@@ -641,6 +645,7 @@ async function runScenario(s: Scenario): Promise<Run> {
   relay.connectionMinRttMs = s.connectionMinRttMs;
   relay.sendAheadUs = s.sendAheadUs ?? 0;
   relay.capacityDrop = s.capacityDrop ?? null;
+  relay.outage = s.outage ?? null;
   let clockUs = 0;
   let firstVideoUs: number | null = null;
   const clock = { now: () => clockUs };
@@ -1246,6 +1251,32 @@ describe('ABR under source-paced live delivery', () => {
       expect(run.stallsAtUs.length).toBeLessThanOrEqual(1);
       expect(run.errors.filter(error => error.severity === 'fatal')).toEqual([]);
     });
+  });
+});
+
+describe('LOC congestion that stalls playback', () => {
+  // Each stall recovery resets the media clock. The lateness measured before
+  // it must survive, or the congested link becomes the baseline and the
+  // delivery trend reads as normal.
+  it.each([14, 16, 18, 22] as const)('draft %i: still downshifts to a rung the link carries', async draft => {
+    const run = await runScenario({ draft, packaging: 'loc', capacityBps: 700_000, durationUs: SECONDS(30) });
+    const first = run.switches[0];
+    expect(run.stallsAtUs.some(at => first !== undefined && at < first.atUs)).toBe(true);
+    expect(first?.atUs).toBeLessThan(SECONDS(6));
+    expect(run.switches.at(-1)?.to).toBe('v400');
+    expect(run.stallsAtUs.filter(at => at > SECONDS(20))).toEqual([]);
+    expect(run.errors.filter(error => error.severity === 'fatal')).toEqual([]);
+  });
+});
+
+describe('a short dropout on a fast link', () => {
+  const cases = ([18, 22] as const).flatMap(draft => [660, 750, 850, 950].map(ms => [draft, ms] as const));
+  it.each(cases)('draft %i, %i ms: keeps the quality once delivery is back', async (draft, ms) => {
+    const atUs = SECONDS(16.3);
+    const run = await runScenario({ draft, packaging: 'loc', capacityBps: 30_000_000, outage: { atUs, endUs: atUs + ms * 1000 }, durationUs: SECONDS(30) });
+    expect(run.stallsAtUs.some(at => at > atUs)).toBe(true);
+    expect(run.switches.filter(s => s.atUs >= atUs)).toEqual([]);
+    expect(run.finalTrack).toBe('v1500');
   });
 });
 
