@@ -117,4 +117,41 @@ describe('initial prefix delivered in order', () => {
     h.push(4n, 10n, 'live'); pass(200); expect(h.head.state).toBe('fallback');
     h.push(5n, 0n, 'live'); expect(h.delivered).toEqual(['4/0', '4/1', '5/0']);
   });
+  const timed = () => {
+    let now = 0;
+    const passed: bigint[] = [], abandoned: string[] = [];
+    const h = setup({ inOrder: true, clock: { now: () => now }, onPassed: group => { passed.push(group); }, onAbandon: reason => { abandoned.push(reason); } });
+    return { ...h, passed, abandoned, pass: (ms: number) => { now += ms * 1000; } };
+  };
+  it('goes on from a later Group that starts live when the rest is far off', () => {
+    const h = timed(); h.head.acceptLargest({ group: 4n, object: 20n });
+    h.push(4n, 0n); h.pass(100); h.push(4n, 1n); h.pass(100); h.push(4n, 21n, 'live'); expect(h.abandoned).toEqual([]);
+    h.push(5n, 0n, 'live'); h.push(5n, 1n, 'live'); h.push(4n, 2n);
+    expect(h.delivered).toEqual(['4/0', '4/1', '5/0', '5/1']);
+    expect(h.abandoned).toEqual(['superseded']); expect(h.passed).toEqual([4n]);
+  });
+  it('goes on from it at once when nothing was retrieved', () => {
+    const h = timed(); h.head.acceptLargest({ group: 4n, object: 20n }); h.push(5n, 0n, 'live');
+    expect(h.delivered).toEqual(['5/0']); expect(h.passed).toEqual([]);
+  });
+  it('finishes a retrieval about to end, but not past its limit', () => {
+    const run = (stepMs: number) => {
+      const h = timed(); h.head.acceptLargest({ group: 4n, object: 4n });
+      for (let i = 0n; i < 3n; i++) { h.push(4n, i); h.pass(100); }
+      h.push(5n, 0n, 'live'); expect(h.abandoned).toEqual([]);
+      h.pass(stepMs); h.push(4n, 3n); h.pass(stepMs); h.push(4n, 4n);
+      return h;
+    };
+    const ends = run(100); expect(ends.delivered).toEqual(['4/0', '4/1', '4/2', '4/3', '4/4', '5/0']); expect(ends.passed).toEqual([4n]);
+    const stops = run(450); expect(stops.delivered).toEqual(['4/0', '4/1', '4/2', '4/3', '5/0']); expect(stops.abandoned).toEqual(['superseded']);
+  });
+  it('reports the retrieved Group passed when the next one starts after it', () => {
+    const h = timed(); h.head.acceptLargest({ group: 4n, object: 1n });
+    h.push(4n, 0n); h.push(4n, 1n); h.push(4n, 2n, 'live'); expect(h.passed).toEqual([]);
+    h.push(5n, 0n, 'live'); h.push(6n, 0n, 'live'); expect(h.passed).toEqual([4n]);
+  });
+  it('without inOrder, a later Group still waits for the retrieval', () => {
+    const h = setup(); h.head.acceptLargest({ group: 4n, object: 20n }); h.push(4n, 0n); h.push(5n, 0n, 'live');
+    expect(h.delivered).toEqual([]);
+  });
 });

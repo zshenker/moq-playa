@@ -17,7 +17,8 @@
  * By default only [Largest.group:0, Largest] is made contiguous. An explicit
  * prefixStart retains a bounded multi-group range until retrieval FIN, then
  * drains its available Objects in Location order; FIN is not a decoding proof.
- * With inOrder, the retrieval's Objects are delivered as they arrive instead.
+ * With inOrder, the retrieval's Objects are delivered as they arrive instead,
+ * and a live group-start beyond Largest supersedes what has not come by then.
  * Afterwards a bounded live
  * handoff selects held items in location order, then ordinary live delivery
  * passes directly through. An arrival cannot reorder already dispatched live
@@ -64,7 +65,7 @@ export interface WarmStartItem<T> extends WarmStartLocation {
   readonly value: T;
 }
 
-export type WarmStartAbandonReason = 'timeout' | 'reset' | 'error' | 'overflow' | 'incomplete prefix';
+export type WarmStartAbandonReason = 'timeout' | 'superseded' | 'reset' | 'error' | 'overflow' | 'incomplete prefix';
 export type WarmStartDiscardReason = WarmStartAbandonReason | 'retired' | 'duplicate'
   | 'stale prefix' | 'outside prefix' | 'awaiting largest' | 'awaiting group start';
 export type WarmStartPhase = 'prefix' | 'handoff' | 'fallback' | 'live' | 'retired';
@@ -83,8 +84,14 @@ export interface WarmStartHeadOptions<T> {
   /** With `prefixStart`: deliver the retrieval's Objects as they arrive instead
    * of at FIN. Its one ascending stream keeps them in Location order, so the
    * first Group can start playing early. The wait limit then counts from the
-   * last of them: what has started is not given up while it keeps coming. */
+   * last of them: what has started is not given up while it keeps coming.
+   * A later Group that starts live replaces the rest, unless that is about to
+   * end: a retrieval can be far slower than live media, which must not wait
+   * behind it. */
   readonly inOrder?: boolean;
+  /** With `inOrder`: delivery goes on from a later Group than `group`, the last
+   * one retrieved. Nothing more of that Group is to be waited for. */
+  readonly onPassed?: (group: bigint) => void;
   /** Pure ownership predicate, independent of diagnostic attachment. */
   readonly isCurrent: () => boolean;
   readonly deliver: (value: T, delivery: WarmStartDelivery) => void | Promise<void>;
@@ -97,6 +104,9 @@ export interface WarmStartHeadOptions<T> {
   readonly maxObjects?: number;
   readonly maxBytes?: number;
 }
+
+/** A later Group waits this long at most for a retrieval about to end. */
+const NEARLY_RETRIEVED_US = 500_000;
 
 interface Delivery<T> {
   readonly item: WarmStartItem<T>;
@@ -122,6 +132,12 @@ export class WarmStartHead<T> {
   private nextObject = 0n;
   private readonly prefixStart: WarmStartLocation | undefined;
   private lastPrefix: WarmStartLocation | null = null;
+  private retrieved = 0;
+  private firstRetrievedUs = 0;
+  /** When a later Group was first seen to have started during the retrieval. */
+  private laterGroupUs: number | undefined;
+  /** With inOrder: the retrieved Group delivery has reached, until a later one starts. */
+  private openGroup: bigint | null = null;
   private prefixFin = false;
   private abandoned = false;
   private minimumGroup: bigint | null = null;
@@ -364,7 +380,11 @@ export class WarmStartHead<T> {
                 continue;
               }
               const next = [...this.queued.values()].filter(item => item.source === 'prefix').sort(compare)[0];
-              if (!next) return;
+              if (!next) {
+                if (!this.laterGroupStarted(largest) || this.nearlyRetrieved(largest)) return;
+                this.abandon('superseded');
+                continue;
+              }
               this.start(next, true);
               continue;
             }
@@ -415,6 +435,34 @@ export class WarmStartHead<T> {
     } finally { this.pumping = false; }
   }
 
+  private laterGroupStarted(largest: WarmStartLocation): boolean {
+    for (const item of this.queued.values()) {
+      if (item.source === 'live' && item.continuation === 'group-start' && item.group > largest.group) return true;
+    }
+    return false;
+  }
+
+  /** Whether the rest, at the pace of what has come, is due within a moment of the later Group's start. */
+  private nearlyRetrieved(largest: WarmStartLocation): boolean {
+    const now = this.options.clock.now(), last = this.lastPrefix;
+    this.laterGroupUs ??= now;
+    if (!last || last.group !== largest.group || this.retrieved < 2) return false;
+    const perObjectUs = (now - this.firstRetrievedUs) / (this.retrieved - 1);
+    const leftUs = Number(largest.object - last.object) * perObjectUs;
+    return now + leftUs <= this.laterGroupUs + NEARLY_RETRIEVED_US;
+  }
+
+  private notePassed(item: WarmStartItem<T>): void {
+    const group = this.openGroup;
+    if (group !== null && item.continuation === 'group-start' && item.group > group) {
+      this.openGroup = null;
+      this.notify(() => this.options.onPassed?.(group));
+    }
+    if (!this.options.inOrder || item.source !== 'prefix') return;
+    this.openGroup = item.group;
+    if (this.retrieved++ === 0) this.firstRetrievedUs = this.options.clock.now();
+  }
+
   private valid(generation: number): boolean {
     if (!this.current()) return false;
     this.expire();
@@ -430,6 +478,7 @@ export class WarmStartHead<T> {
     // Establish the dispatch fence before external delivery: an overlapping
     // live arrival during an await/reentrant callback cannot move us backwards.
     if (prefix && this.prefixStart) this.lastPrefix = { group: item.group, object: item.object };
+    this.notePassed(item);
     try {
       const result = this.options.deliver(item.value, { backfill: item.source === 'prefix',
         isLive: item.continuation === 'terminal' ? () => this.current() : () => this.valid(op.generation) });
@@ -458,6 +507,7 @@ export class WarmStartHead<T> {
   }
 
   private direct(item: WarmStartItem<T>): void {
+    this.notePassed(item);
     const generation = this.generation;
     try {
       const result = this.options.deliver(item.value, { backfill: false, isLive: () => this.valid(generation) });

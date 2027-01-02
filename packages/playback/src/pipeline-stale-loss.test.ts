@@ -75,3 +75,13 @@ it('records an explicitly ended but unplayed Group crossed by a forward skip', (
   f.push(0); expect(f.pipeline.staleObjectsDiscardedFromSkippedGroups).toBe(0);
   f.push(2); expect(f.pipeline.staleObjectsDiscardedFromSkippedGroups).toBe(1);
 });
+it('gives up the rest of a Group for the next one held from its start', () => {
+  const f = fixture(); f.push(0); f.pipeline.tick();
+  expect(f.pipeline.skipToBufferedGroup()).toBe(false); // Nothing later is here.
+  f.push(2, 1); expect(f.pipeline.skipToBufferedGroup()).toBe(false); // Its start is missing.
+  f.push(2, 0); f.push(3, 0); f.pipeline.tick(); expect(f.pipeline.currentGroupId).toBe(0n);
+  expect(f.pipeline.skipToBufferedGroup()).toBe(true); f.pipeline.tick();
+  expect(f.pipeline.currentGroupId).toBe(2n);
+  expect(f.commands.filter(c => c.type === 'decode_video')).toHaveLength(3);
+  f.push(0, 1); expect(f.pipeline.objectsDiscardedBeforeDecodeByReason['stale group']).toBe(1);
+});

@@ -1926,6 +1926,10 @@ export class MoqtPlayer {
     const head = new WarmStartHead<WarmMediaRoute>({
       clock: this.clock,
       ...(prefixStart ? { prefixStart, maxObjects: 400, inOrder,
+        // Its end may never be announced, and the next Group is here to play.
+        onPassed: group => {
+          if (this.pendingVideoSwitch?.newRequestId !== owner.requestId) this.videoPipeline?.endGroup(group);
+        },
         onPrefixReady: () => {
           const sw = this.pendingVideoSwitch;
           if (sw?.connection === owner.connection && sw.newRequestId === owner.requestId
@@ -7580,10 +7584,10 @@ export class MoqtPlayer {
    * link's lateness as the new normal and hide the congestion that caused the
    * stall, delaying the downshift or preventing it.
    */
-  private resetMediaClockForRecovery(): void {
+  private resetMediaClockForRecovery(preserveMediaInputs = false): void {
     const lag = this.videoDeliveryLag;
     const current = lag !== null && this.sameVideoMeasurementOwner(lag.owner, this.videoLagOwner());
-    this.resetMediaClock();
+    this.resetMediaClock(preserveMediaInputs);
     if (!lag || !current || this.videoDeliveryLag !== lag) return;
     const owner = this.videoLagOwner();
     // Only the input generation may differ.
@@ -15276,9 +15280,13 @@ export class MoqtPlayer {
         // subscription. Pass currentGroupId+1 as targetGroupId so the
         // pipeline's minAcceptGroupId gates out stale groups that arrive
         // after the REQUEST_UPDATE but before the relay switches.
+        // With video on time there is no backlog: playback goes on from the
+        // next Group already here, and the relay is not asked to skip one.
+        const onTime = this.consecutiveStallCount < 3 && this.videoOnTime();
         const minFreshGroup = (this.videoPipeline?.currentGroupId ?? -1n) + 1n;
-        this.videoPipeline?.reset(minFreshGroup);
-        this.resetMediaClockForRecovery();
+        const held = onTime && this.videoPipeline?.skipToBufferedGroup() === true;
+        if (!held) this.videoPipeline?.reset(minFreshGroup);
+        this.resetMediaClockForRecovery(held);
 
         // Jump to live: when stalls persist (3+ consecutive without a
         // rendered frame), the player has fallen behind the live edge.
@@ -15326,7 +15334,10 @@ export class MoqtPlayer {
               });
               return newTrack;
             },
-            onResubscribe: (mt, sg) => this.requestFreshSubscriptionStart(mt, sg, this.arrivingDownshiftRequest()),
+            onResubscribe: (mt, sg) => {
+              if (!onTime) this.requestFreshSubscriptionStart(mt, sg, this.arrivingDownshiftRequest());
+              else this.log.info('Video is on time: going on from %s', held ? 'the next Group held' : 'the next Group to start');
+            },
             onTerminate: (_reason) => {
               if (this.stateMachine.state !== PlayerState.ERROR) {
                 this.transitionState(PlayerState.ERROR);

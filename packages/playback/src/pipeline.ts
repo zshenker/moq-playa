@@ -1185,6 +1185,22 @@ export class PlaybackPipeline {
         return now - this.objectWait!.sinceUs >= this.gapDetector.gapTimeoutUs ? 'expired' : 'waiting';
     }
 
+    /**
+     * Give up what is left of the current video Group for the next one held
+     * from its start. False, with nothing changed, when none is held.
+     */
+    skipToBufferedGroup(): boolean {
+        const current = this.lastConsumedGroupId;
+        if (this.mediaType !== 'video' || current < 0n || this.resetPending || this.pendingBatch) return false;
+        let next: bigint | undefined;
+        for (const group of this.bufferedGroupCounts.keys()) if (group > current && (next === undefined || group < next)) next = group;
+        if (next === undefined || !this.headerMap.has(`${next}:0`)) return false;
+        const revision = this.playbackRevision;
+        this.abandonVideoGroup(current);
+        if (next - 1n > current && revision === this.playbackRevision) this.abandonVideoGroup(next - 1n);
+        return true;
+    }
+
     private abandonVideoGroup(groupId: bigint): void {
         this.rememberSkippedGroup(groupId);
         // Publish the floor before reset/discard observers can reenter. A late
